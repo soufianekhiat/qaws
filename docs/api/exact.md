@@ -31,7 +31,7 @@ typedef enum qaws_exact_sign
 typedef enum qaws_exact_path
 {
 	QAWS_EXACT_PATH_FILTER = 0,   /* the f64 evaluation and its error bound */
-	QAWS_EXACT_PATH_EXACT         /* exact integer evaluation */
+	QAWS_EXACT_PATH_EXACT         /* exact evaluation (error-free expansion or integers) */
 } qaws_exact_path;
 ```
 
@@ -61,8 +61,12 @@ Common to the three:
 
 - `out_sign` is required; `out_path` may be NULL and tells which path decided.
 - The f64 filter uses Shewchuk's error bounds and decides only a sign it
-  proves; it never decides a zero. Otherwise the inputs are decoded exactly
-  and the polynomial is evaluated in multi-limb integers. The filter is also
+  proves; it never decides a zero. Otherwise, when every coordinate
+  difference of orient2d/orient3d is exact in f64 (between 2^-300 and 2^300
+  or zero), the determinant is summed without error as a floating-point
+  expansion (Shewchuk's error-free products and sums); else the inputs are
+  decoded exactly and the polynomial is evaluated in multi-limb integers. Both
+  report `QAWS_EXACT_PATH_EXACT`. The filter is also
   skipped near underflow or when a term overflows.
 - Points sharing a coordinate (all equal in x, say) give a zero column: an
   exact zero decided at once, reported as `QAWS_EXACT_PATH_EXACT`.

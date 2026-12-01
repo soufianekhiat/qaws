@@ -8,6 +8,8 @@
  *   - the naive f64 determinant is shown to be wrong on the same sets
  *   - 200000 random near-collinear triples: the predicate (filter or exact
  *     path) against an independent exact integer determinant
+ *   - 200000 random near-coplanar quadruples (a fifth exactly coplanar), spread out and clustered round
+ *     far points (differences exact in f64: the expansion path), likewise
  */
 
 #include "test_common.h"
@@ -162,6 +164,84 @@ static void test_fuzz(void)
 	TEST_ASSERT(ok, msg);
 }
 
+/* Independent exact sign of orient3d, as ep_exact2 (all values above 2^-400 or zero). */
+static int ep_exact3(double const* p)
+{
+	qaws_exact_int x[12], D[9], t1, t2, m1, m2, m3, acc;
+	int i;
+	for (i = 0; i < 12; i++)
+	{
+		int64_t m;
+		int e;
+		qaws_exact_split_double(p[i], &m, &e);
+		qaws_exact_int_from_i64(&x[i], m);
+		qaws_exact_int_shl(&x[i], &x[i], (unsigned int)(e + 400));
+	}
+	for (i = 0; i < 3; i++)
+	{
+		qaws_exact_int_sub(&D[i], &x[i], &x[9 + i]);
+		qaws_exact_int_sub(&D[3 + i], &x[3 + i], &x[9 + i]);
+		qaws_exact_int_sub(&D[6 + i], &x[6 + i], &x[9 + i]);
+	}
+	qaws_exact_int_mul(&t1, &D[3], &D[7]);
+	qaws_exact_int_mul(&t2, &D[6], &D[4]);
+	qaws_exact_int_sub(&m1, &t1, &t2);
+	qaws_exact_int_mul(&m1, &m1, &D[2]);
+	qaws_exact_int_mul(&t1, &D[6], &D[1]);
+	qaws_exact_int_mul(&t2, &D[0], &D[7]);
+	qaws_exact_int_sub(&m2, &t1, &t2);
+	qaws_exact_int_mul(&m2, &m2, &D[5]);
+	qaws_exact_int_mul(&t1, &D[0], &D[4]);
+	qaws_exact_int_mul(&t2, &D[3], &D[1]);
+	qaws_exact_int_sub(&m3, &t1, &t2);
+	qaws_exact_int_mul(&m3, &m3, &D[8]);
+	qaws_exact_int_add(&acc, &m1, &m2);
+	qaws_exact_int_add(&acc, &acc, &m3);
+	return qaws_exact_int_sign(&acc);
+}
+
+static void test_fuzz3(void)
+{
+	unsigned int i, k, n = 200000, exact_path = 0, signs[3] = { 0, 0, 0 };
+	int ok = 1;
+	char msg[200];
+	for (i = 0; i < n; i++)
+	{
+		double p[12], o[3], u, v, scale = (i & 1) ? 1e-3 : 100;
+		qaws_exact_sign s;
+		qaws_exact_path path;
+		int truth;
+		/* odd: a cluster a thousandth wide round a point up to 1e6 out (as a dense surface's neighbours) */
+		for (k = 0; k < 3; k++)
+			o[k] = (i & 1) ? (ep_uniform() * 2 - 1) * 1e6 : 0;
+		for (k = 0; k < 9; k++)
+			p[k] = o[k % 3] + (ep_uniform() * 2 - 1) * scale;
+		/* d on the plane abc up to rounding, sometimes nudged by an ulp */
+		u = ep_uniform() * 3 - 1;
+		v = ep_uniform() * 3 - 1;
+		for (k = 0; k < 3; k++)
+			p[9 + k] = p[k] + u * (p[3 + k] - p[k]) + v * (p[6 + k] - p[k]);
+		if (i % 3 == 1) p[9] = nextafter(p[9], 1e300);
+		if (i % 3 == 2) p[11] = nextafter(p[11], -1e300);
+		if (i % 5 == 0)
+		{
+			/* exactly coplanar: integers round 2^30 (or 2^30 thousandths), d = a + b - c */
+			for (k = 0; k < 9; k++)
+				p[k] = (1073741824.0 + floor(ep_uniform() * 2001) - 1000) * ((i & 1) ? 1.0 / 1024 : 1);
+			for (k = 0; k < 3; k++)
+				p[9 + k] = p[k] + p[3 + k] - p[6 + k];
+		}
+		truth = ep_exact3(p);
+		ok &= qaws_exact_orient3d(&s, &path, p, p + 3, p + 6, p + 9) == QAWS_STATUS_OK && (int)s == truth;
+		exact_path += path == QAWS_EXACT_PATH_EXACT;
+		signs[truth + 1]++;
+	}
+	printf("    fuzz: %u near-coplanar quadruples (%u negative, %u zero, %u positive), exact fallback on %u\n", n, signs[0],
+		signs[1], signs[2], exact_path);
+	sprintf(msg, "%u random near-coplanar quadruples: no wrong sign", n);
+	TEST_ASSERT(ok, msg);
+}
+
 static void test_arguments(void)
 {
 	double a[2] = { 0, 0 }, b[2] = { 1, 0 }, c[2] = { HUGE_VAL, 0 };
@@ -183,6 +263,7 @@ int test_64_exact_predicates_main(void)
 	test_orient3d_reference();
 	test_ratio_reference();
 	test_fuzz();
+	test_fuzz3();
 	test_arguments();
 	printf("  Results: %d passed, %d failed\n", g_pass, g_fail);
 	return g_fail;

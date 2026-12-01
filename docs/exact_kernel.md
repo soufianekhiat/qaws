@@ -91,7 +91,9 @@ an approximate value.
 
 - **Predicates** evaluate in f64 first with Shewchuk's proven error bound.
   When the bound proves the sign, that path decides
-  (`QAWS_EXACT_PATH_FILTER`). Otherwise the inputs are decoded into
+  (`QAWS_EXACT_PATH_FILTER`). Otherwise, when the coordinate differences
+  are exact in f64, orientations are summed without error as floating-point
+  expansions; else the inputs are decoded into
   integers scaled to the smallest exponent among them (a positive factor
   that keeps the sign) and evaluated exactly (`QAWS_EXACT_PATH_EXACT`). The
   filter never decides a zero. Points sharing a coordinate give a zero

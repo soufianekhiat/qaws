@@ -50,7 +50,7 @@ typedef enum qaws_exact_sign
 typedef enum qaws_exact_path
 {
 	QAWS_EXACT_PATH_FILTER = 0,   /* the f64 evaluation and its error bound */
-	QAWS_EXACT_PATH_EXACT         /* exact integer evaluation */
+	QAWS_EXACT_PATH_EXACT         /* exact evaluation (error-free expansion or integers) */
 } qaws_exact_path;
 #endif
 

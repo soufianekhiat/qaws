@@ -14,6 +14,12 @@
  * sign unchanged. Points sharing a coordinate (all of them equal in x, say)
  * give the determinant a zero column: an exact zero, decided at once (flat
  * CAD faces put many such cases here, every one past the filter).
+ *
+ * Between the two, when every coordinate difference is exact in f64 (nearby
+ * points: Sterbenz) and of moderate size, the determinant of the differences
+ * is evaluated without error as a floating-point expansion (Shewchuk's
+ * nonoverlapping sums of error-free products): its sign is the exact sign, at
+ * a fraction of the integer path's cost.
  */
 
 #define QAWS_EXACT_EPS (1.0 / 9007199254740992.0)   /* 2^-53 */
@@ -60,6 +66,106 @@ static qaws_exact_sign sign_of(double v)
 	return v > 0 ? QAWS_EXACT_POSITIVE : (v < 0 ? QAWS_EXACT_NEGATIVE : QAWS_EXACT_ZERO);
 }
 
+/* x + y == *s + *e exactly (Knuth's two-sum; round to nearest) */
+static void two_sum(double x, double y, double* s, double* e)
+{
+	double r = x + y, yv = r - x, xv = r - yv;
+	*s = r;
+	*e = (x - xv) + (y - yv);
+}
+
+/* x * y == *p + *e exactly (fma rounds once; nothing overflows or underflows here) */
+static void two_product(double x, double y, double* p, double* e)
+{
+	double r = x * y;
+	*p = r;
+	*e = fma(x, y, -r);
+}
+
+/* h = e + b for an expansion e of n nonoverlapping components, smallest first; zero components dropped, at least
+   one kept; the length of h (h may not be e) */
+static int exp_grow(double const* e, int n, double b, double* h)
+{
+	int i, k = 0;
+	double q = b, t;
+	for (i = 0; i < n; i++)
+	{
+		two_sum(q, e[i], &q, &t);
+		if (t != 0.0)
+			h[k++] = t;
+	}
+	if (q != 0.0 || k == 0)
+		h[k++] = q;
+	return k;
+}
+
+/* h = e + f (h of na + nb components, not e or f) */
+static int exp_sum(double const* e, int na, double const* f, int nb, double* h)
+{
+	double t[32];
+	int i, k = na;
+	for (i = 0; i < na; i++)
+		h[i] = e[i];
+	for (i = 0; i < nb; i++)
+	{
+		int j;
+		k = exp_grow(h, k, f[i], t);
+		for (j = 0; j < k; j++)
+			h[j] = t[j];
+	}
+	return k;
+}
+
+/* h = e * b (h of 2 n components, not e) */
+static int exp_scale(double const* e, int n, double b, double* h)
+{
+	int i, k = 0;
+	double q, t, p1, p0, sum;
+	two_product(e[0], b, &q, &t);
+	if (t != 0.0)
+		h[k++] = t;
+	for (i = 1; i < n; i++)
+	{
+		two_product(e[i], b, &p1, &p0);
+		two_sum(q, p0, &sum, &t);
+		if (t != 0.0)
+			h[k++] = t;
+		two_sum(p1, sum, &q, &t);
+		if (t != 0.0)
+			h[k++] = t;
+	}
+	if (q != 0.0 || k == 0)
+		h[k++] = q;
+	return k;
+}
+
+/* x y - z w as an expansion (4 components at most) */
+static int exp_cross(double x, double y, double z, double w, double* h)
+{
+	double a[2], b[2];
+	two_product(x, y, &a[1], &a[0]);
+	two_product(z, w, &b[1], &b[0]);
+	b[0] = -b[0], b[1] = -b[1];
+	return exp_sum(a, 2, b, 2, h);
+}
+
+/* the sign of an expansion: its largest component's */
+static qaws_exact_sign exp_sign(double const* h, int n)
+{
+	return sign_of(h[n - 1]);
+}
+
+/* *d = x - y when that is exact in f64, and of a size the expansions take without overflow or underflow: zero, or
+   between 2^-300 and 2^300 (three such differences multiply to multiples of 2^-1059 below 2^900) */
+static int exact_diff(double x, double y, double* d)
+{
+	double r, e, m;
+	two_sum(x, -y, &r, &e);
+	m = fabs(r);
+	*d = r;
+	return e == 0.0 && (r == 0.0 || (m >= 4.9090934652977266e-91 && m <= 2.0370359763344861e+90));
+}
+
 #define TRY(x) do { st = (x); if (st != QAWS_STATUS_OK) return st; } while (0)
 
 qaws_status qaws_exact_orient2d(qaws_exact_sign* out_sign, qaws_exact_path* out_path, double const a[2], double const b[2],
@@ -89,6 +195,16 @@ qaws_status qaws_exact_orient2d(qaws_exact_sign* out_sign, qaws_exact_path* out_
 		*out_sign = sign_of(det);
 		if (out_path) *out_path = QAWS_EXACT_PATH_FILTER;
 		return QAWS_STATUS_OK;
+	}
+	{
+		double acx_d, bcy_d, acy_d, bcx_d, h[4];
+		if (exact_diff(a[0], c[0], &acx_d) && exact_diff(b[1], c[1], &bcy_d) && exact_diff(a[1], c[1], &acy_d)
+			&& exact_diff(b[0], c[0], &bcx_d))
+		{
+			*out_sign = exp_sign(h, exp_cross(acx_d, bcy_d, acy_d, bcx_d, h));
+			if (out_path) *out_path = QAWS_EXACT_PATH_EXACT;
+			return QAWS_STATUS_OK;
+		}
 	}
 	TRY(to_common(v, 6, x));
 	TRY(qaws_exact_int_sub(&acx, &x[0], &x[4]));
@@ -139,6 +255,24 @@ qaws_status qaws_exact_orient3d(qaws_exact_sign* out_sign, qaws_exact_path* out_
 		*out_sign = sign_of(det);
 		if (out_path) *out_path = QAWS_EXACT_PATH_FILTER;
 		return QAWS_STATUS_OK;
+	}
+	{
+		double e[9], c1[4], c2[4], c3[4], s1[8], s2[8], s3[8], t12[16], h[24];
+		int n1, n2, n3, n12;
+		for (i = 0; i < 3; i++)
+			if (!exact_diff(a[i], d[i], &e[i]) || !exact_diff(b[i], d[i], &e[3 + i]) || !exact_diff(c[i], d[i], &e[6 + i]))
+				break;
+		if (i == 3)
+		{
+			/* adz (bdx cdy - cdx bdy) + bdz (cdx ady - adx cdy) + cdz (adx bdy - bdx ady) */
+			n1 = exp_scale(c1, exp_cross(e[3], e[7], e[6], e[4], c1), e[2], s1);
+			n2 = exp_scale(c2, exp_cross(e[6], e[1], e[0], e[7], c2), e[5], s2);
+			n3 = exp_scale(c3, exp_cross(e[0], e[4], e[3], e[1], c3), e[8], s3);
+			n12 = exp_sum(s1, n1, s2, n2, t12);
+			*out_sign = exp_sign(h, exp_sum(t12, n12, s3, n3, h));
+			if (out_path) *out_path = QAWS_EXACT_PATH_EXACT;
+			return QAWS_STATUS_OK;
+		}
 	}
 	TRY(to_common(v, 12, x));
 	/* D = (a - d, b - d, c - d) by components */

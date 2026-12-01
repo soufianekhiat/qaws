@@ -64,6 +64,12 @@ All notable changes to Qaws are documented here.
   points: 28.9 s to 44 ms) and `qaws_surface_tessellate` finds its vertices
   and edge vertices through a table and sorted orders (15 times faster):
   both were quadratic. Same results.
+- `qaws_exact_orient2d` and `qaws_exact_orient3d` past the filter: when every
+  coordinate difference is exact in f64 (nearby points), the determinant is
+  summed without error as a floating-point expansion before the integer path
+  is tried. Same signs; the exact work of a 2M-point convex hull on a sphere
+  drops from about 4 s to 0.5 s. Test 64 adds 200000 near-coplanar quadruples
+  against an independent integer determinant.
 
 - `qaws_curve_extract` on Hermite, Catmull-Rom, trajectory and subdivision
   curves: a cut within rounding of a span boundary (a few ulps short of it)
