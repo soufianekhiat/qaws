@@ -63,6 +63,7 @@ add_executable(
   83_path.c
   84_interpolating_offset.c
   85_shatter.c
+  98_region_sample.c
   91_triangulate.c
   20_intersection.c
   27_svg_analysis.c

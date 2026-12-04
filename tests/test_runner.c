@@ -75,6 +75,7 @@ extern int test_82_curve_extract_main(void);
 extern int test_83_path_main(void);
 extern int test_84_interpolating_offset_main(void);
 extern int test_85_shatter_main(void);
+extern int test_98_region_sample_main(void);
 extern int test_91_triangulate_main(void);
 extern int test_20_intersection_main(void);
 extern int test_27_svg_analysis_main(void);
@@ -183,6 +184,7 @@ static test_suite const g_test_suites[] = {
 	{"83_path", test_83_path_main},
 	{"84_interpolating_offset", test_84_interpolating_offset_main},
 	{"85_shatter", test_85_shatter_main},
+{"98_region_sample", test_98_region_sample_main},
 {"91_triangulate", test_91_triangulate_main},
 {"20_intersection", test_20_intersection_main},
 {"27_svg_analysis", test_27_svg_analysis_main},
