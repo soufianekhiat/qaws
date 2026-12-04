@@ -75,6 +75,24 @@ extern int test_82_curve_extract_main(void);
 extern int test_83_path_main(void);
 extern int test_84_interpolating_offset_main(void);
 extern int test_85_shatter_main(void);
+extern int test_20_intersection_main(void);
+extern int test_27_svg_analysis_main(void);
+extern int test_29_obj_curves_main(void);
+extern int test_33_advanced_inspection_main(void);
+extern int test_40_surface_intersect_main(void);
+extern int test_41_curve_projection_main(void);
+extern int test_43_boolean_2d_main(void);
+extern int test_44_geodesic_main(void);
+extern int test_54_diff_implicit_main(void);
+extern int test_79_curve_batch_main(void);
+extern int test_89_clip_main(void);
+extern int test_86_clip64_main(void);
+extern int test_87_offset_main(void);
+extern int test_88_rectclip_main(void);
+extern int test_90_offset_curves_main(void);
+extern int test_93_offset_parity_main(void);
+extern int test_94_polytree_main(void);
+extern int test_95_jobs_main(void);
 extern int test_180_progress_main(void);
 extern int test_181_transform_main(void);
 extern int test_182_stress_main(void);
@@ -164,6 +182,24 @@ static test_suite const g_test_suites[] = {
 	{"83_path", test_83_path_main},
 	{"84_interpolating_offset", test_84_interpolating_offset_main},
 	{"85_shatter", test_85_shatter_main},
+{"20_intersection", test_20_intersection_main},
+{"27_svg_analysis", test_27_svg_analysis_main},
+{"29_obj_curves", test_29_obj_curves_main},
+{"33_advanced_inspection", test_33_advanced_inspection_main},
+{"40_surface_intersect", test_40_surface_intersect_main},
+{"41_curve_projection", test_41_curve_projection_main},
+{"43_boolean_2d", test_43_boolean_2d_main},
+{"44_geodesic", test_44_geodesic_main},
+{"54_diff_implicit", test_54_diff_implicit_main},
+{"79_curve_batch", test_79_curve_batch_main},
+{"89_clip", test_89_clip_main},
+{"86_clip64", test_86_clip64_main},
+{"87_offset", test_87_offset_main},
+{"88_rectclip", test_88_rectclip_main},
+{"90_offset_curves", test_90_offset_curves_main},
+{"93_offset_parity", test_93_offset_parity_main},
+{"94_polytree", test_94_polytree_main},
+{"95_jobs", test_95_jobs_main},
 {"140_eval_limits", test_140_eval_limits_main},
 {"141_eval_threads", test_141_eval_threads_main},
 {"142_curve_view", test_142_curve_view_main},

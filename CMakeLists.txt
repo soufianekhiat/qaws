@@ -64,6 +64,19 @@ set(QAWS_SOURCES
   src/qaws/qaws_curve_batch.c
   src/qaws/qaws_view.c
   src/qaws/qaws_surface_batch.c
+  src/qaws/qaws_clip_engine.c
+  src/qaws/qaws_clip_int.c
+  src/qaws/qaws_boolean_2d.c
+  src/qaws/qaws_rectclip.c
+  src/qaws/qaws_offset.c
+  src/qaws/qaws_offset_int.c
+  src/qaws/qaws_inspect_intersect.c
+  src/qaws/qaws_curve_batch_intersect.c
+  src/qaws/qaws_surface_batch_intersect.c
+  src/qaws/qaws_surface_intersect.c
+  src/qaws/qaws_jobs.c
+  src/qaws/internal/qaws_internal_mesh.c
+  src/qaws/internal/qaws_internal_sparse.c
   src/qaws/qaws_bezier.c
   src/qaws/qaws_hermite.c
   src/qaws/qaws_catmull_rom.c

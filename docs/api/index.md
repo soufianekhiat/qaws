@@ -50,6 +50,8 @@ For concepts and design, start at [../index.md](../index.md).
 | [motion.md](motion.md) | `qaws_motion.h` |
 | [transform.md](transform.md) | `qaws_transform.h` |
 | [inspect.md](inspect.md) | `qaws_inspect.h` |
+| [inspect_intersect.md](inspect_intersect.md) | `qaws_inspect_intersect.h` (curve intersections and surface geodesics) |
+| [surface_intersect.md](surface_intersect.md) | `qaws_surface_intersect.h` (surface-surface intersection by marching) |
 
 ## Views and batches
 
@@ -57,7 +59,9 @@ For concepts and design, start at [../index.md](../index.md).
 |---|---|
 | [view.md](view.md) | `qaws_view.h` (borrowed curves and surfaces over host arrays) |
 | [curve_batch.md](curve_batch.md) | `qaws_curve_batch.h` |
+| [curve_batch_intersect.md](curve_batch_intersect.md) | `qaws_curve_batch_intersect.h` (intersections of many curves, level crossings) |
 | [surface_batch.md](surface_batch.md) | `qaws_surface_batch.h` |
+| [surface_batch_intersect.md](surface_batch_intersect.md) | `qaws_surface_batch_intersect.h` (batched surface intersections and ray casts) |
 
 ## Operations, conversion, import and export
 
@@ -86,6 +90,10 @@ For concepts and design, start at [../index.md](../index.md).
 |---|---|
 | [path.md](path.md) | `qaws_path.h` |
 | [clip.md](clip.md) | `qaws_clip.h` |
+| [clip_engine.md](clip_engine.md) | `qaws_clip_engine.h` (Booleans on regions of curves, float) |
+| [clip_int.md](clip_int.md) | `qaws_clip_int.h` (exact Booleans on int64 polygons) |
+| [rectclip.md](rectclip.md) | `qaws_rectclip.h` (rectangle clipping, Minkowski sums) |
+| [offset.md](offset.md) | `qaws_offset.h` (offsets of curve paths and int64 polygons) |
 | [boolean_2d.md](boolean_2d.md) | `qaws_boolean_2d.h` |
 
 ## Exact kernel

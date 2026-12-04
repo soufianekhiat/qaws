@@ -63,6 +63,24 @@ add_executable(
   83_path.c
   84_interpolating_offset.c
   85_shatter.c
+  20_intersection.c
+  27_svg_analysis.c
+  29_obj_curves.c
+  33_advanced_inspection.c
+  40_surface_intersect.c
+  41_curve_projection.c
+  43_boolean_2d.c
+  44_geodesic.c
+  54_diff_implicit.c
+  79_curve_batch.c
+  89_clip.c
+  86_clip64.c
+  87_offset.c
+  88_rectclip.c
+  90_offset_curves.c
+  93_offset_parity.c
+  94_polytree.c
+  95_jobs.c
 140_eval_limits.c
 141_eval_threads.c
 142_curve_view.c
