@@ -83,6 +83,8 @@
 #include "qaws_triangulate.h"
 #include "qaws_region_sample.h"
 #include "qaws_skeleton.h"
+#include "qaws_surface_region.h"
+#include "qaws_shell_region.h"
 #include "qaws_exact.h"
 #include "qaws_batch_executor.h"
 #include "qaws_motion.h"

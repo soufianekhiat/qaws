@@ -75,6 +75,15 @@ extern int test_82_curve_extract_main(void);
 extern int test_83_path_main(void);
 extern int test_84_interpolating_offset_main(void);
 extern int test_85_shatter_main(void);
+extern int test_101_surface_geodesic_main(void);
+extern int test_102_surface_region_main(void);
+extern int test_103_surface_offset_main(void);
+extern int test_104_surface_sample_main(void);
+extern int test_106_surface_medial_main(void);
+extern int test_107_shell_region_main(void);
+extern int test_108_shell_trimmed_main(void);
+extern int test_109_geodesic_enclosure_main(void);
+extern int test_110_geodesic_query_main(void);
 extern int test_99_skeleton_main(void);
 extern int test_98_region_sample_main(void);
 extern int test_91_triangulate_main(void);
@@ -185,6 +194,15 @@ static test_suite const g_test_suites[] = {
 	{"83_path", test_83_path_main},
 	{"84_interpolating_offset", test_84_interpolating_offset_main},
 	{"85_shatter", test_85_shatter_main},
+{"101_surface_geodesic", test_101_surface_geodesic_main},
+{"102_surface_region", test_102_surface_region_main},
+{"103_surface_offset", test_103_surface_offset_main},
+{"104_surface_sample", test_104_surface_sample_main},
+{"106_surface_medial", test_106_surface_medial_main},
+{"107_shell_region", test_107_shell_region_main},
+{"108_shell_trimmed", test_108_shell_trimmed_main},
+{"109_geodesic_enclosure", test_109_geodesic_enclosure_main},
+{"110_geodesic_query", test_110_geodesic_query_main},
 {"99_skeleton", test_99_skeleton_main},
 {"98_region_sample", test_98_region_sample_main},
 {"91_triangulate", test_91_triangulate_main},

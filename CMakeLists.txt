@@ -64,6 +64,11 @@ set(QAWS_SOURCES
   src/qaws/qaws_curve_batch.c
   src/qaws/qaws_view.c
   src/qaws/qaws_surface_batch.c
+  src/qaws/qaws_surface_region.c
+  src/qaws/qaws_shell_region.c
+  src/qaws/qaws_surface_geodesic.c
+  src/qaws/qaws_surface_query.c
+  src/qaws/qaws_surface_geodesic_enclose.c
   src/qaws/qaws_skeleton.c
   src/qaws/qaws_region_sample.c
   src/qaws/qaws_triangulate.c

@@ -98,6 +98,8 @@ For concepts and design, start at [../index.md](../index.md).
 | [boolean_2d.md](boolean_2d.md) | `qaws_boolean_2d.h` |
 | [region_sample.md](region_sample.md) | `qaws_region_sample.h` (area-uniform sampling of 2D regions) |
 | [skeleton.md](skeleton.md) | `qaws_skeleton.h` (straight, mitered and curved skeletons) |
+| [surface_region.md](surface_region.md) | `qaws_surface_region.h` (curves and regions on a parametric surface) |
+| [shell_region.md](shell_region.md) | `qaws_shell_region.h` (curves and regions across shell faces) |
 
 ## Exact kernel
 

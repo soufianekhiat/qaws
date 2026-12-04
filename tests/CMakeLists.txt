@@ -63,6 +63,15 @@ add_executable(
   83_path.c
   84_interpolating_offset.c
   85_shatter.c
+  101_surface_geodesic.c
+  102_surface_region.c
+  103_surface_offset.c
+  104_surface_sample.c
+  106_surface_medial.c
+  107_shell_region.c
+  108_shell_trimmed.c
+  109_geodesic_enclosure.c
+  110_geodesic_query.c
   99_skeleton.c
   98_region_sample.c
   91_triangulate.c
