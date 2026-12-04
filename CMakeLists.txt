@@ -78,9 +78,6 @@ set(QAWS_SOURCES
   src/qaws/qaws_rectclip.c
   src/qaws/qaws_offset.c
   src/qaws/qaws_offset_int.c
-  src/qaws/qaws_inspect_intersect.c
-  src/qaws/qaws_curve_batch_intersect.c
-  src/qaws/qaws_surface_batch_intersect.c
   src/qaws/qaws_surface_intersect.c
   src/qaws/qaws_jobs.c
   src/qaws/internal/qaws_internal_mesh.c
@@ -128,6 +125,7 @@ src/qaws/qaws_transform.c
   src/qaws/qaws_surface_offset.c
   src/qaws/qaws_surface_trim.c
   src/qaws/qaws_shatter.c
+  src/qaws/qaws_shatter_surface.c
   src/qaws/qaws_surface_tspline.c
   src/qaws/qaws_surface_subdiv.c
   src/qaws/qaws_brep.c

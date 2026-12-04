@@ -5,7 +5,6 @@
 #include <math.h>
 #include <string.h>
 
-/* split by tools/splitc.py: shared between qaws_exact_curve_surface.c and its moved part */
 #define cs_alloc QAWS_SFX(qaws_internal_exact_cs_cs_alloc)
 #define cs_free QAWS_SFX(qaws_internal_exact_cs_cs_free)
 
