@@ -64,6 +64,7 @@ set(QAWS_SOURCES
   src/qaws/qaws_curve_batch.c
   src/qaws/qaws_view.c
   src/qaws/qaws_surface_batch.c
+  src/qaws/qaws_triangulate.c
   src/qaws/qaws_clip_engine.c
   src/qaws/qaws_clip_int.c
   src/qaws/qaws_boolean_2d.c

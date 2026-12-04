@@ -94,6 +94,7 @@ For concepts and design, start at [../index.md](../index.md).
 | [clip_int.md](clip_int.md) | `qaws_clip_int.h` (exact Booleans on int64 polygons) |
 | [rectclip.md](rectclip.md) | `qaws_rectclip.h` (rectangle clipping, Minkowski sums) |
 | [offset.md](offset.md) | `qaws_offset.h` (offsets of curve paths and int64 polygons) |
+| [triangulate.md](triangulate.md) | `qaws_triangulate.h` (meshing regions of curves: `qaws_mesh_2d`) |
 | [boolean_2d.md](boolean_2d.md) | `qaws_boolean_2d.h` |
 
 ## Exact kernel
