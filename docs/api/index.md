@@ -97,6 +97,7 @@ For concepts and design, start at [../index.md](../index.md).
 | [triangulate.md](triangulate.md) | `qaws_triangulate.h` (meshing regions of curves: `qaws_mesh_2d`) |
 | [boolean_2d.md](boolean_2d.md) | `qaws_boolean_2d.h` |
 | [region_sample.md](region_sample.md) | `qaws_region_sample.h` (area-uniform sampling of 2D regions) |
+| [skeleton.md](skeleton.md) | `qaws_skeleton.h` (straight, mitered and curved skeletons) |
 
 ## Exact kernel
 
