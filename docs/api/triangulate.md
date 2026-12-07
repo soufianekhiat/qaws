@@ -123,8 +123,9 @@ with `all_quads`) stay triangles. `progress` (NULL: none): the stages
 pairs (done of the edges), match (of its passes), split and smooth (of the
 iterations), cancel polled through them.
 
-Both work on a copy written back at the end, so a cancel leaves the mesh
-untouched. Statuses: `QAWS_STATUS_OK`; `QAWS_STATUS_INVALID_ARGUMENT` for a
+Both carry every vertex attribute onto the new vertices (see Vertex
+attributes). Both work on a copy written back at the end, so a cancel or an
+allocation failure leaves the mesh, attributes included, untouched. Statuses: `QAWS_STATUS_OK`; `QAWS_STATUS_INVALID_ARGUMENT` for a
 NULL mesh (and, for remeshing, when `target_length <= 0` without a
 `size_fn`); `QAWS_STATUS_UNSUPPORTED_OPERATION` on a mesh already
 quadrangulated or made from arrays;
@@ -286,8 +287,17 @@ qaws_status qaws_mesh_2d_remove_attribute(qaws_mesh_2d* mesh, unsigned int attri
 - `QAWS_STATUS_INVALID_ARGUMENT` for a NULL mesh, `out_attribute`, `desc`
   or `set`'s values, components outside 1..16, an unknown rule, or an
   attribute index out of range.
-- Remeshing and quadrangulation rebuild the vertices and drop every
-  attribute.
+- Remeshing and quadrangulation rebuild the vertices and carry every
+  attribute over, its desc and index kept (`get_attribute_count`
+  unchanged). Each new vertex takes its values from the mesh before the
+  call, by the attribute's rule: a vertex at the exact position of a vertex
+  before keeps that vertex's values bit for bit (so vertices that do not
+  move keep theirs); any other mixes the corners of the triangle before
+  that holds it, barycentrically; one outside every triangle before (a
+  boundary or constraint vertex placed on a curved curve, or off by
+  round-off) mixes the ends of the nearest edge by where it projects there.
+  The triangles are bucketed on a uniform grid, so the cost stays about
+  linear in the vertex count.
 
 ## Numbers
 
@@ -307,7 +317,7 @@ Test 91 checks these in f64 and f32:
 | Progress | a refined disc, remeshed and quadrangulated, as without progress; a cancel at any poll leaves no mesh |
 | Edits on a square from arrays | a flip there and back; diagonal split at its midpoint, face split at its centroid, a collapse: 4, 6, 4 triangles, area 1; nine refusals (border flip, outside point, corner across an inner edge, a fold, no edge, no face, no vertex) with the mesh unchanged; boundary splits: 6 boundary edges; every directed edge once, boundary consistent; attributes: positions as a LINEAR attribute stay exact, an ANGLE across the seam mixes to pi, NORMALIZED to (sqrt(1/2), sqrt(1/2)), NEAREST takes a's id |
 | Edits beside a quadrilateral | a split of its edges and a collapse onto its corner unsupported; the triangle split |
-| Edits on a constrained square | boundary and constraint splits: feature edges split, new vertices on their curves; constraint flip, box-corner collapse and a boundary vertex across an inner edge refused, mesh unchanged; a free flip, a free collapse and a slide along the boundary keep area 16; remeshing after the edits runs and drops the attributes |
+| Edits on a constrained square | boundary and constraint splits: feature edges split, new vertices on their curves; constraint flip, box-corner collapse and a boundary vertex across an inner edge refused, mesh unchanged; a free flip, a free collapse and a slide along the boundary keep area 16; remeshing, then quadrangulation (all quads, 4 smoothings), after the edits carry the attributes: positions as a LINEAR attribute equal the new vertices within 1e-9 of the extent (1e-4 in f32), a constant stays constant, NEAREST ids stay among the old ones, the 3 descs kept |
 
 Test 129 reads an annulus through the corner-store view, before and after
 quadrangulation, and edits a square made from arrays. Figure 8 of

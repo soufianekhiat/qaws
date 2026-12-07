@@ -2187,15 +2187,23 @@ static int tg_smooth(rm_ctx* x)
 	return (int)moved;
 }
 
+static int te_carry(qaws_mesh_2d const* m, rm_ctx const* x, unsigned int const* map, qaws_scalar* const* av);
+
 /* the working mesh back into the output arrays (unused vertices dropped):
-   its live triangles, and quads (4 working indices each) if given */
+   its live triangles, and quads (4 working indices each) if given; the
+   attributes carried over from the old output. Everything is allocated
+   before the old output is freed, so a failure leaves the mesh as it was. */
 static int rm_store(rm_ctx* x, unsigned int const* quads, unsigned int nq)
 {
 	qaws_mesh_2d* m = x->m;
 	unsigned int* map = (unsigned int*)qaws_internal_malloc(qaws_internal_mul2(sizeof(unsigned int), (x->nv + 1)));
+	qaws_scalar** av = (qaws_scalar**)qaws_internal_zalloc((size_t)m->nattr + 1, sizeof(qaws_scalar*));
+	double *ov, *ovt, *obt;
+	unsigned int *ovc, *otri, *oquad, *obe, *obc;
+	unsigned char* obk;
 	unsigned int i, k, kind, nt = 0, nv = 0;
-	if (!map) return 0;
-	te_attr_clear(m);   /* the vertices change: attributes are dropped */
+	int ok;
+	if (!map || !av) { qaws_internal_free(map); qaws_internal_free(av); return 0; }
 	for (i = 0; i < x->nv; i++) map[i] = TM_NONE;
 	for (i = 0; i < x->nt; i++)
 		if (x->tri[3 * i] != TM_NONE)
@@ -2205,18 +2213,31 @@ static int rm_store(rm_ctx* x, unsigned int const* quads, unsigned int nq)
 		}
 	for (i = 0; i < nq; i++)
 		for (k = 0; k < 4; k++) if (map[quads[4 * i + k]] == TM_NONE) map[quads[4 * i + k]] = nv++;
+	ov = (double*)qaws_internal_malloc(qaws_internal_mul3(sizeof(double), 2, (nv + 1)));
+	ovc = (unsigned int*)qaws_internal_malloc(qaws_internal_mul2(sizeof(unsigned int), (nv + 1)));
+	ovt = (double*)qaws_internal_malloc(qaws_internal_mul2(sizeof(double), (nv + 1)));
+	otri = (unsigned int*)qaws_internal_malloc(qaws_internal_mul3(sizeof(unsigned int), 3, (nt + 1)));
+	oquad = (unsigned int*)qaws_internal_malloc(qaws_internal_mul3(sizeof(unsigned int), 4, (nq + 1)));
+	obe = (unsigned int*)qaws_internal_malloc(qaws_internal_mul3(sizeof(unsigned int), 2, (x->nb + 1)));
+	obc = (unsigned int*)qaws_internal_malloc(qaws_internal_mul2(sizeof(unsigned int), (x->nb + 1)));
+	obt = (double*)qaws_internal_malloc(qaws_internal_mul3(sizeof(double), 2, (x->nb + 1)));
+	obk = (unsigned char*)qaws_internal_malloc(x->nb + 1);
+	ok = ov && ovc && ovt && otri && oquad && obe && obc && obt && obk;
+	for (i = 0; ok && i < m->nattr; i++)
+		ok = (av[i] = (qaws_scalar*)qaws_internal_malloc(qaws_internal_mul3(sizeof(qaws_scalar), m->attr[i].comps, (nv + 1)))) != NULL;
+	if (ok) ok = te_carry(m, x, map, av);
+	if (!ok)
+	{
+		qaws_internal_free(ov); qaws_internal_free(otri); qaws_internal_free(ovc); qaws_internal_free(ovt); qaws_internal_free(obe); qaws_internal_free(obc); qaws_internal_free(obt); qaws_internal_free(obk); qaws_internal_free(oquad);
+		for (i = 0; i < m->nattr; i++) qaws_internal_free(av[i]);
+		qaws_internal_free(av); qaws_internal_free(map);
+		return 0;
+	}
 	qaws_internal_free(m->ov); qaws_internal_free(m->otri); qaws_internal_free(m->ovc); qaws_internal_free(m->ovt); qaws_internal_free(m->obe); qaws_internal_free(m->obc); qaws_internal_free(m->obt); qaws_internal_free(m->obk); qaws_internal_free(m->oquad);
-	m->ov = (double*)qaws_internal_malloc(qaws_internal_mul3(sizeof(double), 2, (nv + 1)));
-	m->ovc = (unsigned int*)qaws_internal_malloc(qaws_internal_mul2(sizeof(unsigned int), (nv + 1)));
-	m->ovt = (double*)qaws_internal_malloc(qaws_internal_mul2(sizeof(double), (nv + 1)));
-	m->otri = (unsigned int*)qaws_internal_malloc(qaws_internal_mul3(sizeof(unsigned int), 3, (nt + 1)));
-	m->oquad = (unsigned int*)qaws_internal_malloc(qaws_internal_mul3(sizeof(unsigned int), 4, (nq + 1)));
-	m->obe = (unsigned int*)qaws_internal_malloc(qaws_internal_mul3(sizeof(unsigned int), 2, (x->nb + 1)));
-	m->obc = (unsigned int*)qaws_internal_malloc(qaws_internal_mul2(sizeof(unsigned int), (x->nb + 1)));
-	m->obt = (double*)qaws_internal_malloc(qaws_internal_mul3(sizeof(double), 2, (x->nb + 1)));
-	m->obk = (unsigned char*)qaws_internal_malloc(x->nb + 1);
+	for (i = 0; i < m->nattr; i++) { qaws_internal_free(m->attr[i].v); m->attr[i].v = av[i]; }
+	qaws_internal_free(av);
+	m->ov = ov; m->ovc = ovc; m->ovt = ovt; m->otri = otri; m->oquad = oquad; m->obe = obe; m->obc = obc; m->obt = obt; m->obk = obk;
 	m->onv = m->ont = m->onbe = m->once = m->onq = 0;
-	if (!m->ov || !m->ovc || !m->ovt || !m->otri || !m->oquad || !m->obe || !m->obc || !m->obt || !m->obk) { qaws_internal_free(map); return 0; }
 	for (i = 0; i < x->nv; i++)
 		if (map[i] != TM_NONE)
 		{
@@ -2900,40 +2921,205 @@ static void te_tri_remove(qaws_mesh_2d* m, unsigned int t)
 	memmove(m->otri + 3 * (size_t)t, m->otri + 3 * (size_t)m->ont, sizeof(unsigned int) * 3);
 }
 
+/* attribute at's values at out mixed by its rule from the n vertices src with weights w (summing to 1); out may be one of theirs */
+static void te_mix_values(te_attr const* at, qaws_scalar* out, unsigned int const* src, double const* w, unsigned int n)
+{
+	unsigned int j, c, nc = at->comps, best = 0;
+	double r[16], len = 0;
+	for (j = 1; j < n; j++)
+		if (w[j] > w[best]) best = j;
+	for (c = 0; c < nc; c++)
+	{
+		double base = (double)at->v[(size_t)src[0] * nc + c];
+		r[c] = 0;
+		for (j = 0; j < n; j++)
+		{
+			double x = (double)at->v[(size_t)src[j] * nc + c];
+			if (at->rule == QAWS_MESH_2D_ATTRIBUTE_ANGLE) x -= 2 * TM_PI * floor((x - base) / (2 * TM_PI) + 0.5);
+			r[c] += w[j] * x;
+		}
+		if (at->rule == QAWS_MESH_2D_ATTRIBUTE_NEAREST) r[c] = (double)at->v[(size_t)src[best] * nc + c];
+		if (at->rule == QAWS_MESH_2D_ATTRIBUTE_ANGLE)
+		{
+			r[c] = fmod(r[c] + TM_PI, 2 * TM_PI);
+			if (r[c] <= 0) r[c] += 2 * TM_PI;
+			r[c] -= TM_PI;
+		}
+		len += r[c] * r[c];
+	}
+	len = sqrt(len);
+	for (c = 0; c < nc; c++)
+		out[c] = (qaws_scalar)(at->rule == QAWS_MESH_2D_ATTRIBUTE_NORMALIZED && len > 0 ? r[c] / len : r[c]);
+}
+
 /* every attribute of vertex dst mixed from the n vertices src with weights w (summing to 1); dst may be among src */
 static void te_mix(qaws_mesh_2d* m, unsigned int dst, unsigned int const* src, double const* w, unsigned int n)
 {
-	unsigned int i, j, c;
+	unsigned int i;
 	for (i = 0; i < m->nattr; i++)
-	{
-		te_attr* at = &m->attr[i];
-		unsigned int nc = at->comps, best = 0;
-		double r[16], len = 0;
-		for (j = 1; j < n; j++)
-			if (w[j] > w[best]) best = j;
-		for (c = 0; c < nc; c++)
+		te_mix_values(&m->attr[i], m->attr[i].v + (size_t)dst * m->attr[i].comps, src, w, n);
+}
+
+/* the output triangles bucketed on a uniform grid of about one triangle per cell */
+typedef struct te_grid
+{
+	double lo[2], cell;
+	int nx, ny;
+	unsigned int* first;        /* nx * ny + 1 offsets into item */
+	unsigned int* item;         /* the triangles whose bounding box meets each cell */
+} te_grid;
+
+static int te_grid_cell(te_grid const* g, double v, int axis)
+{
+	double f = (v - g->lo[axis]) / g->cell;
+	int n = axis ? g->ny : g->nx;
+	return f <= 0 ? 0 : f >= (double)(n - 1) ? n - 1 : (int)f;
+}
+
+static int te_grid_build(te_grid* g, qaws_mesh_2d const* m)
+{
+	double hi[2], w, h;
+	unsigned int i, k, pass;
+	size_t cells, c;
+	g->lo[0] = hi[0] = m->ov[0];
+	g->lo[1] = hi[1] = m->ov[1];
+	for (i = 1; i < m->onv; i++)
+		for (k = 0; k < 2; k++)
 		{
-			double base = (double)at->v[(size_t)src[0] * nc + c];
-			r[c] = 0;
-			for (j = 0; j < n; j++)
-			{
-				double x = (double)at->v[(size_t)src[j] * nc + c];
-				if (at->rule == QAWS_MESH_2D_ATTRIBUTE_ANGLE) x -= 2 * TM_PI * floor((x - base) / (2 * TM_PI) + 0.5);
-				r[c] += w[j] * x;
-			}
-			if (at->rule == QAWS_MESH_2D_ATTRIBUTE_NEAREST) r[c] = (double)at->v[(size_t)src[best] * nc + c];
-			if (at->rule == QAWS_MESH_2D_ATTRIBUTE_ANGLE)
-			{
-				r[c] = fmod(r[c] + TM_PI, 2 * TM_PI);
-				if (r[c] <= 0) r[c] += 2 * TM_PI;
-				r[c] -= TM_PI;
-			}
-			len += r[c] * r[c];
+			if (m->ov[2 * (size_t)i + k] < g->lo[k]) g->lo[k] = m->ov[2 * (size_t)i + k];
+			if (m->ov[2 * (size_t)i + k] > hi[k]) hi[k] = m->ov[2 * (size_t)i + k];
 		}
-		len = sqrt(len);
-		for (c = 0; c < nc; c++)
-			at->v[(size_t)dst * nc + c] = (qaws_scalar)(at->rule == QAWS_MESH_2D_ATTRIBUTE_NORMALIZED && len > 0 ? r[c] / len : r[c]);
+	w = hi[0] - g->lo[0]; h = hi[1] - g->lo[1];
+	/* no more cells across either side than triangles */
+	g->cell = sqrt(w * h / m->ont);
+	if (g->cell < (w > h ? w : h) / m->ont) g->cell = (w > h ? w : h) / m->ont;
+	if (!(g->cell > 0)) g->cell = 1;
+	g->nx = (int)(w / g->cell) + 1; g->ny = (int)(h / g->cell) + 1;
+	cells = (size_t)g->nx * (size_t)g->ny;
+	g->first = (unsigned int*)qaws_internal_zalloc(cells + 1, sizeof(unsigned int));
+	if (!g->first) return 0;
+	for (pass = 0; pass < 2; pass++)
+	{
+		for (i = 0; i < m->ont; i++)
+		{
+			unsigned int const* v = m->otri + 3 * (size_t)i;
+			double const *a = m->ov + 2 * (size_t)v[0], *b = m->ov + 2 * (size_t)v[1], *d = m->ov + 2 * (size_t)v[2];
+			int x0 = te_grid_cell(g, fmin(a[0], fmin(b[0], d[0])), 0), x1 = te_grid_cell(g, fmax(a[0], fmax(b[0], d[0])), 0);
+			int y0 = te_grid_cell(g, fmin(a[1], fmin(b[1], d[1])), 1), y1 = te_grid_cell(g, fmax(a[1], fmax(b[1], d[1])), 1);
+			int x, y;
+			for (y = y0; y <= y1; y++)
+				for (x = x0; x <= x1; x++)
+				{
+					c = (size_t)y * g->nx + x;
+					if (pass) g->item[g->first[c]++] = i;
+					else g->first[c + 1]++;
+				}
+		}
+		if (!pass)
+		{
+			for (c = 0; c < cells; c++) g->first[c + 1] += g->first[c];
+			g->item = (unsigned int*)qaws_internal_malloc(qaws_internal_mul2(sizeof(unsigned int), (size_t)g->first[cells] + 1));
+			if (!g->item) return 0;
+		}
 	}
+	/* the fill moved each offset to the next cell's: back by one */
+	for (c = cells; c > 0; c--) g->first[c] = g->first[c - 1];
+	g->first[0] = 0;
+	return 1;
+}
+
+/* how far p lies from triangle t, and the vertices and weights of its
+   nearest point there: barycentric inside, along the nearest edge outside;
+   -1 with that corner alone when p is exactly a corner */
+static double te_tri_near(qaws_mesh_2d const* m, unsigned int t, double const* p, unsigned int* src, double* w, unsigned int* n)
+{
+	unsigned int const* v = m->otri + 3 * (size_t)t;
+	double const* c[3];
+	double area, l[3], best = HUGE_VAL;
+	unsigned int k;
+	for (k = 0; k < 3; k++)
+	{
+		c[k] = m->ov + 2 * (size_t)v[k];
+		if (c[k][0] == p[0] && c[k][1] == p[1]) { src[0] = v[k]; w[0] = 1; *n = 1; return -1; }
+	}
+	area = te_cross(c[0], c[1], c[2]);
+	l[0] = te_cross(p, c[1], c[2]); l[1] = te_cross(c[0], p, c[2]); l[2] = te_cross(c[0], c[1], p);
+	if (area > 0 && l[0] >= 0 && l[1] >= 0 && l[2] >= 0)
+	{
+		for (k = 0; k < 3; k++) { src[k] = v[k]; w[k] = l[k] / area; }
+		*n = 3;
+		return 0;
+	}
+	for (k = 0; k < 3; k++)
+	{
+		double const *a = c[k], *b = c[(k + 1) % 3];
+		double s = te_along(a, b, p), dx = a[0] + s * (b[0] - a[0]) - p[0], dy = a[1] + s * (b[1] - a[1]) - p[1], d = dx * dx + dy * dy;
+		if (d < best) { best = d; src[0] = v[k]; src[1] = v[(k + 1) % 3]; w[0] = 1 - s; w[1] = s; *n = 2; }
+	}
+	return sqrt(best);
+}
+
+/* p located on the output triangles: the nearest triangle's te_tri_near,
+   searched over grid rings around p's cell until no closer one can be left */
+static unsigned int te_locate(qaws_mesh_2d const* m, te_grid const* g, double const* p, unsigned int* src, double* w)
+{
+	int cx = te_grid_cell(g, p[0], 0), cy = te_grid_cell(g, p[1], 1), r, x, y, rmax = g->nx > g->ny ? g->nx : g->ny;
+	unsigned int n = 0, tn, ts[3], j;
+	double best = HUGE_VAL, tw[3];
+	for (r = 0; r <= rmax; r++)
+	{
+		for (y = cy - r; y <= cy + r; y++)
+		{
+			if (y < 0 || y >= g->ny) continue;
+			for (x = cx - r; x <= cx + r; x += (y == cy - r || y == cy + r || !r) ? 1 : 2 * r)
+			{
+				size_t c = (size_t)y * g->nx + x;
+				unsigned int i;
+				if (x < 0 || x >= g->nx) continue;
+				for (i = g->first[c]; i < g->first[c + 1]; i++)
+				{
+					double d = te_tri_near(m, g->item[i], p, ts, tw, &tn);
+					if (d < best)
+					{
+						best = d; n = tn;
+						for (j = 0; j < tn; j++) { src[j] = ts[j]; w[j] = tw[j]; }
+						if (d < 0) return n;
+					}
+				}
+			}
+		}
+		/* cells r + 1 rings out lie at least r cells away */
+		if (best <= r * g->cell) break;
+	}
+	return n;
+}
+
+/* every attribute of the old output onto the stored vertices (map: working
+   vertex to stored one, TM_NONE when unused), into av: a working vertex
+   still at its loaded position keeps its values, any other takes them by
+   its attribute's rule from where it lies on the old triangles */
+static int te_carry(qaws_mesh_2d const* m, rm_ctx const* x, unsigned int const* map, qaws_scalar* const* av)
+{
+	te_grid g;
+	unsigned int i, a, n, src[3];
+	double w[3];
+	if (!m->nattr || !m->ont) return 1;
+	memset(&g, 0, sizeof(g));
+	if (!te_grid_build(&g, m)) { qaws_internal_free(g.first); qaws_internal_free(g.item); return 0; }
+	for (i = 0; i < x->nv; i++)
+	{
+		if (map[i] == TM_NONE) continue;
+		if (i < m->onv && x->p[2 * (size_t)i] == m->ov[2 * (size_t)i] && x->p[2 * (size_t)i + 1] == m->ov[2 * (size_t)i + 1]) { n = 1; src[0] = i; }
+		else n = te_locate(m, &g, x->p + 2 * (size_t)i, src, w);
+		for (a = 0; a < m->nattr; a++)
+		{
+			te_attr const* at = &m->attr[a];
+			if (n == 1) memcpy(av[a] + (size_t)map[i] * at->comps, at->v + (size_t)src[0] * at->comps, sizeof(qaws_scalar) * at->comps);
+			else te_mix_values(at, av[a] + (size_t)map[i] * at->comps, src, w, n);
+		}
+	}
+	qaws_internal_free(g.first); qaws_internal_free(g.item);
+	return 1;
 }
 
 /* a new last vertex at p (reserved before), free of curves */

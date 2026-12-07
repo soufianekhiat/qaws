@@ -196,7 +196,14 @@ qaws_status qaws_mesh_2d_split_face(unsigned int* out_vertex, qaws_mesh_2d* mesh
 
 /*
  * Vertex attributes: components values per vertex, kept through the edits
- * above. Remeshing and quadrangulation drop every attribute.
+ * above, remeshing and quadrangulation (each attribute's desc and index
+ * kept). After remeshing or quadrangulation a vertex at the exact position
+ * of a vertex before keeps that vertex's values bit for bit; any other
+ * vertex mixes by the rule the corners of the triangle before that holds it
+ * (barycentric), or, outside every triangle (a boundary vertex placed on a
+ * curved curve), the ends of the nearest edge (weighted by where it
+ * projects there). An allocation failure there leaves the mesh, attributes
+ * included, as it was.
  */
 #ifndef QAWS_ENUM_QAWS_MESH_2D_ATTRIBUTE_RULE
 #define QAWS_ENUM_QAWS_MESH_2D_ATTRIBUTE_RULE

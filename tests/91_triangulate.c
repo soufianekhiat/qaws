@@ -866,6 +866,29 @@ static double trt_attr_off(qaws_mesh_2d const* m, unsigned int att)
 	return off;
 }
 
+/* attributes carried through a remesh or quadrangulation: att the positions (LINEAR, 2 components) within tol of
+   the vertices, att + 1 a constant 7 (LINEAR) within tol, att + 2 ids (NEAREST) among the integers below ids; the
+   faults */
+static unsigned int trt_carried(qaws_mesh_2d const* m, unsigned int att, unsigned int ids, double tol)
+{
+	qaws_scalar const *c = NULL, *id = NULL;
+	qaws_mesh_2d_attribute_desc d0, d1, d2;
+	unsigned int i, bad = 0;
+	if (qaws_mesh_2d_get_attribute_count(m) != 3 || qaws_mesh_2d_get_attribute(NULL, &d0, m, att) != QAWS_STATUS_OK
+		|| qaws_mesh_2d_get_attribute(&c, &d1, m, att + 1) != QAWS_STATUS_OK || qaws_mesh_2d_get_attribute(&id, &d2, m, att + 2) != QAWS_STATUS_OK)
+		return 1000000;
+	bad += d0.components != 2 || d0.rule != QAWS_MESH_2D_ATTRIBUTE_LINEAR;
+	bad += d1.components != 1 || d1.rule != QAWS_MESH_2D_ATTRIBUTE_LINEAR;
+	bad += d2.components != 1 || d2.rule != QAWS_MESH_2D_ATTRIBUTE_NEAREST;
+	bad += !(trt_attr_off(m, att) <= tol);
+	for (i = 0; i < qaws_mesh_2d_get_vertex_count(m); i++)
+	{
+		bad += !(fabs((double)c[i] - 7) <= tol);
+		bad += id[i] != floor(id[i]) || id[i] < 0 || id[i] >= (qaws_scalar)ids;
+	}
+	return bad;
+}
+
 static double trt_area(qaws_mesh_2d const* m)
 {
 	trt_stats s;
@@ -988,7 +1011,7 @@ static void test_edits(void)
 
 /* edits on a triangulated square with a constraint along y = 1: boundary and constraint splits stay on their curves
    and split the feature edges, a constraint flip and corner collapses refused, free flips and collapses keep the area;
-   remeshing still runs after and drops the attributes */
+   remeshing and quadrangulation after carry the attributes (positions, a constant, ids) onto the new vertices */
 static void test_edits_on_curves(void)
 {
 	static double const sq[8] = { 0, 0, 4, 0, 4, 4, 0, 4 };
@@ -1030,6 +1053,12 @@ static void test_edits_on_curves(void)
 	memset(&ad, 0, sizeof ad);
 	ad.components = 2; ad.rule = QAWS_MESH_2D_ATTRIBUTE_LINEAR;
 	qaws_mesh_2d_add_attribute(&att, m, pos, &ad);
+	ad.components = 1;
+	for (i = 0; i < nv0; i++) pos[i] = 7;
+	qaws_mesh_2d_add_attribute(&k, m, pos, &ad);
+	ad.rule = QAWS_MESH_2D_ATTRIBUTE_NEAREST;
+	for (i = 0; i < nv0; i++) pos[i] = (qaws_scalar)i;
+	qaws_mesh_2d_add_attribute(&k, m, pos, &ad);
 	free(pos);
 	/* a boundary edge and a constraint edge split at their midpoints */
 	qaws_mesh_2d_get_boundary_edge(e, m, 0);
@@ -1098,8 +1127,17 @@ static void test_edits_on_curves(void)
 		&& trt_attr_off(m, att) < (TRT_F32 ? 1e-5 : 1e-12), msg);
 	rm = qaws_mesh_2d_remesh(m, (qaws_scalar)0.5, NULL, NULL, 2, NULL);
 	trt_measure(m, &s);
-	sprintf(msg, "edited constrained square remeshed: %s, %u attributes left, area %.12f, %u faults", qaws_status_to_string(rm), qaws_mesh_2d_get_attribute_count(m), s.area, trt_check(m));
-	TEST_ASSERT(rm == QAWS_STATUS_OK && qaws_mesh_2d_get_attribute_count(m) == 0 && fabs(s.area - 16) < 1e-9 && trt_check(m) == 0, msg);
+	k = trt_carried(m, att, nv0, (TRT_F32 ? 1e-4 : 1e-9) * 4);
+	sprintf(msg, "edited constrained square remeshed: %s, %u vertices, %u attributes, positions attribute off by %.2e, %u attribute faults, area %.12f, %u faults",
+		qaws_status_to_string(rm), qaws_mesh_2d_get_vertex_count(m), qaws_mesh_2d_get_attribute_count(m), trt_attr_off(m, att), k, s.area, trt_check(m));
+	printf("  %s\n", msg);
+	TEST_ASSERT(rm == QAWS_STATUS_OK && k == 0 && fabs(s.area - 16) < 1e-9 && trt_check(m) == 0, msg);
+	rm = qaws_mesh_2d_quadrangulate(m, 1, 4, NULL);
+	k = trt_carried(m, att, nv0, (TRT_F32 ? 1e-4 : 1e-9) * 4);
+	sprintf(msg, "then quadrangulated (all quads, 4 smoothings): %s, %u vertices, %u attributes, positions attribute off by %.2e, %u attribute faults",
+		qaws_status_to_string(rm), qaws_mesh_2d_get_vertex_count(m), qaws_mesh_2d_get_attribute_count(m), trt_attr_off(m, att), k);
+	printf("  %s\n", msg);
+	TEST_ASSERT(rm == QAWS_STATUS_OK && k == 0, msg);
 	qaws_mesh_2d_destroy(m);
 	qaws_curve_destroy(box);
 	qaws_curve_destroy(line);
