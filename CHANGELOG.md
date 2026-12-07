@@ -4,13 +4,13 @@ All notable changes to Qaws are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow
 [Semantic Versioning](https://semver.org/).
 
-## [3.0.0] - Unreleased
+## [2.0.0] - Unreleased
 
-The first release since 1.0.0 (no 2.0.0 was published). The public API grows
+The first release since 1.0.0. The public API grows
 from 135 functions in 33 headers to 695 functions in 85 headers. Every 1.0.0
 function, type and macro is still there; 112 functions take their arguments in
 a new order, and the binary interface changes. Release notes:
-[RELEASE_NOTE_3_0_0.md](RELEASE_NOTE_3_0_0.md).
+[RELEASE_NOTE_2_0_0.md](RELEASE_NOTE_2_0_0.md).
 
 ### Breaking changes
 
@@ -47,8 +47,8 @@ a new order, and the binary interface changes. Release notes:
   the call fails with `QAWS_STATUS_ALLOCATION_FAILURE`. 1.0.0 had no such
   requirement (an 8-byte aligned `malloc` on a 32-bit host no longer
   qualifies).
-- `QAWS_VERSION` is 30000 (`QAWS_VERSION_STRING` "3.0.0"); the CMake package
-  version and the shared library's SOVERSION follow.
+- `QAWS_VERSION` is 20000 (`QAWS_VERSION_STRING` "2.0.0"); the CMake
+  replication's package version and SOVERSION follow.
 
 ### Added
 
@@ -212,12 +212,17 @@ a new order, and the binary interface changes. Release notes:
 
 #### Build
 
-- Both build systems compile each source twice through generated wrappers, one
-  per precision. CMake options: `QAWS_ENABLE_EXACT`, `QAWS_UNITY_BUILD` (one
-  translation unit per precision), `QAWS_AMALGAMATION` (a generated
-  `qaws.h` + `qaws.c` pair compiled once per precision) and
-  `QAWS_TEST_AMALGAMATION`. Sharpmake remains the primary build; CMake mirrors
-  it. See `docs/building.md`.
+- Sharpmake is the build of record: projects `Qaws` (static library),
+  `QawsTests` and `QawsAmalgam` (the generated `qaws.h` + `qaws.c` pair), in
+  configurations `{Debug,Release}_{f32,f64}[_simd]`. Every configuration
+  compiles each source twice through generated wrappers, once per precision,
+  so the library holds both; the scalar of a configuration only sets what the
+  tests' unsuffixed names mean. The exact kernel is always compiled. SIMD
+  configurations add AVX2 batch evaluation (`src/qaws/batch/`).
+- CMake replicates the Sharpmake build for hosts that use it, with matching
+  options: `QAWS_ENABLE_EXACT` (default on), `QAWS_ENABLE_SIMD`,
+  `QAWS_UNITY_BUILD` (one translation unit per precision),
+  `QAWS_AMALGAMATION` and `QAWS_TEST_AMALGAMATION`. See `docs/building.md`.
 - `tools/qaws_api_tool.c` generates `qaws_names.h` and checks the parameter
   convention (CTest `qaws_api_names`, `qaws_api_convention`).
 
@@ -240,12 +245,12 @@ a new order, and the binary interface changes. Release notes:
 
 - Nothing from 1.0.0.
 
-### Parameter order: 1.0.0 to 3.0.0
+### Parameter order: 1.0.0 to 2.0.0
 
 <details>
 <summary>The 112 functions whose arguments moved (names as declared)</summary>
 
-| Function | 1.0.0 order | 3.0.0 order |
+| Function | 1.0.0 order | 2.0.0 order |
 |---|---|---|
 | `qaws_arc_prepare_2d` | center, radius_x, radius_y, start_angle, end_angle, out_axis_u, out_axis_v, out_theta_start, out_theta_range | out_axis_u, out_axis_v, out_theta_start, out_theta_range, center, radius_x, radius_y, start_angle, end_angle |
 | `qaws_arc_prepare_3d` | center, normal, radius_x, radius_y, start_angle, end_angle, out_axis_u, out_axis_v, out_theta_start, out_theta_range | out_axis_u, out_axis_v, out_theta_start, out_theta_range, center, normal, radius_x, radius_y, start_angle, end_angle |

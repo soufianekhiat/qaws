@@ -197,7 +197,7 @@ As built (steps 1 and 2):
 4. `CONTRIBUTING.md`, the docs' snippets, the version and the changelog.
 5. Back to `repulsive`: the Repulsive Surfaces figures.
 
-Steps 1 to 4 are done (3.0.0). How step 3 went:
+Steps 1 to 4 are done (2.0.0). How step 3 went:
 
 - **The order of each declaration.** `qaws_api_tool survey -order` sorts a
   declaration's parameters by rank (stably) and prints the result as old

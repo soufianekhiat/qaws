@@ -86,7 +86,11 @@ Release), scalar (Float, Double) and SIMD (Off, On), named
 - Intermediates go to `tmp/<project>/<configuration>/`, libraries to
   `tmp/lib/`.
 
-## CMake
+## CMake (replicates Sharpmake)
+
+The CMake build reproduces what the Sharpmake projects build, for hosts that
+use CMake; Sharpmake stays the reference. Its options below match the Sharpmake
+configurations above.
 
 ### Basic build
 
@@ -96,7 +100,7 @@ cmake --build build --config Release
 ctest --test-dir build --build-config Release --output-on-failure
 ```
 
-CMake 3.20 or later. The project version is 3.0.0 (`QAWS_VERSION_STRING`
+CMake 3.20 or later. The project version is 2.0.0 (`QAWS_VERSION_STRING`
 in `qaws.h`).
 
 ### Options

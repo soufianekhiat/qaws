@@ -1,4 +1,4 @@
-# Qaws 3.0.0 Release Notes
+# Qaws 2.0.0 Release Notes
 
 **Release date:** unreleased
 
@@ -7,7 +7,7 @@ curves and surfaces in 2D and 3D: creation, evaluation, sampling, traversal,
 inspection, and now the geometry built on them, from 2D regions and their
 Booleans to regions on curved surfaces, certified predicates and derivatives.
 
-3.0.0 is the first release since 1.0.0 (no 2.0.0 was published). Everything
+2.0.0 is the first release since 1.0.0. Everything
 1.0.0 offered is still there. The API grows from 135 functions to 695, and it
 breaks source and binary compatibility in two ways, both mechanical:
 arguments follow one order everywhere, and the library holds both precisions.
@@ -45,7 +45,7 @@ The full list is in [CHANGELOG.md](CHANGELOG.md).
 ## Upgrading from 1.0.0
 
 1. **Rebuild.** Exported symbols carry a precision suffix now, so binaries
-   built against 1.0.0 do not link against 3.0.0. Source that uses the
+   built against 1.0.0 do not link against 2.0.0. Source that uses the
    unsuffixed names compiles as before; `QAWS_SCALAR_IS_FLOAT` (default 1)
    chooses what they mean.
 2. **Reorder arguments.** 112 functions follow the new order: outputs first,
@@ -58,7 +58,7 @@ The full list is in [CHANGELOG.md](CHANGELOG.md).
    ```c
    /* 1.0.0 */
    qaws_bezier_get_control_points(curve, out_points, capacity, &count);
-   /* 3.0.0 */
+   /* 2.0.0 */
    qaws_bezier_get_control_points(out_points, &count, curve, capacity);
    ```
 
@@ -139,10 +139,16 @@ The full list is in [CHANGELOG.md](CHANGELOG.md).
 
 ## Building
 
-Sharpmake is the primary build; CMake mirrors it. Each source compiles once per
-precision through generated wrappers. New CMake options: `QAWS_ENABLE_EXACT`
-(default on), `QAWS_UNITY_BUILD`, `QAWS_AMALGAMATION` (a `qaws.h` + `qaws.c`
-pair) and `QAWS_TEST_AMALGAMATION`. See [docs/building.md](docs/building.md).
+Sharpmake is the build of record: `buildsystem\bootstrap.bat` once, then
+`buildsystem\generate_projects.bat` writes `Qaws_vs2022_win64.sln` with the
+`Qaws`, `QawsTests` and `QawsAmalgam` projects in configurations
+`{Debug,Release}_{f32,f64}[_simd]`. Each source compiles once per precision
+through generated wrappers, so every configuration's library holds both.
+
+CMake replicates the Sharpmake build for hosts that use it, with matching
+options: `QAWS_ENABLE_EXACT`, `QAWS_ENABLE_SIMD`, `QAWS_UNITY_BUILD`,
+`QAWS_AMALGAMATION`, `QAWS_TEST_AMALGAMATION`. See
+[docs/building.md](docs/building.md).
 
 ## Known limits
 

@@ -11,7 +11,7 @@ objects.
 
 **Branches.** Development is on `meshing` (2.0.0), which contains
 `repulsive`, which contains `better_2D` (which `qaws_2_0_0` holds up to
-1aceb17). `parameter_convention` (3.0.0: the Alwan/Suwar/Abaad argument
+1aceb17). `parameter_convention` (2.0.0: the Alwan/Suwar/Abaad argument
 order, f32 AND f64 in one binary) branched from `repulsive` at 7a0c04c and is
 not merged: 14 commits on it, 63 on `meshing` since. A trial merge conflicts
 in 12 files (18 hunks); the real cost is the code written since in the old
@@ -325,7 +325,7 @@ claimed from a header alone.
 ## 10. Decisions for the user
 
 1. **Base branch.** Merge `parameter_convention` into `meshing` first, so
-   the new API is written once in the 3.0.0 order with f32 and f64 in one
+   the new API is written once in the 2.0.0 order with f32 and f64 in one
    binary (recommended: views of either element type then serve both
    computing precisions, and nothing is written twice); or build on
    `meshing` in the 2.0.0 order and convert later.
