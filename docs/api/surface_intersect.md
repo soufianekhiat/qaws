@@ -4,7 +4,7 @@ The intersection curves of two surfaces, found by a marching method with
 Newton refinement. Each result point carries its parameters on both
 surfaces and its 3D position. `qaws_ssi_point` is also the point type of
 the batched surface intersections
-([surface_batch_processing.md](surface_batch_intersect.md)), which are
+([surface_batch_intersect.md](surface_batch_intersect.md)), which are
 the better choice for many surfaces or when branches must not be missed.
 
 Declared for both precisions (see core.md).

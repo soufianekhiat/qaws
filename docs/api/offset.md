@@ -93,7 +93,7 @@ qaws_status qaws_offset_execute(qaws_clip_result** out_result, qaws_offset_desc 
 ```
 
 The offset region as a `qaws_clip_result` (paths and nesting as the
-Boolean operations, see [clip.md](../../../qaws/docs/api/clip.md)), owned
+Boolean operations, see [clip.md](clip.md)), owned
 by the caller and freed with `qaws_clip_result_destroy`.
 
 Statuses: `QAWS_STATUS_OK`; `QAWS_STATUS_INVALID_ARGUMENT` for a NULL

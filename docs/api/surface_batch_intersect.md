@@ -4,10 +4,10 @@ Intersections of many curves with many surfaces, of many surfaces with one
 another, and first hits of many rays, through one flattening and one grid.
 The descs, hit types, statistics and prepared sets are qaws's
 `qaws_surface_batch.h`
-([surface_batch.md](../../../qaws/docs/api/surface_batch.md)); the
+([surface_batch.md](surface_batch.md)); the
 intersection points are `qaws_ssi_point`
 ([surface_intersect.md](surface_intersect.md)); the flattening and the grid
-are those of [curve_batch_processing.md](curve_batch_intersect.md).
+are those of [curve_batch_intersect.md](curve_batch_intersect.md).
 
 Declared for both precisions (see core.md).
 

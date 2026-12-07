@@ -5,7 +5,7 @@ Clipper2's `Clipper64`, where every predicate is exact and nothing depends
 on a tolerance. Use it when the input lives on an integer grid and the
 result's topology must be exact; for curves and floating-point input use
 [clip_engine.md](clip_engine.md). The clip types, fill rules and flags are
-qaws's `qaws_clip.h` ([clip.md](../../../qaws/docs/api/clip.md)).
+qaws's `qaws_clip.h` ([clip.md](clip.md)).
 
 Declared for both precisions (see core.md). Thread-safe.
 
@@ -147,7 +147,7 @@ is rounded before the topology is fixed:
   back to the exact value otherwise.
 
 Faces, windings, clip types, fill rules, loops cut at touch points, nesting
-and open subjects all work as in [clip.md](../../../qaws/docs/api/clip.md).
+and open subjects all work as in [clip.md](clip.md).
 
 ## Rounding the output
 

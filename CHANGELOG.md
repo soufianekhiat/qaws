@@ -1,677 +1,431 @@
 # Changelog
 
-All notable changes to Qaws are documented here.
+All notable changes to Qaws are documented here. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow
+[Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [3.0.0] - Unreleased
+
+The first release since 1.0.0 (no 2.0.0 was published). The public API grows
+from 135 functions in 33 headers to 695 functions in 85 headers. Every 1.0.0
+function, type and macro is still there; 112 functions take their arguments in
+a new order, and the binary interface changes. Release notes:
+[RELEASE_NOTE_3_0_0.md](RELEASE_NOTE_3_0_0.md).
+
+### Breaking changes
+
+- **One parameter order for every function.** Outputs come first, then
+  reports, in-out buffers, the object handle, input buffers (each stride beside
+  its buffer), sizes, descriptors, scalars, and last the context, allocator or
+  executor. Constructors put the new object first:
+  `qaws_curve_create_bezier(&curve, &desc)`. 112 of the 135 functions of 1.0.0
+  change order; their parameter types are unchanged, so a compiler that checks
+  types finds most stale calls, but two arguments of the same type swap
+  silently: review every call. The full old and new orders are in the table
+  below. `tools/qaws_api_tool.c` checks the convention (CTest
+  `qaws_api_convention`); CONTRIBUTING.md states it.
+- **Both precisions in one library.** Every function and type that carries a
+  scalar exists as `name_f32` and `name_f64`, so the exported symbol names
+  change. `QAWS_SCALAR_IS_FLOAT` no longer selects how the library is built; it
+  selects what a caller's unsuffixed names, `qaws_scalar` and the scalar macros
+  mean (default 1, f32, as before). Source that uses the unsuffixed names
+  compiles unchanged; prebuilt binaries must be rebuilt. `qaws_both.h`
+  declares both precisions in one translation unit. The allocator is
+  precision-free and exists once, so one allocator serves both precisions.
+- **Binary layout.** Enums only gained values at their ends (existing values
+  keep their numbers): `qaws_curve_kind` (`VIEW`), `qaws_surface_kind` (14
+  kinds, `COONS` to `VIEW`), `qaws_status` (`EXACT_UNSUPPORTED`,
+  `EXACT_RANGE_EXCEEDED`, `EXACT_INCOMPATIBLE_SPACE`, `CERTIFICATION_FAILED`,
+  `NOT_CONVERGED`, `INVALID_TOPOLOGY`, `CANCELLED`). Three structs grow:
+  `qaws_allocator` (sized and aligned allocation and `resize` callbacks after
+  the 1.0.0 members; zero them to keep 1.0.0 behaviour),
+  `qaws_bspline_fit_desc` (`parameterization` at the end; zero is the 1.0.0
+  behaviour) and `qaws_curve_inline` (aligned for `double` and pointers).
+  Zero-initialized descriptors keep their 1.0.0 meaning.
+- **Allocator alignment.** Blocks a custom allocator returns must be aligned
+  to `QAWS_MEMORY_ALIGNMENT` (16 bytes); a misaligned block is given back and
+  the call fails with `QAWS_STATUS_ALLOCATION_FAILURE`. 1.0.0 had no such
+  requirement (an 8-byte aligned `malloc` on a 32-bit host no longer
+  qualifies).
+- `QAWS_VERSION` is 30000 (`QAWS_VERSION_STRING` "3.0.0"); the CMake package
+  version and the shared library's SOVERSION follow.
 
 ### Added
 
-- `qaws_region_create_2d`, `qaws_region_locate_points_2d`,
-  `qaws_region_destroy_2d` (`qaws_path.h`): a region prepared once (extent
-  and flattening) for many point locations, each answer the one
-  `qaws_region_locate_point_2d` gives; an executor and a progress with
-  cancel for the batch. Test 180, test 182.
-- Test 182: synthetic stress of the hot calls, timed, with a hash of every
-  output bit (`QAWS_STRESS=k`, `QAWS_STRESS_ONLY=case`).
+#### Curves
 
-- `qaws_surface_seams_*` and `qaws_surface_shatter_*` (`qaws_shatter.h`): seams
-  and shatter of curved surfaces, as Houdini's Boolean "Seam" and "Shatter".
-  Seams: the curves where a surface of A crosses one of B (or two of one
-  operand cross, not along a border they share), found on warped grids of
-  the surfaces' domains, chained by the grid edges they cross and moved onto
-  both true surfaces by Newton's method (a parameter on its domain's border
-  held there), each point with its parameters on both surfaces; a trimmed
-  surface's seams cut at its trim. Shatter: every surface of A cut along its
-  seams with B into trimmed pieces over its base, each told inside or
-  outside B when B bounds a solid. Test 85.
-- `qaws_region_seams_2d`, `qaws_region_shatter_*` (`qaws_shatter.h`): the same
-  for 2D regions of curves. Seams: where A's curves cross B's (or an
-  operand's cross each other), refined onto both curves, each with its two
-  parameters. Shatter: A's region cut along B's curves (a region, or open
-  curves with no inside) into pieces whose paths are exact pieces of the
-  input curves (`qaws_curve_extract`), A's own inner crossings merged away,
-  each piece told inside or outside B by winding numbers carried across the
-  arranged curves. Test 85.
-- `qaws_set_kept_memory_limit`, `qaws_release_kept_memory`: blocks of the C
-  allocator from 4 KB to 1 MB that the library frees are kept (16 MB in all by
-  default) and handed to the next requests of their size class, so repeated
-  calls stop taking their memory from the system each time (on Windows the
-  heap returned freed pages and faulted them in again at the next touch).
-- `qaws_curve_create_interpolating_spline`: 2D splines solved from points
-  alone (uniform C2 cubics, Hobby's spline, kappa curves, curvature-matching
-  G2 cubics and the S9 spline), open or closed, as
-  a composite of Bezier segments. Test 84.
-- `qaws_curve_offset_cubic_2d`: the parallel curve as cubic Bezier segments
-  within a tolerance, from any 2D curve; cusps become arcs, corners between
-  spans lines. Test 84.
+- Interpolating splines solved from points alone (`qaws_interpolating.h`):
+  uniform C2 cubics, Hobby's spline, kappa curves, curvature-matching G2 cubics
+  and the S9 spline, open or closed, as a composite of Bezier segments.
+- Borrowed and prepared curves (`qaws_view.h`): curves evaluated from host
+  memory without a copy. A view describes arrays the host owns, a prepared
+  object adds what evaluation needs (knots in the computing precision, the span
+  table), a borrowed curve wraps it as an ordinary `qaws_curve`
+  (`QAWS_CURVE_KIND_VIEW`). Prepared objects can live in caller memory
+  (`qaws_curve_prepare_into`, `qaws_curve_prepared_size`).
+- Operations: `qaws_curve_extract`, `qaws_curve_fillet_2d`,
+  `qaws_curve_chamfer_2d`, `qaws_curve_offset_3d`, `qaws_curve_offset_cubic_2d`
+  (the parallel curve as cubic Beziers within a tolerance; cusps become arcs),
+  `qaws_curve_match_arc_length`, `qaws_curve_merge_chain`.
+- Inspection: `qaws_curve_compute_parameter_at_arc_length`, Hausdorff distance
+  (2D, 3D), rotation-minimizing frames, certified closest points, guaranteed
+  enclosures of C, C' and C'' over a parameter interval (`qaws_curve_enclose`),
+  `qaws_curve_get_control_points`.
+- Adaptive tessellation to tolerances: `qaws_curve_tessellate_2d/3d`.
+- Allocator-taking constructors for every family (`_ex` forms in
+  `qaws_alloc.h`).
+
+#### Surfaces
+
+- 13 new families, each in its own header: Coons, extrusion, revolution, pipe,
+  bilinear, biquadratic, loft, Gordon, offset, trimmed (`qaws_surface_trim.h`,
+  with `qaws_surface_trim_contains`), T-spline, subdivision (Catmull-Clark and
+  Loop, `qaws_surface_subdiv_get_mesh`), plus borrowed surfaces
+  (`qaws_view.h`). `QAWS_SURFACE_KIND_FILLET` is listed in `qaws_surface_kind`, though no qaws
+  constructor makes one.
+- Inspection: area, bounds, Gaussian and mean curvature, tessellation,
+  guaranteed enclosures of S, S_u, S_v and the second derivatives over a
+  parameter box (`qaws_surface_enclose`).
+- Surface / surface intersection curves by marching with Newton refinement
+  (`qaws_surface_intersect.h`).
+- Export to Wavefront OBJ (`qaws_surface_export_obj`).
+
+#### Intersections, geodesics, batches
+
+- Curve / plane and curve / surface intersections; geodesics on surfaces by shooting, edge flips and the heat
+  method, and geodesic distance fields (`qaws_inspect_intersect.h`).
+- Batches over many curves or surfaces through one flattening and one grid:
+  closest points (`qaws_curve_batch.h`, `qaws_surface_batch.h`), intersections
+  and level crossings of curves (`qaws_curve_batch_intersect.h`), curve /
+  surface and surface / surface intersections and ray casts
+  (`qaws_surface_batch_intersect.h`). Prepared sets (`qaws_curve_set_*`,
+  `qaws_surface_set_*`) keep the flattening between queries.
+- Parallel execution through the caller's executor (`qaws_batch_executor.h`;
+  qaws has no threads of its own, and results do not depend on the executor).
+- Progress and cancellation for long calls (`qaws_progress.h`): a callback
+  reporting work done and polled for cancel on the calling thread
+  (`QAWS_STATUS_CANCELLED`), through a desc's `progress` member or an `_ex`
+  form.
+
+#### 2D regions
+
+- Paths and regions of curves (`qaws_path.h`): ellipse and polyline curves, 2D
+  transforms, area, bounds, length, winding, orientation, point location,
+  fill rules, and Clipper2's path utilities on point arrays (simplify,
+  Ramer-Douglas-Peucker, duplicate and collinear stripping).
+- Prepared regions: `qaws_region_create_2d`, `qaws_region_locate_points_2d`
+  (many points, an executor and a progress), `qaws_region_destroy_2d`; each
+  answer the one `qaws_region_locate_point_2d` gives.
+- Clipping (`qaws_clip.h`, `qaws_clip_engine.h`): intersection, union,
+  difference and xor of regions bounded by curves of any kind, in the style of
+  Clipper2's `ClipperD`, with nested results (depth, parent, holes) and the
+  vertices on their source curves; batches of clips. `qaws_boolean_2d` for two
+  regions each bounded by one closed curve.
+- Exact integer clipping (`qaws_clip_int.h`): Clipper2's `Clipper64` on int64
+  polygons, every predicate exact.
+- Rectangle clips and Minkowski sums and differences, on curves and on int64
+  polygons (`qaws_rectclip.h`).
+- Offsets of closed regions and open paths (`qaws_offset.h`): Clipper2's
+  `ClipperOffset` and `InflatePaths` on curves, and a port of its integer
+  offset for int64 paths.
+- Seams and shatter of 2D regions (`qaws_region_seams_2d`,
+  `qaws_region_shatter_*` in `qaws_shatter.h`), in the sense of Houdini's
+  Boolean "Seam" and "Shatter".
+- Area sampling (`qaws_region_sample.h`): points uniform in area, or in
+  proportion to a density, over concave regions with holes, from the boundary
+  alone.
+- Skeletons (`qaws_skeleton.h`): straight, weighted and curved skeletons of
+  regions bounded by lines and circular arcs by a kinetic wavefront, their
+  faces, roof heights and the offsets they give.
+- Triangulation and planar meshes (`qaws_triangulate.h`): constrained Delaunay
+  triangulation of regions of curves with Ruppert refinement, constraint
+  curves, isotropic remeshing and quadrangulation, boundary and constraint
+  vertices kept on their curves; `qaws_mesh_2d` from arrays of triangles and
+  quads. Local edits (`qaws_mesh_2d_split_edge`, `split_face`, `flip_edge`,
+  `collapse_edge`) keep the triangles counter-clockwise and the boundary and
+  constraint edges with their curve parameters; an edit that would fold a
+  triangle or break a feature is refused and leaves the mesh unchanged.
+  Per-vertex attributes (`qaws_mesh_2d_add_attribute`, `get`, `set`, `remove`,
+  `get_attribute_count`) with linear, normalized, nearest and angle rules are
+  interpolated by the edits and carried through remeshing and quadrangulation.
+- Mean value coordinates (`qaws_mean_value.h`): generalized barycentric
+  coordinates over regions bounded by curves (concave, with holes), to
+  interpolate boundary data inside or deform a region with its boundary.
+- Stacks (`qaws_stack.h`): planar regions at increasing heights, sections at
+  any height and Booleans of two stacks level by level.
+
+#### Regions on surfaces
+
+- Curves and regions traced on a parametric surface (`qaws_surface_region.h`):
+  geodesics, geodesic arcs, rays, circles and offsets, Booleans
+  (`qaws_surface_clip`, `qaws_surface_clip_exact`), areas, sampling, meshing,
+  distance queries, medial axes and certified geodesic enclosures.
+- The same across the shared edges of a shell (`qaws_shell_region.h`): an atlas
+  from patches, trimmed faces or a B-rep, shortest paths, geodesic circles and
+  rays crossing faces; an exact Boolean can be installed
+  (`qaws_shell_atlas_set_exact_boolean`).
+- Seams and shatter of curved surfaces (`qaws_surface_seams_*`,
+  `qaws_surface_shatter_*` in `qaws_shatter.h`).
+
+#### Exact kernel (`QAWS_ENABLE_EXACT`, on by default)
+
+- Certified predicates on doubles (`qaws_exact_orient2d`,
+  `qaws_exact_orient3d`, `qaws_exact_compare_ratio`), certified winding
+  numbers and closest points, exact rational curves and surfaces prepared from
+  the float objects (`qaws_exact.h`).
+- The layers under them, public for hosts that build their own certified
+  algorithms: big integers (`qaws_exact_int.h`), polynomials
+  (`qaws_exact_poly.h`), Bernstein root isolation (`qaws_exact_roots.h`),
+  resultants and polynomial systems (`qaws_exact_solve.h`), exact curve and
+  surface helpers (`qaws_exact_curve.h`, `qaws_exact_surface.h`).
+
+#### Differentiation
+
+- Forward (tangent) and reverse (adjoint) derivatives of curve and surface
+  evaluation, of geometric quantities (`qaws_diff_geometry.h`), of implicit
+  operations such as closest points, extrema, inflections and intersections
+  (`qaws_diff_ops.h`), of the geometry-building operations as linear maps
+  (`qaws_diff_map.h`: conversions, degree changes, fitting, split, join,
+  offset) and of inverse-CDF sampling, with Hessian-vector products
+  (`qaws_diff_sampling.h`). See `docs/differentiation.md`.
+
+#### B-reps, motions, transforms
+
+- B-rep shells (`qaws_brep.h`): faces bounded by oriented edges between
+  vertices, surface area, volume, Euler characteristic.
+- Motions over t in [0, 1] (`qaws_motion.h`): rigid from two poses, along a 3D
+  curve (with rotation-minimizing frames), per vertex, or per vertex read from
+  host memory at each evaluation.
+- Placements without shear (`qaws_transform.h`): scale per axis, then
+  rotation, then translation; points forward and inverse.
+
+#### Memory
+
+- `qaws_allocator.h`: sized and aligned allocation and resize callbacks
+  (`qaws_allocator_extended`), a process default, per-thread allocators and a
+  per-thread scratch allocator, arenas (`qaws_arena_init`,
+  `qaws_arena_reset`). Freed blocks from 4 KB to 1 MB are kept for reuse, 16 MB
+  in all by default (`qaws_set_kept_memory_limit`,
+  `qaws_release_kept_memory`).
+- Scalar helpers for the current precision: `qaws_min`, `qaws_max`,
+  `qaws_clamp`, `qaws_lerp` (`qaws_precision.h`).
+
+#### Build
+
+- Both build systems compile each source twice through generated wrappers, one
+  per precision. CMake options: `QAWS_ENABLE_EXACT`, `QAWS_UNITY_BUILD` (one
+  translation unit per precision), `QAWS_AMALGAMATION` (a generated
+  `qaws.h` + `qaws.c` pair compiled once per precision) and
+  `QAWS_TEST_AMALGAMATION`. Sharpmake remains the primary build; CMake mirrors
+  it. See `docs/building.md`.
+- `tools/qaws_api_tool.c` generates `qaws_names.h` and checks the parameter
+  convention (CTest `qaws_api_names`, `qaws_api_convention`).
+
+### Changed
+
+- Batched evaluation of B-spline and NURBS curves and surfaces of degree 1 to 5
+  (`qaws_curve_evaluate_batch_2d/3d`, `qaws_surface_evaluate_batch`) computes
+  the basis functions of a SIMD register's worth of parameters at once, reusing
+  spans across sorted parameters: curves 1.8 to 2.6 times faster, surfaces 1.2
+  to 2.1, each result equal bit for bit to the one-point evaluation.
 
 ### Fixed
 
-- `qaws_curve_compute_bounds_2d/3d` on Bezier, rational Bezier, B-spline,
-  NURBS and views over whole spans: the true box (each span's ends and the
-  roots of each coordinate's derivative), where 64 samples per span could
-  miss an extreme between them; 12 times faster on a 64-point cubic. Test 17.
-- `qaws_curve_compute_parameter_at_arc_length` integrates only up to the
-  span the length ends in, not the whole curve first (2.8 times faster).
-- `qaws_curve_evaluate_batch_2d/3d` on B-spline and NURBS curves and
-  `qaws_surface_evaluate_batch` on B-spline and NURBS surfaces, degrees 1 to
-  5: the basis functions of a SIMD register's worth of parameters at once,
-  spans reused across sorted parameters; each result equal to the one-point
-  evaluation bit for bit (curves 1.8-2.6, surfaces 1.2-2.1 times faster,
-  SSE2 to AVX2). The SIMD layer (`src/qaws/simd`) gains correctly rounded
-  division and negation. Test 144.
-- `qaws_polyline_simplify_2d` takes the nearest point from a heap (100k
-  points: 28.9 s to 44 ms) and `qaws_surface_tessellate` finds its vertices
-  and edge vertices through a table and sorted orders (15 times faster):
-  both were quadratic. Same results.
-- `qaws_exact_orient2d` and `qaws_exact_orient3d` past the filter: when every
-  coordinate difference is exact in f64 (nearby points), the determinant is
-  summed without error as a floating-point expansion before the integer path
-  is tried. Same signs; the exact work of a 2M-point convex hull on a sphere
-  drops from about 4 s to 0.5 s. Test 64 adds 200000 near-coplanar quadruples
-  against an independent integer determinant.
+- `qaws_curve_compute_bounds_2d/3d` on Bezier, rational Bezier, B-spline and
+  NURBS curves returns the true box (each span's ends and the roots of each
+  coordinate's derivative); 64 samples per span could miss an extreme between
+  them. 12 times faster on a 64-point cubic.
 
-- `qaws_curve_extract` on Hermite, Catmull-Rom, trajectory and subdivision
-  curves: a cut within rounding of a span boundary (a few ulps short of it)
-  is that boundary, as the B-spline path already did. It kept a sliver of
-  the span before it as a span of its own, whose derivative at the piece's
-  start was noise (a cap's tangent pointing backwards, which made a region
-  Boolean misorder the edges round a vertex). Test 82.
+### Removed
 
-### Removed (2.0.0, breaking)
+- Nothing from 1.0.0.
 
-- **qaws is curve and surface evaluation.** Processing left the library:
-  meshing (surface, tetrahedra, hexahedra, remeshing, quads, repair and
-  the mesh algorithms), 2D clipping and Booleans, offsets of regions,
-  triangulation, stacks, skeletons, mean value coordinates, region
-  sampling, surface and shell regions, geodesics, repulsive curves and
-  surfaces, integral functionals, curve / curve, curve / surface and
-  surface / surface intersections (float and certified), level crossings,
-  ray casts and fillet surfaces. Their headers, tests, examples and docs
-  went with them, together with the repulsive and surface functional GPU
-  cores (`core/qaws_repulsive_core.h`,
-  `core/qaws_bspline_surface_functional_core.h`).
-- **Kept**: every curve and surface family, evaluation (owned, borrowed,
-  prepared, batched), differential geometry, sampling, traversal,
-  tessellation, simple operations (split, join, extract, offset of one
-  curve, fillet and chamfer of 2D curves, conversions), fitting, import
-  and export, B-reps and motions, closest points in every form (sampled,
-  certified, exact, batched), winding numbers, the exact kernel's
-  predicates, integers and exact curves and surfaces, derivatives of all
-  of these, and the types other libraries share: `qaws_clip_result`,
-  `qaws_clip_desc`, the curve and surface batch descs and hits.
+### Parameter order: 1.0.0 to 3.0.0
 
-### Changed (3.0.0, breaking)
+<details>
+<summary>The 112 functions whose arguments moved (names as declared)</summary>
 
-- **The parameter convention of Alwan, Suwar and Abaad** (CONTRIBUTING.md):
-  outputs first, then reports, in-out buffers, the object handle, input
-  buffers (strides beside them), sizes, descriptors, scalars, and the
-  context, allocator or executor last. Constructors put the new object
-  first: `qaws_curve_create_bezier(&curve, &desc)`. Every public, internal,
-  mesh-module and shader-core declaration follows it; `tools/qaws_api_tool.c`
-  checks it (CTest `qaws_api_convention`). Callers reorder their arguments;
-  a type-checking compiler finds most call sites, but two arguments of the
-  same type swap silently, so review each call.
-- **Both precisions in one binary.** Every scalar-bearing function and type
-  exists as `name_f32` and `name_f64`. `QAWS_SCALAR_IS_FLOAT` no longer
-  selects the library; it selects which precision a caller's unsuffixed
-  names, `qaws_scalar` and the scalar macros mean (default 1, as before).
-  `qaws_both.h` declares both in one translation unit; `qaws_f32` and
-  `qaws_f64` are the scalar types. The allocator (`qaws_allocator.h`: the
-  descriptor, the default, thread and scratch allocators, the arena) is
-  precision-free and exists once: an allocator installed once serves both
-  precisions. The amalgamation is compiled twice (through two generated
-  wrappers), and `QAWS_UNITY_BUILD` builds one translation unit per
-  precision.
+| Function | 1.0.0 order | 3.0.0 order |
+|---|---|---|
+| `qaws_arc_prepare_2d` | center, radius_x, radius_y, start_angle, end_angle, out_axis_u, out_axis_v, out_theta_start, out_theta_range | out_axis_u, out_axis_v, out_theta_start, out_theta_range, center, radius_x, radius_y, start_angle, end_angle |
+| `qaws_arc_prepare_3d` | center, normal, radius_x, radius_y, start_angle, end_angle, out_axis_u, out_axis_v, out_theta_start, out_theta_range | out_axis_u, out_axis_v, out_theta_start, out_theta_range, center, normal, radius_x, radius_y, start_angle, end_angle |
+| `qaws_bezier_get_control_points` | curve, out_control_points, point_capacity, out_point_count | out_control_points, out_point_count, curve, point_capacity |
+| `qaws_bezier_prepare_deriv_2d` | control_points, degree, out_d1_cp, out_d2_cp, out_d3_cp | out_d1_cp, out_d2_cp, out_d3_cp, control_points, degree |
+| `qaws_bezier_prepare_deriv_3d` | control_points, degree, out_d1_cp, out_d2_cp, out_d3_cp | out_d1_cp, out_d2_cp, out_d3_cp, control_points, degree |
+| `qaws_bspline_get_knots` | curve, out_knots, knot_capacity, out_knot_count | out_knots, out_knot_count, curve, knot_capacity |
+| `qaws_catmull_rom_prepare_2d` | points, point_count, param, closed, out_a, out_b, out_c, out_d, out_span_count | out_a, out_b, out_c, out_d, out_span_count, points, point_count, param, closed |
+| `qaws_catmull_rom_prepare_3d` | points, point_count, param, closed, out_a, out_b, out_c, out_d, out_span_count | out_a, out_b, out_c, out_d, out_span_count, points, point_count, param, closed |
+| `qaws_curve_compute_arc_length` | curve, parameter_min, parameter_max, out_length | out_length, curve, parameter_min, parameter_max |
+| `qaws_curve_compute_bounds_2d` | curve, out_min, out_max | out_min, out_max, curve |
+| `qaws_curve_compute_bounds_3d` | curve, out_min, out_max | out_min, out_max, curve |
+| `qaws_curve_compute_curvature_2d` | curve, parameter, out_curvature | out_curvature, curve, parameter |
+| `qaws_curve_compute_curvature_3d` | curve, parameter, out_curvature | out_curvature, curve, parameter |
+| `qaws_curve_compute_curvature_comb_2d` | curve, sample_count, out_samples, sample_capacity | out_samples, curve, sample_count, sample_capacity |
+| `qaws_curve_compute_curvature_comb_3d` | curve, sample_count, out_samples, sample_capacity | out_samples, curve, sample_count, sample_capacity |
+| `qaws_curve_compute_frenet_frame_3d` | curve, parameter, out_tangent, out_normal, out_binormal | out_tangent, out_normal, out_binormal, curve, parameter |
+| `qaws_curve_compute_normal_2d` | curve, parameter, out_normal | out_normal, curve, parameter |
+| `qaws_curve_compute_speed` | curve, parameter, out_speed | out_speed, curve, parameter |
+| `qaws_curve_compute_tangent_2d` | curve, parameter, out_tangent | out_tangent, curve, parameter |
+| `qaws_curve_compute_tangent_3d` | curve, parameter, out_tangent | out_tangent, curve, parameter |
+| `qaws_curve_compute_torsion_3d` | curve, parameter, out_torsion | out_torsion, curve, parameter |
+| `qaws_curve_compute_winding_number_2d` | curve, point, out_winding_number | out_winding_number, curve, point |
+| `qaws_curve_convert_bezier_to_bspline` | curve, out_bspline | out_bspline, curve |
+| `qaws_curve_convert_bspline_to_nurbs` | curve, out_nurbs | out_nurbs, curve |
+| `qaws_curve_convert_catmull_rom_to_bezier` | curve, span_index, out_bezier | out_bezier, curve, span_index |
+| `qaws_curve_convert_hermite_to_bezier` | curve, span_index, out_bezier | out_bezier, curve, span_index |
+| `qaws_curve_create_arc` | desc, out_curve | out_curve, desc |
+| `qaws_curve_create_bezier` | desc, out_curve | out_curve, desc |
+| `qaws_curve_create_bezier_ex` | desc, allocator, out_curve | out_curve, desc, allocator |
+| `qaws_curve_create_bspline` | desc, out_curve | out_curve, desc |
+| `qaws_curve_create_bspline_ex` | desc, allocator, out_curve | out_curve, desc, allocator |
+| `qaws_curve_create_catmull_rom` | desc, out_curve | out_curve, desc |
+| `qaws_curve_create_catmull_rom_ex` | desc, allocator, out_curve | out_curve, desc, allocator |
+| `qaws_curve_create_clothoid` | desc, out_curve | out_curve, desc |
+| `qaws_curve_create_composite` | desc, out_curve | out_curve, desc |
+| `qaws_curve_create_hermite` | desc, out_curve | out_curve, desc |
+| `qaws_curve_create_hermite_ex` | desc, allocator, out_curve | out_curve, desc, allocator |
+| `qaws_curve_create_nurbs` | desc, out_curve | out_curve, desc |
+| `qaws_curve_create_nurbs_ex` | desc, allocator, out_curve | out_curve, desc, allocator |
+| `qaws_curve_create_polynomial` | desc, out_curve | out_curve, desc |
+| `qaws_curve_create_rational_bezier` | desc, out_curve | out_curve, desc |
+| `qaws_curve_create_subdivision` | desc, out_curve | out_curve, desc |
+| `qaws_curve_create_trajectory` | desc, out_curve | out_curve, desc |
+| `qaws_curve_create_trajectory_ex` | desc, allocator, out_curve | out_curve, desc, allocator |
+| `qaws_curve_create_yuksel` | desc, out_curve | out_curve, desc |
+| `qaws_curve_elevate_degree` | curve, out_elevated | out_elevated, curve |
+| `qaws_curve_evaluate_2d` | curve, parameter, eval_flags, out_result | out_result, curve, parameter, eval_flags |
+| `qaws_curve_evaluate_3d` | curve, parameter, eval_flags, out_result | out_result, curve, parameter, eval_flags |
+| `qaws_curve_evaluate_batch_2d` | curve, parameters, count, eval_flags, out_results | out_results, curve, parameters, count, eval_flags |
+| `qaws_curve_evaluate_batch_3d` | curve, parameters, count, eval_flags, out_results | out_results, curve, parameters, count, eval_flags |
+| `qaws_curve_evaluate_span_2d` | curve, span_index, local_parameter, eval_flags, out_result | out_result, curve, span_index, local_parameter, eval_flags |
+| `qaws_curve_evaluate_span_3d` | curve, span_index, local_parameter, eval_flags, out_result | out_result, curve, span_index, local_parameter, eval_flags |
+| `qaws_curve_export_svg_path` | curve, out_path_data, capacity, out_length, sample_count | out_path_data, out_length, curve, capacity, sample_count |
+| `qaws_curve_find_closest_parameter_2d` | curve, point, out_parameter | out_parameter, curve, point |
+| `qaws_curve_find_closest_parameter_3d` | curve, point, out_parameter | out_parameter, curve, point |
+| `qaws_curve_find_extrema` | curve, axis, out_parameters, parameter_capacity, out_count | out_parameters, out_count, curve, parameter_capacity, axis |
+| `qaws_curve_find_inflection_points` | curve, out_parameters, parameter_capacity, out_count | out_parameters, out_count, curve, parameter_capacity |
+| `qaws_curve_find_intersections_2d` | curve_a, curve_b, out_intersections, intersection_capacity, out_count | out_intersections, out_count, curve_a, curve_b, intersection_capacity |
+| `qaws_curve_find_intersections_3d` | curve_a, curve_b, out_intersections, intersection_capacity, out_count | out_intersections, out_count, curve_a, curve_b, intersection_capacity |
+| `qaws_curve_find_self_intersections_2d` | curve, out_intersections, intersection_capacity, out_count | out_intersections, out_count, curve, intersection_capacity |
+| `qaws_curve_find_self_intersections_3d` | curve, out_intersections, intersection_capacity, out_count | out_intersections, out_count, curve, intersection_capacity |
+| `qaws_curve_fit_bspline` | desc, out_curve | out_curve, desc |
+| `qaws_curve_get_sample_count` | curve, desc, out_sample_count | out_sample_count, curve, desc |
+| `qaws_curve_get_span_continuity` | curve, boundary_index, out_continuity | out_continuity, curve, boundary_index |
+| `qaws_curve_init_bezier_inline` | desc, out | out, desc |
+| `qaws_curve_init_polynomial_inline` | desc, out | out, desc |
+| `qaws_curve_join` | curve_a, curve_b, out_joined | out_joined, curve_a, curve_b |
+| `qaws_curve_offset_2d` | curve, distance, trim, out_curves, curve_capacity, out_count | out_curves, out_count, curve, curve_capacity, distance, trim |
+| `qaws_curve_reduce_degree` | curve, out_reduced | out_reduced, curve |
+| `qaws_curve_reparameterize_arc_length` | curve, table_resolution, out_curve | out_curve, curve, table_resolution |
+| `qaws_curve_reverse` | curve, out_reversed | out_reversed, curve |
+| `qaws_curve_sample_2d` | curve, desc, out_positions, position_capacity, out_position_count | out_positions, out_position_count, curve, position_capacity, desc |
+| `qaws_curve_sample_3d` | curve, desc, out_positions, position_capacity, out_position_count | out_positions, out_position_count, curve, position_capacity, desc |
+| `qaws_curve_sample_curvature_weighted_2d` | curve, sample_count, out_positions, position_capacity, out_position_count | out_positions, out_position_count, curve, sample_count, position_capacity |
+| `qaws_curve_sample_curvature_weighted_3d` | curve, sample_count, out_positions, position_capacity, out_position_count | out_positions, out_position_count, curve, sample_count, position_capacity |
+| `qaws_curve_sample_eval_2d` | curve, desc, out_samples, sample_capacity, out_sample_count | out_samples, out_sample_count, curve, sample_capacity, desc |
+| `qaws_curve_sample_eval_3d` | curve, desc, out_samples, sample_capacity, out_sample_count | out_samples, out_sample_count, curve, sample_capacity, desc |
+| `qaws_curve_sample_feature_preserving_2d` | curve, base_sample_count, out_positions, position_capacity, out_position_count | out_positions, out_position_count, curve, base_sample_count, position_capacity |
+| `qaws_curve_sample_feature_preserving_3d` | curve, base_sample_count, out_positions, position_capacity, out_position_count | out_positions, out_position_count, curve, base_sample_count, position_capacity |
+| `qaws_curve_split` | curve, parameter, out_left, out_right | out_left, out_right, curve, parameter |
+| `qaws_hermite_prepare_2d` | points, tangents, point_count, out_a, out_b, out_c, out_d | out_a, out_b, out_c, out_d, points, tangents, point_count |
+| `qaws_hermite_prepare_3d` | points, tangents, point_count, out_a, out_b, out_c, out_d | out_a, out_b, out_c, out_d, points, tangents, point_count |
+| `qaws_nurbs_get_weights` | curve, out_weights, weight_capacity, out_weight_count | out_weights, out_weight_count, curve, weight_capacity |
+| `qaws_polyline_export_2d` | curve, sample_count, sampling, out_points, out_count | out_points, out_count, curve, sample_count, sampling |
+| `qaws_polyline_export_3d` | curve, sample_count, sampling, out_points, out_count | out_points, out_count, curve, sample_count, sampling |
+| `qaws_polyline_import_catmull_rom` | dimension, points, point_count, parameterization, closed, out_curve | out_curve, points, dimension, point_count, parameterization, closed |
+| `qaws_polyline_import_trajectory` | dimension, points, point_count, closed, out_curve | out_curve, points, dimension, point_count, closed |
+| `qaws_rational_bezier_prepare_2d` | control_points, weights, degree, out_weighted_cp | out_weighted_cp, control_points, weights, degree |
+| `qaws_rational_bezier_prepare_3d` | control_points, weights, degree, out_weighted_cp | out_weighted_cp, control_points, weights, degree |
+| `qaws_surface_create_bezier` | desc, out_surface | out_surface, desc |
+| `qaws_surface_create_bezier_ex` | desc, allocator, out_surface | out_surface, desc, allocator |
+| `qaws_surface_create_bspline` | desc, out_surface | out_surface, desc |
+| `qaws_surface_create_bspline_ex` | desc, allocator, out_surface | out_surface, desc, allocator |
+| `qaws_surface_create_nurbs` | desc, out_surface | out_surface, desc |
+| `qaws_surface_create_nurbs_ex` | desc, allocator, out_surface | out_surface, desc, allocator |
+| `qaws_surface_create_ruled` | desc, out_surface | out_surface, desc |
+| `qaws_surface_create_swept` | desc, out_surface | out_surface, desc |
+| `qaws_surface_evaluate` | surface, u, v, eval_flags, out_result | out_result, surface, u, v, eval_flags |
+| `qaws_surface_evaluate_batch` | surface, u_params, v_params, count, eval_flags, out_results | out_results, surface, u_params, v_params, count, eval_flags |
+| `qaws_surface_get_normal` | surface, u, v, out_normal | out_normal, surface, u, v |
+| `qaws_surface_sample` | surface, u_count, v_count, out_positions, position_capacity, out_position_count | out_positions, out_position_count, surface, u_count, v_count, position_capacity |
+| `qaws_trajectory_prepare_2d` | positions, times, key_count, degree, closed, out_a, out_b, out_c, out_d, out_span_count | out_a, out_b, out_c, out_d, out_span_count, positions, times, key_count, degree, closed |
+| `qaws_trajectory_prepare_3d` | positions, times, key_count, degree, closed, out_a, out_b, out_c, out_d, out_span_count | out_a, out_b, out_c, out_d, out_span_count, positions, times, key_count, degree, closed |
+| `qaws_traversal_advance_2d` | traversal, delta_time, eval_flags, out_result | out_result, traversal, delta_time, eval_flags |
+| `qaws_traversal_advance_3d` | traversal, delta_time, eval_flags, out_result | out_result, traversal, delta_time, eval_flags |
+| `qaws_traversal_create` | curve, desc, out_traversal | out_traversal, curve, desc |
+| `qaws_traversal_create_multi` | curves, curve_count, desc, out_traversal | out_traversal, curves, curve_count, desc |
+| `qaws_traversal_evaluate_2d` | traversal, input_value, eval_flags, out_result | out_result, traversal, input_value, eval_flags |
+| `qaws_traversal_evaluate_3d` | traversal, input_value, eval_flags, out_result | out_result, traversal, input_value, eval_flags |
+| `qaws_traversal_map_distance_to_parameter` | traversal, distance_value, out_parameter | out_parameter, traversal, distance_value |
+| `qaws_traversal_map_parameter_to_distance` | traversal, parameter, out_distance | out_distance, traversal, parameter |
+| `qaws_traversal_map_time_to_parameter` | traversal, time_value, out_parameter | out_parameter, traversal, time_value |
 
-### Added
+</details>
 
-- Guaranteed ranges over a parameter interval: `qaws_curve_enclose` bounds C, C' and C'' over [t0, t1] the same way
-  (each span's window blossomed in intervals; Hermite and uniform Catmull-Rom spans as their Bezier points, made in
-  intervals), for Bezier, rational Bezier, B-spline, NURBS, Hermite, Catmull-Rom and borrowed spline curves (test 157).
-- Guaranteed ranges over a parameter box: `qaws_surface_enclose` bounds S and its first and second derivatives over
-  [u0, u1] x [v0, v1] from the box's Bezier nets (each span's windows blossomed in interval arithmetic rounded outward;
-  the quotient rule for rational surfaces), narrowing with the box (test 156).
-  About 17 to 60 times faster than at first (4.75 us for a biquadratic patch at order 2): outward rounding by two
-  ulps without `nextafter`, inline minimum and maximum, exact zeros kept exact (no rounding floor carried into
-  subnormals), a polynomial net's weights left at 1.
-- References: `QAWS_INTERPOLANT_PHONG` (Phong tessellation, Boubekeur and Alexa 2008), a quadratic patch in the PN machinery
-  (test 122).
-- Decimation merge rules: `qaws_decimate_desc.merges` set how vertex attributes meet in a collapse (MINIMUM, MAXIMUM,
-  SUM, AVERAGE; INTERPOLATE by default), so counts are kept in total and extremes survive (test 167).
-- Passes over one place: `qaws_sweep_desc.combines` combine an attribute's values over the passes of a spin (each turn)
-  or of the implicit sweep (each run of time within reach) by FIRST, LAST, MINIMUM, MAXIMUM, SUM or AVERAGE; generated
-  `passes` and `dwell` (tests 180, 184, figure 76).
-- Attribute promotion (`qaws_mesh_promote.h`, after Houdini's Attribute Promote): `qaws_mesh_3d_promote_attribute` moves
-  an attribute between vertices, corners, faces and edges by MAXIMUM, MINIMUM, AVERAGE (by its rule), MODE, MEDIAN, SUM,
-  SUM_OF_SQUARES, RMS, FIRST or LAST, with a piece attribute, an index attribute, a new name; `qaws_mesh_3d_reduce_attribute`
-  over the whole mesh. Test 186, figure 75, `docs/api/mesh_promote.md`.
-- Attribute tracks: `qaws_sweep_desc.tracks` animate the body's vertex, corner or face attributes by keys over the motion;
-  each place of the sweep takes the value at the time it was swept, blended between keys by the attribute's rule (tests
-  180, 184, figure 74).
-- Generated sweep attributes: `qaws_sweep_desc.generate` ORs `qaws_sweep_generate` flags (`TIME`, `INDEX`, `ANGLE`,
-  `ORIENTATION`, `POSITION`, `VELOCITY`, `DISTANCE`, `SOURCE`), per corner from the time each place was swept and the
-  body's point that swept it, by slabs, spins and implicitly (tests 180, 184, figure 73).
-- `qaws_sweep_desc.strict`: slabs also halved until no edge twists by more than 4 tolerances over one, so an edge
-  sliding along itself while turning passes the true sweep by the tolerance at most (a turned box: 0.64 tolerances where
-  it was 1.28, on twice the slabs; test 180).
-- Meshes from host buffers (`qaws_mesh_view.h`): `qaws_mesh_view` (positions f32 or f64 at any stride or planar,
-  16- or 32-bit indices with a stride), `qaws_mesh_3d_create_from_view`, `qaws_mesh_3d_set_positions_from_view`,
-  `qaws_mesh_bvh_create_view`, `qaws_mesh_bvh_refit_view`, `qaws_motion_create_vertices_borrowed` (each vertex on
-  its chord between two frames of the host's buffer, read at each evaluation: exact contact times); no staging copy, no
-  allocation per frame (`qaws_mesh_bvh_refit` now refits in place too). Test 185, `docs/api/mesh_view.md`.
-  Contact detection and the sweeps take their temporaries from the thread's scratch allocator; contact detection runs
-  through `qaws_sweep_desc.executor` (64 shares of the triangles, the same reports on any executor).
-- Implicit sweeps: `qaws_mesh_3d_sweep_implicit`, the swept solid as the level set of the least over time of the moving
-  shape's signed distance, sampled in time (bounding spheres pruning, golden sections refining a rigid motion's time),
-  dual contoured on a grid (`qaws_sweep_desc.resolution`); any motion, smooth, within a cell of the explicit sweep
-  (test 184, figure 72). Attributes carried from each vertex's source point (the triangle at an edge of the shape chosen
-  by normal, so seams stay sharp; a face touching a place over a span of time: its first touch); the contour's normals on
-  the surface from differences of phi (no staircase on diagonal walls). An asymmetric spin drifting past the tolerance a
-  turn is swept implicitly by `qaws_mesh_3d_sweep` (`qaws_sweep_report.implicit`) where its slabs could not finish.
-- Continuous collision detection: `qaws_mesh_3d_first_contact`, the first time a moving mesh (rigid or vertex motion)
-  meets a standing obstacle, by the sweep's slabs, each triangle's swept prism against the obstacle's triangles (BVH,
-  exact predicates), the first touching slab halved to the tolerance; no tunnelling through thin walls at any speed
-  (test 183, figure 71). The obstacle may move too (its own motion, prisms against prisms); straight motions on both
-  sides give the exact time (vertex-face and edge-edge coplanarity roots on exact integers, `report.exact`).
-  `qaws_mesh_3d_first_self_contact`: a mesh against itself under a vertex motion, over its triangle pairs sharing no
-  vertex (a strip pinching at its cusp, two parts of one mesh closing). Vertex motions moving each vertex on its chord at
-  a constant rate get exact times too: cubic events on exact integers, isolated by Bernstein halving.
-- Sweeps of spins: a motion turning a whole turn or more about one axis, drifting under the tolerance a turn (a grinding
-  wheel, a drill), is swept as the body's solid of revolution along its drift (`qaws_sweep_report.turns`): passes over
-  the same places coincide instead of piling up hulls dozens deep. Attributes from the point the turn first brings to
-  each place. A torus 100/10 mm, 3 turns at 10 turns/s, carves its groove in 1.5 s (figure 68). A body symmetric about
-  the axis (an end mill, a drill) is revolved at any drift; NORMALs where a crease traced the surface are the faces'; the
-  profile's straight sides one edge each (a spinning cube 5,460 faces to 168). `qaws_sweep_desc.revolve_spins` revolves
-  an asymmetric body's spin drifting past the tolerance too (a one-flute cutter fed 25 tolerances a turn: 0.01 s where
-  the slabs did not finish), the overshoot bound in `qaws_sweep_report.spin_drift` (figure 69).
-- Remeshing keeps the attributes' seams as lines (corner or face values that jump across an edge, edge values) without
-  making them features: no face across one (a cube's per-triangle colours: 70 faces across its diagonals, now none);
-  edge values carried to their pieces (they were lost); a corner read from its own footpoint on the face's side (a
-  remeshed face over two reference triangles read its corners clamped into one: UVs off by 0.165), figure 70.
-- Sweeps' simplify keeps the vertices where an attribute is not one linear function across their faces (a revolved
-  floor's colour rings were flattened to the rim's colour: the decimation weighs only the shape).
+### New functions by header
 
-### Changed
+<details>
+<summary>560 functions new since 1.0.0 (each also as <code>_f32</code> and <code>_f64</code>)</summary>
 
-- `qaws_exact_orient2d` and `qaws_exact_orient3d` decide points sharing a coordinate (all equal in x, say) zero at
-  once: a zero column of the determinant. Such zeros sit past the f64 filter and were decoded into multi-limb
-  integers; flat faces of CAD models give many of them. Same signs, same `out_path` (exact).
-- Motions from two poses turn any number of turns: the angular velocities say how many (a quaternion only says where the
-  body ends), and past a half turn the motion is cut into pieces of an eighth of a turn at most, joined with matching
-  positions, orientations and rates (three turns about z within 1.2e-3 of the uniform spin). Only a half turn the
-  velocities do not orient is refused (it was any half turn or more).
+- `qaws_alloc.h` (21): `qaws_curve_create_arc_ex`, `qaws_curve_create_clothoid_ex`, `qaws_curve_create_composite_ex`, `qaws_curve_create_polynomial_ex`, `qaws_curve_create_rational_bezier_ex`, `qaws_curve_create_subdivision_ex`, `qaws_curve_create_yuksel_ex`, `qaws_surface_create_bilinear_ex`, `qaws_surface_create_biquadratic_ex`, `qaws_surface_create_coons_ex`, `qaws_surface_create_extrusion_ex`, `qaws_surface_create_gordon_ex`, `qaws_surface_create_loft_ex`, `qaws_surface_create_offset_ex`, `qaws_surface_create_pipe_ex`, `qaws_surface_create_revolution_ex`, `qaws_surface_create_ruled_ex`, `qaws_surface_create_subdiv_ex`, `qaws_surface_create_swept_ex`, `qaws_surface_create_trimmed_ex`, `qaws_surface_create_tspline_ex`
+- `qaws_allocator.h` (10): `qaws_allocator_extended`, `qaws_arena_init`, `qaws_arena_reset`, `qaws_exchange_thread_allocator`, `qaws_exchange_thread_scratch_allocator`, `qaws_get_thread_allocator`, `qaws_release_kept_memory`, `qaws_set_default_allocator`, `qaws_set_kept_memory_limit`, `qaws_set_thread_allocator`
+- `qaws_boolean_2d.h` (1): `qaws_boolean_2d`
+- `qaws_brep.h` (21): `qaws_brep_add_edge`, `qaws_brep_add_face`, `qaws_brep_add_vertex`, `qaws_brep_compute_surface_area`, `qaws_brep_compute_volume`, `qaws_brep_create`, `qaws_brep_destroy`, `qaws_brep_euler_characteristic`, `qaws_brep_get_edge_count`, `qaws_brep_get_edge_faces`, `qaws_brep_get_edge_vertices`, `qaws_brep_get_face_count`, `qaws_brep_get_face_edges`, `qaws_brep_get_face_halfedge`, `qaws_brep_get_face_surface`, `qaws_brep_get_halfedge`, `qaws_brep_get_vertex_count`, `qaws_brep_get_vertex_edges`, `qaws_brep_get_vertex_faces`, `qaws_brep_get_vertex_position`, `qaws_brep_validate`
+- `qaws_clip.h` (9): `qaws_clip_result_destroy`, `qaws_clip_result_get_depth`, `qaws_clip_result_get_open_path`, `qaws_clip_result_get_open_path_count`, `qaws_clip_result_get_parent`, `qaws_clip_result_get_path`, `qaws_clip_result_get_path_count`, `qaws_clip_result_get_vertices`, `qaws_clip_result_is_hole`
+- `qaws_clip_engine.h` (4): `qaws_clip_boolean`, `qaws_clip_execute`, `qaws_clip_execute_batch`, `qaws_clip_execute_ex`
+- `qaws_clip_int.h` (12): `qaws_clip_int_execute`, `qaws_clip_int_execute_batch`, `qaws_clip_int_result_destroy`, `qaws_clip_int_result_get_depth`, `qaws_clip_int_result_get_open_path`, `qaws_clip_int_result_get_open_path_count`, `qaws_clip_int_result_get_parent`, `qaws_clip_int_result_get_path`, `qaws_clip_int_result_get_path_count`, `qaws_clip_int_result_get_path_exact`, `qaws_clip_int_result_is_hole`, `qaws_path_int_area2`
+- `qaws_curve_batch.h` (6): `qaws_curve_batch_find_closest`, `qaws_curve_set_create`, `qaws_curve_set_destroy`, `qaws_curve_set_find_closest`, `qaws_curve_set_find_closest_ex`, `qaws_curve_set_get_segment_count`
+- `qaws_curve_batch_intersect.h` (7): `qaws_curve_batch_find_intersections_2d`, `qaws_curve_batch_find_intersections_3d`, `qaws_curve_batch_find_level_crossings`, `qaws_curve_set_find_intersections_2d`, `qaws_curve_set_find_intersections_2d_ex`, `qaws_curve_set_find_intersections_3d`, `qaws_curve_set_find_intersections_3d_ex`
+- `qaws_diff.h` (44): `qaws_curve_build_support_index`, `qaws_curve_clone_with_fields`, `qaws_curve_describe_fields`, `qaws_curve_diff_children`, `qaws_curve_eval_adjoint_2d`, `qaws_curve_eval_adjoint_3d`, `qaws_curve_eval_batch_adjoint_2d`, `qaws_curve_eval_batch_adjoint_3d`, `qaws_curve_eval_batch_tangent2_2d`, `qaws_curve_eval_batch_tangent2_3d`, `qaws_curve_eval_batch_tangent_2d`, `qaws_curve_eval_batch_tangent_3d`, `qaws_curve_eval_tangent_2d`, `qaws_curve_eval_tangent_3d`, `qaws_curve_get_coordinate_kind`, `qaws_curve_get_diff_capabilities`, `qaws_curve_get_diff_class`, `qaws_curve_local_support`, `qaws_curve_read_field`, `qaws_diff_context_init`, `qaws_diff_field_from_name`, `qaws_diff_field_name`, `qaws_diff_report_reset`, `qaws_diff_views_clear`, `qaws_diff_views_find`, `qaws_field_view_make`, `qaws_param_key_compare`, `qaws_param_key_make`, `qaws_param_key_parse`, `qaws_param_key_prepend_child`, `qaws_param_key_to_string`, `qaws_surface_build_support_index`, `qaws_surface_describe_fields`, `qaws_surface_diff_children`, `qaws_surface_eval_adjoint`, `qaws_surface_eval_batch_adjoint`, `qaws_surface_eval_batch_tangent`, `qaws_surface_eval_batch_tangent2`, `qaws_surface_eval_jet`, `qaws_surface_eval_tangent`, `qaws_surface_get_diff_capabilities`, `qaws_surface_get_diff_class`, `qaws_surface_local_support`, `qaws_surface_read_field`
+- `qaws_diff_geometry.h` (6): `qaws_curve_geometry_adjoint_2d`, `qaws_curve_geometry_adjoint_3d`, `qaws_curve_geometry_eval_2d`, `qaws_curve_geometry_eval_3d`, `qaws_surface_geometry_adjoint`, `qaws_surface_geometry_eval`
+- `qaws_diff_map.h` (16): `qaws_curve_convert_bezier_to_bspline_diff`, `qaws_curve_convert_bspline_to_nurbs_diff`, `qaws_curve_convert_hermite_to_bezier_diff`, `qaws_curve_elevate_degree_diff`, `qaws_curve_fit_bspline_diff`, `qaws_curve_join_diff`, `qaws_curve_offset_3d_diff`, `qaws_curve_reduce_degree_diff`, `qaws_curve_split_diff`, `qaws_diff_map_adjoint`, `qaws_diff_map_destroy`, `qaws_diff_map_get_entries`, `qaws_diff_map_get_kind`, `qaws_diff_map_input_count`, `qaws_diff_map_output_count`, `qaws_diff_map_tangent`
+- `qaws_diff_ops.h` (14): `qaws_curve_closest_point_adjoint`, `qaws_curve_closest_point_tangent`, `qaws_curve_extremum_adjoint`, `qaws_curve_extremum_tangent`, `qaws_curve_inflection_adjoint`, `qaws_curve_inflection_tangent`, `qaws_curve_pair_point_adjoint`, `qaws_curve_pair_point_tangent`, `qaws_curve_plane_point_adjoint`, `qaws_curve_plane_point_tangent`, `qaws_surface_closest_point_adjoint`, `qaws_surface_closest_point_tangent`, `qaws_surface_curve_point_adjoint`, `qaws_surface_curve_point_tangent`
+- `qaws_diff_sampling.h` (7): `qaws_curve_cdf_sample_adjoint`, `qaws_curve_cdf_sample_hvp`, `qaws_curve_cdf_sample_tangent`, `qaws_surface_cdf_sample_adjoint`, `qaws_surface_cdf_sample_hvp`, `qaws_surface_cdf_sample_tangent`, `qaws_traversal_cdf_targets`
+- `qaws_exact.h` (17): `qaws_exact_compare_ratio`, `qaws_exact_curve_batch_closest`, `qaws_exact_curve_destroy`, `qaws_exact_curve_evaluate`, `qaws_exact_curve_prepare`, `qaws_exact_curve_span_bezier`, `qaws_exact_curve_span_count`, `qaws_exact_desc_default`, `qaws_exact_orient2d`, `qaws_exact_orient3d`, `qaws_exact_surface_batch_closest`, `qaws_exact_surface_destroy`, `qaws_exact_surface_evaluate`, `qaws_exact_surface_patch_bezier`, `qaws_exact_surface_patch_count`, `qaws_exact_surface_prepare`, `qaws_exact_winding_2d`
+- `qaws_exact_curve.h` (9): `qaws_exact_blossom`, `qaws_exact_clear_denominators`, `qaws_exact_curve_eval_rational`, `qaws_exact_homogeneous_derivative`, `qaws_exact_param_shift_for`, `qaws_exact_quantize`, `qaws_exact_span_box`, `qaws_exact_span_param_to_double`, `qaws_exact_winding_2d_hom`
+- `qaws_exact_int.h` (23): `qaws_exact_int_add`, `qaws_exact_int_bits`, `qaws_exact_int_cmp`, `qaws_exact_int_cmp_abs`, `qaws_exact_int_ctz`, `qaws_exact_int_divexact_u32`, `qaws_exact_int_divmod`, `qaws_exact_int_from_i64`, `qaws_exact_int_from_text`, `qaws_exact_int_gcd`, `qaws_exact_int_is_zero`, `qaws_exact_int_mul`, `qaws_exact_int_mul_i64`, `qaws_exact_int_neg`, `qaws_exact_int_shl`, `qaws_exact_int_shr`, `qaws_exact_int_sign`, `qaws_exact_int_sub`, `qaws_exact_int_to_double`, `qaws_exact_int_to_text`, `qaws_exact_int_zero`, `qaws_exact_ratio_to_double`, `qaws_exact_split_double`
+- `qaws_exact_poly.h` (16): `qaws_exact_binom64`, `qaws_exact_poly_acc`, `qaws_exact_poly_const`, `qaws_exact_poly_derivative`, `qaws_exact_poly_det`, `qaws_exact_poly_div_exact`, `qaws_exact_poly_from_bernstein`, `qaws_exact_poly_gcd`, `qaws_exact_poly_is_zero`, `qaws_exact_poly_mul`, `qaws_exact_poly_pad`, `qaws_exact_poly_scale`, `qaws_exact_poly_squarefree`, `qaws_exact_poly_to_bernstein`, `qaws_exact_poly_trim`, `qaws_exact_poly_zero`
+- `qaws_exact_roots.h` (4): `qaws_exact_bernstein_isolate`, `qaws_exact_bernstein_refine`, `qaws_exact_bernstein_restrict`, `qaws_exact_bernstein_restrict_pair`
+- `qaws_exact_solve.h` (9): `qaws_exact_bezout`, `qaws_exact_bezout_poly`, `qaws_exact_det_cofactors`, `qaws_exact_ratio_enclose`, `qaws_exact_solve3`, `qaws_exact_solve3_to`, `qaws_exact_solve_system`, `qaws_exact_solve_system_multiple`, `qaws_exact_substitute`
+- `qaws_exact_surface.h` (3): `qaws_exact_patch_box`, `qaws_exact_surface_eval_rational`, `qaws_exact_surface_normal_rational`
+- `qaws_export.h` (1): `qaws_surface_export_obj`
+- `qaws_inspect.h` (19): `qaws_curve_compute_hausdorff_distance_2d`, `qaws_curve_compute_hausdorff_distance_3d`, `qaws_curve_compute_parameter_at_arc_length`, `qaws_curve_compute_rotation_minimizing_frames_3d`, `qaws_curve_enclose`, `qaws_curve_find_closest_point_certified_2d`, `qaws_curve_find_closest_point_certified_3d`, `qaws_curve_get_control_points`, `qaws_surface_compute_area`, `qaws_surface_compute_bounds`, `qaws_surface_compute_gaussian_curvature`, `qaws_surface_compute_mean_curvature`, `qaws_surface_compute_principal_curvatures`, `qaws_surface_enclose`, `qaws_surface_find_closest_point`, `qaws_surface_find_closest_point_certified`, `qaws_surface_project_curve`, `qaws_surface_tessellate`, `qaws_surface_tessellate_adaptive`
+- `qaws_inspect_intersect.h` (6): `qaws_curve_find_plane_intersections`, `qaws_surface_compute_geodesic`, `qaws_surface_compute_geodesic_distance`, `qaws_surface_compute_geodesic_flip`, `qaws_surface_compute_geodesic_heat`, `qaws_surface_find_curve_intersections`
+- `qaws_interpolating.h` (1): `qaws_curve_create_interpolating_spline`
+- `qaws_mean_value.h` (8): `qaws_mean_value_coordinates`, `qaws_mean_value_create`, `qaws_mean_value_deform`, `qaws_mean_value_deform_ex`, `qaws_mean_value_destroy`, `qaws_mean_value_get_handle`, `qaws_mean_value_get_handle_count`, `qaws_mean_value_interpolate`
+- `qaws_motion.h` (10): `qaws_motion_create_curve`, `qaws_motion_create_curve_frames`, `qaws_motion_create_poses`, `qaws_motion_create_vertices`, `qaws_motion_create_vertices_borrowed`, `qaws_motion_destroy`, `qaws_motion_evaluate`, `qaws_motion_get_vertex_count`, `qaws_motion_is_per_vertex`, `qaws_motion_transform_points`
+- `qaws_offset.h` (6): `qaws_offset_execute`, `qaws_offset_execute_batch`, `qaws_offset_int_execute`, `qaws_offset_int_execute_batch`, `qaws_offset_int_paths`, `qaws_offset_paths`
+- `qaws_operations.h` (7): `qaws_curve_chamfer_2d`, `qaws_curve_extract`, `qaws_curve_fillet_2d`, `qaws_curve_match_arc_length`, `qaws_curve_merge_chain`, `qaws_curve_offset_3d`, `qaws_curve_offset_cubic_2d`
+- `qaws_path.h` (18): `qaws_curve_create_ellipse_2d`, `qaws_curve_create_polyline_2d`, `qaws_curve_transform_2d`, `qaws_fill_rule_inside`, `qaws_path_compute_area_2d`, `qaws_path_compute_bounds_2d`, `qaws_path_compute_length_2d`, `qaws_path_compute_winding_2d`, `qaws_path_is_positive_2d`, `qaws_polyline_rdp_2d`, `qaws_polyline_simplify_2d`, `qaws_polyline_strip_duplicates_2d`, `qaws_polyline_trim_collinear_2d`, `qaws_region_compute_area_2d`, `qaws_region_create_2d`, `qaws_region_destroy_2d`, `qaws_region_locate_point_2d`, `qaws_region_locate_points_2d`
+- `qaws_precision.h` (4): `qaws_clamp`, `qaws_lerp`, `qaws_max`, `qaws_min`
+- `qaws_rectclip.h` (8): `qaws_minkowski_diff_2d`, `qaws_minkowski_diff_int`, `qaws_minkowski_sum_2d`, `qaws_minkowski_sum_int`, `qaws_rect_clip_2d`, `qaws_rect_clip_int`, `qaws_rect_clip_lines_2d`, `qaws_rect_clip_lines_int`
+- `qaws_region_sample.h` (10): `qaws_region_sampler_area_left`, `qaws_region_sampler_contains`, `qaws_region_sampler_create`, `qaws_region_sampler_destroy`, `qaws_region_sampler_generate`, `qaws_region_sampler_get_area`, `qaws_region_sampler_get_mass`, `qaws_region_sampler_map`, `qaws_region_sampler_map_many`, `qaws_region_sampler_mass_left`
+- `qaws_sampling.h` (2): `qaws_curve_tessellate_2d`, `qaws_curve_tessellate_3d`
+- `qaws_shatter.h` (13): `qaws_region_seams_2d`, `qaws_region_shatter_create_2d`, `qaws_region_shatter_destroy`, `qaws_region_shatter_get`, `qaws_region_shatter_get_count`, `qaws_surface_seams_create`, `qaws_surface_seams_destroy`, `qaws_surface_seams_get`, `qaws_surface_seams_get_count`, `qaws_surface_shatter_create`, `qaws_surface_shatter_destroy`, `qaws_surface_shatter_get`, `qaws_surface_shatter_get_count`
+- `qaws_shell_region.h` (35): `qaws_shell_atlas_create`, `qaws_shell_atlas_create_from_brep`, `qaws_shell_atlas_create_trimmed`, `qaws_shell_atlas_destroy`, `qaws_shell_atlas_get_edge_count`, `qaws_shell_atlas_get_face`, `qaws_shell_atlas_get_face_count`, `qaws_shell_atlas_set_exact_boolean`, `qaws_shell_curve_create_geodesic_circle`, `qaws_shell_curve_create_geodesic_ray`, `qaws_shell_curve_create_shortest_path`, `qaws_shell_curve_destroy`, `qaws_shell_curve_get_length`, `qaws_shell_curve_get_run`, `qaws_shell_curve_get_run_count`, `qaws_shell_curve_is_closed`, `qaws_shell_exp`, `qaws_shell_mesh_destroy`, `qaws_shell_mesh_get_triangle`, `qaws_shell_mesh_get_triangle_count`, `qaws_shell_mesh_get_triangle_face`, `qaws_shell_mesh_get_vertex`, `qaws_shell_mesh_get_vertex_count`, `qaws_shell_region_clip`, `qaws_shell_region_contains`, `qaws_shell_region_create`, `qaws_shell_region_create_geodesic_disk`, `qaws_shell_region_create_whole`, `qaws_shell_region_destroy`, `qaws_shell_region_get_area`, `qaws_shell_region_get_face`, `qaws_shell_region_get_perimeter`, `qaws_shell_region_offset`, `qaws_shell_region_sample`, `qaws_shell_region_triangulate`
+- `qaws_skeleton.h` (12): `qaws_skeleton_create`, `qaws_skeleton_destroy`, `qaws_skeleton_evaluate_arc`, `qaws_skeleton_get_arc`, `qaws_skeleton_get_arc_count`, `qaws_skeleton_get_arc_curve`, `qaws_skeleton_get_face`, `qaws_skeleton_get_face_count`, `qaws_skeleton_get_max_time`, `qaws_skeleton_get_node`, `qaws_skeleton_get_node_count`, `qaws_skeleton_offset`
+- `qaws_stack.h` (6): `qaws_stack_boolean_2d`, `qaws_stack_result_destroy`, `qaws_stack_result_get_level`, `qaws_stack_result_get_level_count`, `qaws_stack_result_get_z`, `qaws_stack_section_2d`
+- `qaws_surface_batch.h` (6): `qaws_surface_batch_find_closest`, `qaws_surface_set_create`, `qaws_surface_set_destroy`, `qaws_surface_set_find_closest`, `qaws_surface_set_find_closest_ex`, `qaws_surface_set_get_patch_count`
+- `qaws_surface_batch_intersect.h` (9): `qaws_curve_set_find_surface_intersections`, `qaws_curve_set_find_surface_intersections_ex`, `qaws_curve_surface_batch_find_intersections`, `qaws_surface_batch_find_intersections`, `qaws_surface_batch_raycast`, `qaws_surface_set_find_intersections`, `qaws_surface_set_find_intersections_ex`, `qaws_surface_set_raycast`, `qaws_surface_set_raycast_ex`
+- `qaws_surface_bilinear.h` (1): `qaws_surface_create_bilinear`
+- `qaws_surface_biquadratic.h` (1): `qaws_surface_create_biquadratic`
+- `qaws_surface_coons.h` (1): `qaws_surface_create_coons`
+- `qaws_surface_extrusion.h` (1): `qaws_surface_create_extrusion`
+- `qaws_surface_gordon.h` (1): `qaws_surface_create_gordon`
+- `qaws_surface_intersect.h` (1): `qaws_surface_intersect`
+- `qaws_surface_loft.h` (1): `qaws_surface_create_loft`
+- `qaws_surface_offset.h` (1): `qaws_surface_create_offset`
+- `qaws_surface_pipe.h` (1): `qaws_surface_create_pipe`
+- `qaws_surface_region.h` (50): `qaws_geodesic_enclosure_cross`, `qaws_geodesic_enclosure_destroy`, `qaws_geodesic_enclosure_get_end`, `qaws_geodesic_enclosure_get_step`, `qaws_geodesic_enclosure_get_step_count`, `qaws_surface_clip`, `qaws_surface_clip_exact`, `qaws_surface_curve_closest_point`, `qaws_surface_curve_closest_points`, `qaws_surface_curve_create_geodesic`, `qaws_surface_curve_create_geodesic_arc`, `qaws_surface_curve_create_geodesic_ray`, `qaws_surface_curve_create_offset`, `qaws_surface_curve_create_shortest_path`, `qaws_surface_curve_create_uv`, `qaws_surface_curve_destroy`, `qaws_surface_curve_evaluate`, `qaws_surface_curve_get_kind`, `qaws_surface_curve_get_length`, `qaws_surface_curve_get_surface`, `qaws_surface_curve_get_uv`, `qaws_surface_curve_intersect`, `qaws_surface_distance`, `qaws_surface_exp`, `qaws_surface_geodesic_enclose`, `qaws_surface_geodesic_polygon_area`, `qaws_surface_geodesics_certify`, `qaws_surface_get_metric`, `qaws_surface_medial_axis_destroy`, `qaws_surface_medial_axis_get_junction`, `qaws_surface_medial_axis_get_junction_count`, `qaws_surface_medial_axis_get_max_inscribed`, `qaws_surface_medial_axis_get_segment`, `qaws_surface_medial_axis_get_segment_count`, `qaws_surface_offset`, `qaws_surface_region_contains`, `qaws_surface_region_create_trimmed`, `qaws_surface_region_destroy`, `qaws_surface_region_distance`, `qaws_surface_region_get_area`, `qaws_surface_region_get_path`, `qaws_surface_region_get_path_count`, `qaws_surface_region_get_perimeter`, `qaws_surface_region_get_surface`, `qaws_surface_region_integrate`, `qaws_surface_region_is_hole`, `qaws_surface_region_medial_axis`, `qaws_surface_region_mitered_skeleton`, `qaws_surface_region_sample`, `qaws_surface_region_triangulate`
+- `qaws_surface_revolution.h` (1): `qaws_surface_create_revolution`
+- `qaws_surface_subdiv.h` (2): `qaws_surface_create_subdiv`, `qaws_surface_subdiv_get_mesh`
+- `qaws_surface_trim.h` (2): `qaws_surface_create_trimmed`, `qaws_surface_trim_contains`
+- `qaws_surface_tspline.h` (1): `qaws_surface_create_tspline`
+- `qaws_transform.h` (2): `qaws_transform_points`, `qaws_transform_points_inverse`
+- `qaws_triangulate.h` (27): `qaws_mesh_2d_add_attribute`, `qaws_mesh_2d_collapse_edge`, `qaws_mesh_2d_create`, `qaws_mesh_2d_destroy`, `qaws_mesh_2d_flip_edge`, `qaws_mesh_2d_get_attribute`, `qaws_mesh_2d_get_attribute_count`, `qaws_mesh_2d_get_boundary_curve`, `qaws_mesh_2d_get_boundary_curve_count`, `qaws_mesh_2d_get_boundary_edge`, `qaws_mesh_2d_get_boundary_edge_count`, `qaws_mesh_2d_get_constraint_edge`, `qaws_mesh_2d_get_constraint_edge_count`, `qaws_mesh_2d_get_quad`, `qaws_mesh_2d_get_quad_count`, `qaws_mesh_2d_get_triangle`, `qaws_mesh_2d_get_triangle_count`, `qaws_mesh_2d_get_vertex`, `qaws_mesh_2d_get_vertex_count`, `qaws_mesh_2d_get_vertex_source`, `qaws_mesh_2d_quadrangulate`, `qaws_mesh_2d_remesh`, `qaws_mesh_2d_remove_attribute`, `qaws_mesh_2d_set_attribute`, `qaws_mesh_2d_split_edge`, `qaws_mesh_2d_split_face`, `qaws_triangulate_region_2d`
+- `qaws_view.h` (26): `qaws_array_view_check_extent`, `qaws_array_view_validate`, `qaws_curve_create_borrowed`, `qaws_curve_create_from_view`, `qaws_curve_prepare`, `qaws_curve_prepare_into`, `qaws_curve_prepared_dependencies`, `qaws_curve_prepared_destroy`, `qaws_curve_prepared_evaluate_2d`, `qaws_curve_prepared_evaluate_3d`, `qaws_curve_prepared_evaluate_range`, `qaws_curve_prepared_get_range`, `qaws_curve_prepared_size`, `qaws_curve_view_validate`, `qaws_surface_create_borrowed`, `qaws_surface_create_from_view`, `qaws_surface_prepare`, `qaws_surface_prepare_into`, `qaws_surface_prepared_dependencies`, `qaws_surface_prepared_destroy`, `qaws_surface_prepared_evaluate`, `qaws_surface_prepared_evaluate_range`, `qaws_surface_prepared_get_u_range`, `qaws_surface_prepared_get_v_range`, `qaws_surface_prepared_size`, `qaws_surface_view_validate`
 
-- Self-intersections and Booleans on heavily overlapping input (a spinning torus's sweep: hulls lying almost on one
-  another): a face's points and pieces are met along its longest axis (sorted spans, only overlapping ones tested), and
-  its cuts are recovered by a Sloan walk (the crossed edges found by walking the cut, each point's triangle kept) instead
-  of rescanning the face per flip. A 5,408-triangle soup: settling 15 s to 3 s, the cuts' recovery from minutes to
-  seconds.
-- The resolution's final check of crossing pieces passes over pairs a floating point plane separates by more than a
-  thousandth of the tolerance before any exact test (coplanar stacks of pieces paired millions of neighbours that only
-  touch): a spinning wheel's quarter-turn sweep 31.5 s to 8.6 s, test 181 12 s to 2 s.
-- Decimation round busy vertices (a fan's centre, as sweeps and Booleans leave): after a collapse into a vertex of more
-  than 32 edges only the edges it gained are costed, the others when they come off the heap (a quadric only grows, so
-  the old cost bounds the new one); corner wedges grouped by union-find. A 33,695-face swept wheel simplified in 5 s
-  instead of 76 s.
-
-- Sweeps: `qaws_sweep_desc.simplify` removes the vertices the overlapping slabs leave in flat regions and on straight
-  creases (each collapse within a thousandth of the tolerance) and turns the flat regions toward Delaunay: a turning
-  cube 1572 faces to 204, a thin box 1144 to 264, the shape, features and attributes kept. Off by default.
-
-- Self-intersections and Booleans scale: pairs from a grid fitted to the triangles
-  (`qaws_internal_grid_create_fit`; the volume rule made a surface's cells hold
-  dozens of boxes), filtered read-only through `qaws_intersect_desc.executor` and
-  cut in a fixed order (results independent of threads), neighbours rejected by
-  their free corners' sides, edge records made only for faces that meet
-  something, the check limited to pieces of different faces. A 522k-triangle
-  resolution: 4.05 s to 0.77 s on one thread, 0.55 s on 8. The grid walk reads
-  each cell's boxes once and compares cell indices instead of coordinates; the
-  repair's intersection search uses the fitted grid.
-
-### Fixed
-
-- Spins: the revolution's source points missed the profile's top and bottom heights (rounded to its integer grid, matched
-  within 1e-9) and fell back to the nearest vertex: attributes there came from the wrong point (0.059 off on a box's
-  inner rim); the angle behind kept within one turn.
-- Remeshing on a caller's reference keeps attribute seams as lines too: `qaws_mesh_reference_desc.seams` makes the
-  reference's seams creases and remembers them (the remesh's own reference uses it); test 168 runs both references, the
-  same result (no face across a seam).
-- Sweeps of spins carry edge values (they came out zeros): an edge of the revolution from points of one body edge, or a
-  ring a body vertex traces along one of its edges, takes that edge's values (test 180).
-- Sweeps: a face sliding along itself (a cube's top moved sideways or turned in its plane) lost its values on the
-  sweep's top: the side faces' hulls' top walls lying in that plane carried theirs. Such walls now take the values of the
-  face whose plane they lie in, at the edge that swept them (test 181, figure 72).
-- Sweeps: a mesh without feature edges leaked a block per sweep (`swp_crease_features` returned before freeing it); found by
-  the scratch arena of the test runner.
-- Booleans: a patch's two samples (just in front of and behind it) are brought within 0.4 of the first other surface
-  their rays meet: sheets nearer than the samples' 1e-6 D (a turning box's hull walls within 1e-5 of one another at
-  its rim) put a sample on the wrong side and dropped a strip, leaving the result open (figure 60's thin box turned a
-  quarter: 127 pieces at 32 slabs, now closed). The operands' BVHs serve the rays and the winding numbers.
-- Decimation: corner attributes of every rule follow the collapses by wedges, interpolated by their rules (QUATERNION,
-  ANGLE, colours and NEAREST were copied from the removed vertex: a swept tool's orientation bled from an earlier pose
-  into its end corners); corners are matched to their wedges to round-off (a renormalized quaternion missed its own),
-  q and -q as one; up to 256 corners round an edge (past 64 the values were left as the collapse copied them: a swept
-  cube's top up to 1.95 off in a linear field); edges carrying an edge value are kept as lines (they were collapsed
-  away, their values lost).
-- Mesh edits: where a collapse merges two edges, the merged edge keeps a value either had, on both its sides (one
-  side could read zero).
-- Sweeps: a face turning as it moves (out at some corners, in at others) was extruded whole or not at all, so a
-  turning solid's sweep missed material (a swept cube up to 0.11 inside the true sweep at tolerance 0.004); each slab now
-  adds the convex hull of every outgoing face's two positions. Test 181 checks the cube inside the result at 101 times.
-- Booleans: solids touching along an edge came out open (its four faces paired at random); each face is now paired with
-  its own lobe's neighbour round the edge. A small patch sampled on the wrong side of a surface nearer than the sample
-  (pieces crossing at a shallow angle) is mended from its neighbours round the edges where they meet. Test 163.
-- Sweeps: a turning edge's wall (a twisted quad) was split along a fixed diagonal, so two slabs' walls could leave a
-  sliver pocket between them (the result open at an edge of four faces); walls now fold outward. Sweep features: every
-  layer's copies and the corners' paths kept where the result turns by more than half the input's softest crease
-  (copies on chord-bent walls or inside faces dropped, the first and last poses' always kept); every copy of a path
-  marked, so none is lost. Booleans report `closed` as the mesh made (an edge of four faces passed the edge count).
-- Booleans: a cut between two pieces of one plane (a box face's two triangles) was marked a feature; cuts must now be
-  creases. Sweeps no longer mark the copies of features between slabs (on a curved wall, or inside a face).
-- `qaws_volume_mesh_hexahedralize` (GRID): the inside test cast its rays along the grid lines, so a line along two
-  triangles' shared edge (a box face's diagonal) missed both and the misses cancelled: whole rows of cubes were taken
-  as outside (a unit box at a quarter refused, at a fifth 44 cubes instead of 159). The rays now always run just off
-  the lines.
-- Mesh Booleans: a self-union of parts overlapping in a plane (copies facing
-  the same way or folded back) kept every copy, leaving the result open; the
-  lowest input face's pieces now stand for the overlap.
-- Remeshing against a reference with input feature lines that are not its
-  creases (cut isolines against the uncut mesh): the lines were snapped
-  toward the reference's nearest crease (the border), splitting without end
-  (13k faces where 2k were due). They are now kept as lines across the
-  surface.
-- Self-intersection resolution: points where a face's edge crosses another's
-  plane were made before the pair was known to meet, splitting edges beside
-  the other face; coplanar neighbours touching at a corner or along an edge
-  were clipped against each other within the tolerance. A clean mesh now comes
-  back unchanged, and a chain of Booleans no longer grows stray vertices (the
-  CSG emblem of figure 27: 3784 faces instead of 7918). Boolean results have the
-  edges inside flat regions turned toward Delaunay.
-
-### Changed
-
-- BILATERAL smoothing moves each vertex to the least-squares point of its filtered
-  planes (a corner to where they meet) instead of their mean. Test 165.
-
-### Changed
-
-- BVHs build on an executor (`qaws_mesh_bvh_desc.executor`): the top of the tree split on the calling thread, its subtrees
-  on the executor, nodes numbered by their ranges so the tree is the same either way (261k triangles: 0.24 s to 0.17 s on 8
-  threads). Test 159.
-- Booleans faster: the operands' BVHs built side by side on the executor (when the calling thread allocates from the
-  shared default), the result's edges paired by sorting only the edges with an unpaired corner: two 65k-triangle spheres
-  united in 0.25 s serially (was 0.29), 0.14 s on 8 threads (was 0.155). Test 163 (the same union on 4 threads).
-
-### Added
-
-- Certified sweep chords: with `qaws_sweep_desc.strict`, each slab's deviation from its chords is bounded rather than
-  sampled ((b - a)^2 / 8 times the largest |x''| over the slab, from Bernstein bounds of the pose or vertex motion's
-  polynomials), `qaws_sweep_report.certified` telling when every slab was (a motion along a curve stays sampled).
-  Test 180.
-- Texture attributes (`qaws_mesh_texture.h`): an attribute on a grid of texels over a mesh's (u, v), the caller's array:
-  `qaws_mesh_3d_bake_texture` rasterizes a vertex, corner or face attribute at the texels' centres by its rule (with a
-  gutter of grown rings, repeated axes unwrapped, faces filtered by a texture id), `qaws_texture_sample` and
-  `qaws_mesh_3d_sample_texture` read it back bilinearly by the rule. Test 187.
-- `qaws_mesh_3d_bake_texture_from`: a texture baked from another mesh (each texel's point taken to the source's closest
-  point, its attribute there by the rule; `max_distance`): a detailed mesh's colours on a decimated one's texture. Test 187,
-  figure 81 (showcase key `.`).
-- `qaws_mesh_3d_sweep_texture`: a sweep's generated or carried attribute evaluated per texel of the swept solid's texture
-  (each texel's point taken to the moving body as the implicit sweep takes its vertices, passes and combines included),
-  at the texture's resolution rather than the tessellation's: a decelerating cube's time on a 12-triangle box within
-  0.0005 where the vertices' exact times interpolated are 0.54 off. Test 184, figure 82 (showcase key `,`).
-- Textures over a surface patch (`qaws_texture_desc.footpoints`): (u, v) from the vertices' footpoints over the patch's
-  domain, faces along its border through the surface's closest points; texture ids read each Boolean operand's texture
-  onto its own faces. Test 187; docs/api/mesh_texture.md.
-- Rotation-minimizing frames along curves: `qaws_motion_create_curve_frames` with `QAWS_MOTION_FRAME_ROTATION_MINIMIZING`
-  carries the body's rotation along a 3D curve with no turn about its tangent (double reflection, Wang et al. 2008; the
-  angular velocity c' x c'' / |c'|^2): a plate swept along a space cubic is a pipe of the section's area times the length.
-  Tests 179, 180, figure 60.
-- Booleans flag coplanar overlaps: where B lies on A, A's faces standing for both carry the face attribute `overlap` (1;
-  present only when there are any) and `qaws_boolean_report.overlapped` counts them. Test 163.
-- Weighted promotion: `qaws_attribute_promote_desc.weighted` and `qaws_mesh_3d_reduce_attribute_weighted` weigh each source
-  by its area (a face; a corner its share; a vertex the sum of its corners') or length (an edge) in AVERAGE, SUM,
-  SUM_OF_SQUARES and RMS: a weighted SUM over the mesh is the attribute's integral over the surface. Test 186.
-- Sweeps by slabs find every pass: with `PASSES` or `DWELL` generated or a combine other than `FIRST`, the result's values
-  come per vertex from the motion (the runs of time the body is within twice the tolerance, as the implicit sweep finds
-  them), no longer the first touch alone. Test 184.
-- STRUCTURED on trimmed faces of surfaces closed in u or v: a four-sided loop across the seam (each piece moved by whole
-  periods), and a band between two rims (cut open along the segment joining their starts, welded back). Test 126, figure 80.
-
-### Fixed
-
-- A sweep's result no longer carries the internal "source" face attribute (the soup's faces), which made every face's
-  border a seam: decimating it did nothing (a slowing cube's 164 faces stayed 164; now 24, the volume kept). Test 180.
-- A sweep no longer leaves out the hull of a face moving out by less than the tolerance while travelling farther than it
-  (a rim sliding nearly along itself by a bend of the path): the sliver beside it was lost and the wall folded back on
-  itself (a 16-sided prism along a curve at tolerance 0.004). Test 181.
-
-### Added
-
-- Sweeps mark the creases a rim traces where it runs along the motion (its envelope): every vertex of a feature edge
-  traces a rail, the result keeping its creases only. Test 181 (a 16-sided prism swept sideways), figure 67.
-- Sweeps mark the paths their feature corners trace as features (a swept box's long edges), keeping the result's creases
-  only. The surface connector keeps edge attributes. Test 181, figure 67.
-- Volume attributes through hexahedralization, boundary layers and the volume connector (test 182, figure 66).
-- Attributes on volume meshes: per vertex, corner, cell (`QAWS_MESH_CELL`) and facet (`QAWS_MESH_FACET`), with the surface
-  API; kept by cloning and the border, by improvement (flips only inside regions where they are continuous), taken from
-  the border surface by tetrahedralization. Test 182, figure 65.
-- The `ANGLE` attribute rule (periodic, mixed the short way round). Subdivision carries edge attributes (an edge's pieces
-  keep its value) and mixes quaternions and angles sign-free (q q^T, cosines and sines). Test 181, figure 64.
-- Attribute rules `VECTOR` (mixed linearly, turned with sweeps, never negated) and `QUATERNION` (mixed on one side and
-  made unit, composed with sweeps' rotations). Booleans match a vertex attribute with a corner one of the same name.
-  Test 181, figure 63 (sweep schemes carving, the rules compared).
-- Edge attributes (`QAWS_MESH_EDGE`): kept by edits on an edge and its pieces, carried by Booleans and sweeps. The
-  `TANGENT` rule (handedness negated on turned faces). `qaws_mesh_3d_boolean` keeps the operands' feature edges and marks
-  the cuts as features. Test 181, figure 62.
-- `qaws_mesh_3d_boolean`: Booleans of meshes carrying their attributes (matched by name; vertex and corner values
-  interpolated by rule in their source faces, per corner; face values copied; NORMAL ones negated on turned pieces).
-  `qaws_mesh_3d_sweep` and `qaws_mesh_sweep_boolean` carry attributes the same way, directions turned with the motion.
-  Attribute rules `NORMAL`, `SRGB` (linear-light blending) and `OKLAB` (perceptual blending), alpha premultiplied,
-  honoured by every operator that mixes values. Test 181, figure 61.
-- `qaws_mesh_sweep_boolean`: continuous Booleans, a tool swept along a sequence of moves against a stock (carving,
-  sculpting, contact), the changed volume reported. Test 180, figure 60.
-- `qaws_mesh_3d_sweep` (`qaws_mesh_sweep.h`): the solid a closed mesh sweeps under a `qaws_motion`, time cut by the
-  chords' deviation, each slab's front faces extruded, all united by the Boolean; translations exact. Test 180, figure 60.
-- `qaws_motion.h`: motions for sweeps. Rigid from two poses (Hermite translations, cubic or quintic; rotations by the
-  Cayley map of a Hermite Gibbs vector, rational in t), along a 3D curve, or per vertex. Test 179, docs/api/motion.md.
-- Point clouds without normals with cavities: a part inside an odd number of others is turned inward (a hollow
-  sphere's volume as with its true normals). Test 161.
-- Curved tetrahedra's Jacobian bound tightened by simplex subdivision where loose (bisection of the longest edge): the
-  cubic sphere keeps 2 more cells curved, test 174 in 5 s from 9.
-- Curved elements' untangling: border nodes slide on the reference when the free nodes alone do not suffice, and a move
-  may not fail another element round the node (the spheres: 6 relaxed cells to 5, the cubic one's Jacobian 0.167 to 0.178).
-  Test 174.
-- `executor` in `qaws_mesh_offset_desc` (the distance queries and the Booleans on the caller's threads); mesh Booleans
-  sample their patches through a BVH past 2e6 solid angles (a rounded cube's offset 25% faster on one thread).
-- Contoured offsets and watertight surfaces in less memory: dual contouring stores the crossed cells only, the grid
-  only its values and sides (about 10 bytes a point from 142; a 64-cell offset 51.5 MB to 25 MB, the same surfaces).
-- Memoryless decimation: Lindstrom and Turk's border constraint (the border chain's area vector kept): a planar region's
-  area exact. Test 167.
-- Decimation keeps corner attributes (UVs, split normals) right through the collapses: wedges valued at the new
-  position from their old triangles (they were left as copied, the moved vertex with its old corners' values). Test 167.
-- `qaws_mesh_3d_geodesic_borders`: the geodesic Voronoi regions' borders placed inside the triangles from each source's
-  exact distances (the squared distances' difference linear on a triangle unfolded; junctions of three exact). Test 164,
-  figure 28.
-- Adaptive Catmull-Clark (`adaptive_angle`): faces at a turn split into quads, their neighbours fanned in triangles from
-  their face points (no T-junction). Test 172, figure 54.
-- sqrt(3) subdivision: Kobbelt's ternary rule on borders and creases every second level (the ternary cubic
-  B-spline; chain ends interpolated). Test 172.
-- The butterfly's extraordinary crease and border rule (Zorin): an edge next to a crease or border vertex whose side
-  holds n != 3 triangles takes the valence 2 n ring reflected oddly across the crease. Test 172.
-- Weights on every skeleton: `qaws_skeleton`'s arcs and the circles opened at reflex vertices move at their weights
-  (a vertex's the faster edge's), so sigma = pi gives the weighted medial axis; events between cones of different
-  speeds by a quartic. `qaws_surface_medial_desc` gains `weight_fn` for the surface medial axis and mitered skeleton.
-  Fixed: an edge of the united region named the wrong input curve when lines were joined into one polyline (or a
-  vertex named the curve ending there), so weights per curve landed on neighbours. Tests 99, 106; figure 38 (2D).
-- BFF with prescribed border angles (`bff_turning`, one per vertex; the rest of 2π spread by length): a cap to a
-  square, its angles exact. Test 166, figure 55.
-- Atlas packing by the charts' shapes (rasterized, largest first, a quarter turn allowed; a skyline of boxes as
-  the fallback): a blob's fill 0.57 to 0.60. Test 166, figure 56.
-- Polycube labels: patches too small for hexahedra (under 3 h^2, a spike's walls) merged into a neighbour's label (a
-  spike 0.6 high from 0.025 to 0.62); the atlas groups by the same graph cut (a blob's fill 0.52 to 0.57). Tests
-  176, 166.
-- GLOBAL quads: the curvature-aligned field kept on a tie on closed surfaces with a handle (thin tori no longer
-  spiral); the handles' cuts quantized with the cones on any genus. Test 136.
-- FRAME_FIELD through singular edges, sturdier: rounding that undoes rounds turning cells over, the
-  relaxation holding only the surface's creases and stepping up the Jacobian's gradient, the cut keeping a handle's
-  disc; a can and a ball valid at every size from 0.3 to 0.5, a torus meshed. Test 128, figure 59.
-- FRAME_FIELD hexahedra through singular edges: the field relaxed by MBO, an integer-grid map with
-  transitions across a reduced cut (CubeCover), its lattice read off as HexEx does, the hexahedra relaxed;
-  a can and a ball meshed. Test 128, figure 59 (key X).
-- GLOBAL quads quantize a torus's two periods together (tree-cotree cuts, the map's energy
-  fitted over the four steps): tori whose flow's grid spiralled across a seam close once round
-  each loop. Test 136, figure 58 (key W).
-- Polycube labels by an alpha-expansion graph cut (normals against the axes, short label
-  borders): a box with a bump hexahedralized at scaled Jacobian 0.68 (0.36 before).
-  Test 176, figure 57 (key V).
-- Parameterization atlases: `auto_seams` cuts charts by the axis direction nearest each
-  normal (borders smoothed), `max_stretch` splits charts that stretch too much, `pack` turns
-  and packs them into the unit square (shelves, one scale; `fill` reported).
-  Test 166, figure 56 (key U).
-- BFF parameterization (`QAWS_PARAM_BFF`, Sawhney and Crane 2017): the border's lengths
-  kept, or mapped to a disc (`bff_disk`). Test 166, figure 55 (key T).
-- Contoured offsets evaluate the distance only where the level may pass (blocks
-  halved from a coarse stride): the same surfaces, 22% of the evaluations at 128
-  cells. The report's `evaluated`. Test 171.
-- Adaptive subdivision (`adaptive_angle`, Loop and the butterfly): only where the
-  surface turns, transitions without T-junctions. Test 172, figure 54 (key S).
-- Memoryless decimation (`QAWS_DECIMATE_MEMORYLESS`, Lindstrom and Turk 1998): costs
-  from the current faces, the volume kept to round-off. Test 167.
-- Watertight surfaces from points without normals (`normals` NULL): estimated by
-  PCA and oriented along a minimum spanning tree (Hoppe et al. 1992). Test 161,
-  figure 48.
-- Untangling curved volume elements: an element under the Jacobian bound has its
-  inside nodes moved by pattern search before any relaxing, the border kept
-  (the report's `untangled`). Test 174, figure 53.
-- Cubic volume elements (`qaws_volume_mesh_cubic_nodes`): P3 tetrahedra and tricubic
-  hexahedra, the border on a reference at equal arc lengths, the inside by
-  transfinite blends, the Jacobians certified. Quadratic elements now place
-  edge nodes by arc length and inside faces by Coons too. Test 174, figure 53
-  (key R).
-- sqrt(3) subdivision (`QAWS_MESH_SUBDIVIDE_SQRT3`, Kobbelt 2000): three triangles
-  for one per level. Test 172, figure 50 (key O).
-- Rounded offsets (`QAWS_MESH_OFFSET_ROUND`): the true offset of the triangles,
-  cylinders at convex edges and spheres at convex corners, as a union of
-  slabs, wedges and cones; inward offsets of flat solids exact. Test 171,
-  figure 52 (key Q).
-- Attributes in the decimation's quadric (`attribute_weight`, Hoppe 1999): vertex
-  colours and other LINEAR attributes steer the collapses and are placed by the
-  same solve. Test 167, figure 51 (key P).
-- Exact geodesics in bounded memory: processed windows' slots reused (59 MB at
-  100k vertices, was 460 MB at 20k); times measured to 100k vertices.
-- Exact geodesic distances anywhere (`qaws_mesh_3d_geodesic_exact_at`): at
-  locations inside the triangles, from the windows kept. Test 164.
-- Nearest sources (`qaws_mesh_3d_geodesic_nearest`): each vertex's nearest
-  source from the heat method's or the exact distances, the geodesic Voronoi
-  regions. Test 164, figure 28.
-- Exact geodesics up to a radius (`max_distance` of
-  `qaws_mesh_3d_geodesic_exact`): the windows within it only, the same
-  distances there, HUGE_VAL beyond. Test 164.
-- The modified butterfly (`QAWS_MESH_SUBDIVIDE_BUTTERFLY`): interpolating
-  subdivision of triangles (Zorin, Schröder and Sweldens), the ten points,
-  extraordinary rings and crease four points; cubics reproduced. Test 172,
-  figure 50 (key O).
-- Subdivision's limit normals (`qaws_mesh_subdivide_desc.limit_normals`): the
-  vertex attribute "limit_normal", exact at smooth vertices by the tangent
-  masks (Loop's; Catmull-Clark's of Halstead, Kass and DeRose). Test 172.
-- Subdivision's limit positions (`qaws_mesh_subdivide_desc.limit`): the last
-  level's vertices moved onto the Loop or Catmull-Clark limit surface, creases
-  by the cubic B-spline's limit. Test 172.
-- Quad layouts (`QAWS_QUADS_LAYOUT`): GLOBAL's quads parted into grid patches by
-  their motorcycle graph, a face attribute "patch". Test 178, figure 46 (key K).
-- Quads from the input's own faces: `QAWS_QUADS_PAIRING` (triangles paired by a
-  matching with augmenting paths, `pure` splitting the result) and
-  `QAWS_QUADS_SPLIT` (every face split round its centre on the reference).
-  Test 177, figure 45 (key J).
-- Hexahedra of polycube maps (`QAWS_HEXES_POLYCUBE`): the inside deformed until
-  its border faces the axes (Gregson et al.), the integer-grid map's lattice
-  read off with the deformation's rotations as frames; spheres and rings of
-  genus one, which FRAME_FIELD refuses. Test 176, figure 44 (key I).
-- Tetrahedra keeping the border (`qaws_tetrahedralize_desc.keep_border`): the
-  recovery's border points moved inside (Steiner point suppression), the
-  border's triangles merged back, the cells improved after; Schonhardt's
-  polyhedron filled with its 8 triangles. Test 175, figure 43 (key H).
-- Curved volume elements (`qaws_volume_mesh_quadratic_nodes`,
-  `qaws_volume_curve.h`): P2 tetrahedra and triquadratic hexahedra, the
-  border's nodes on a mesh reference, the displacement spread inside, elements
-  relaxed until their sampled Jacobians pass. Test 174, figure 42 (key G).
-- Improvement of tetrahedral meshes (`qaws_volume_mesh_improve`,
-  `qaws_volume_improve.h`): smoothing up the worst quality's gradient, edge
-  removal by the ring's best triangulation and face removal (Klingner and
-  Shewchuk), the border kept exactly. Test 173, figure 41 (key F).
-- Subdivision of meshes (`qaws_mesh_3d_subdivide`, `qaws_mesh_subdivide.h`): Loop
-  and Catmull-Clark levels on a `qaws_mesh_3d`, the feature edges creases
-  (semi-sharp by a sharpness per edge), corners kept, attributes carried by
-  their rules. Test 172, figure 40 (key E).
-- Offsets of meshes (`qaws_mesh_3d_offset`, `qaws_mesh_offset.h`): the surface
-  at a signed distance, shells and thickened sheets, by contouring the exact
-  distance (dual contouring, shared with the watertight surfaces) or by
-  moving the vertices along mitred directions with the self-intersections
-  resolved by the self-union. Test 171, figure 39 (key D).
-- Repulsive curves on a mesh (`qaws_repulsive_mesh_curves.h`): curve
-  vertices as locations on a mesh's triangles, the tangent-point energy with
-  each pair's distance the larger of the chord and the geodesic (heat
-  method), steps walked across the triangles. Test 170, figures 37 and 38
-  (keys B, C).
-- The mesh connector (`qaws_mesh_3d_connect`): two border loops (on two
-  meshes or one) joined by a bridge matched by arc length, Hermite-blended
-  along both surfaces (tangent to both), rows and counts graded, quads or
-  zipped triangles, optional smoothing; chains of borders (strips), the
-  attributes and features carried, the bridge measured by the quality
-  report; planar meshes (`qaws_mesh_2d_connect`); volume patches joined by
-  prisms and hexahedra (`qaws_volume_mesh_connect`). Test 169, figures 35
-  and 36 (keys z, A).
-- Metric CVT: `QAWS_REMESH_CVT` takes `qaws_remesh_desc.metric` (it was
-  UNSUPPORTED_OPERATION): an anisotropic CVT with each Voronoi cell
-  measured in its seed's metric (Du and Wang 2005), density sqrt det M, the
-  count from the metric area, Delaunay flips in the metric. On a square at
-  0.02 by 0.2, edges 1.009 +- 0.076 in the metric (LOCAL 1.059 +- 0.122).
-  Test 158.
-- Remeshing from attributes: `qaws_mesh_3d_cut_isolines` (an attribute's
-  isolines cut in as feature lines, kept through remeshing),
-  `qaws_metric_field_create_intersection` (several attributes' metrics
-  made one) and `qaws_metric_field_create_graded` (H-gradation). Test 168,
-  figure 34 (key y).
-- Decimation by quadric error metrics (`qaws_mesh_3d_decimate`): a target
-  count or an error bound, border and feature lines held by constraint
-  planes, feature corners kept, folds refused, attributes carried, the
-  certified deviation from the input on request; creases found by angle,
-  silhouettes kept from given views (planes through the view rays) or
-  weighted from octahedral views (faces seen, outlines), per-vertex
-  importance, a bound on the faces' turn. Test 167, figures 32 and 33
-  (keys w, x).
-- Deformation and parameterization (`qaws_mesh_3d_deform`,
-  `qaws_mesh_3d_parameterize`): ARAP, Laplacian and biharmonic editing by
-  handles in a region; LSCM and ARAP flattening with seams cut open, charts
-  laid side by side, distortion reported (BFF reserved). The smoothing
-  module's sparse Laplacian and factored systems shared. Test 166, figure 30
-  (key u).
-- Smoothing and fairing (`qaws_mesh_3d_smooth`, `qaws_mesh_3d_fair`):
-  Laplacian, Taubin, implicit mean curvature and bi-Laplacian smoothing,
-  cotangent or uniform weights, border, held vertices and feature corners
-  kept, feature lines smoothed along themselves, the volume kept on request;
-  fairing of free vertices as a membrane, thin plate or curvature-continuous
-  surface. Test 165, figure 29 (key t).
-- Geodesics on meshes (`qaws_mesh_geodesic`): distances by the heat method
-  (Crane et al. 2013) on the intrinsic Delaunay triangulation (stretched and
-  obtuse triangles handled), its matrices factored once by the sparse LDL^T so each
-  query is a few solves; sources anywhere on the triangles; Neumann,
-  Dirichlet or mean border conditions; paths down the distance shortened
-  through the triangles they cross (unfolded, funnel algorithm). Exact
-  polyhedral distances by `qaws_mesh_3d_geodesic_exact` (ICH windows,
-  pseudo-sources at saddles and borders). Test 164, figure 28 (key s).
-- Mesh Booleans (`qaws_mesh_boolean`): union, intersection, difference and
-  self-union of closed triangle meshes, on the resolved arrangement: patches
-  bounded by the cuts, each sampled once in front of and behind it by the
-  operands' winding numbers, kept and turned outward where they separate the
-  result; coplanar overlaps kept once. Test 163, meshing figure 27. The repair's
-  exact pair test skips shared corners (no exact zero ground out), and the
-  resolution checks only the cut faces' pieces.
-- Self-intersections resolved numerically (`qaws_mesh_resolve_intersections`):
-  crossing triangles cut along their intersections into a conforming arrangement,
-  points keyed by what made them (edge-plane, three planes, edge-edge) and snapped
-  to the input's features within a tolerance, coplanar overlaps cut along each
-  other's edges, cut faces triangulated again (constrained Delaunay), the result
-  checked by exact predicates. Test 162, meshing figure 26.
-- Watertight surfaces from any triangle input (`qaws_mesh_make_watertight`): the
-  generalized winding number's inside (or within an offset) contoured on a grid by
-  dual contouring with Hermite data from rays against the input (sharp features
-  kept), holes first filled tangent to the surface (faired fills), overlaps
-  united, sheets wrapped. Test 161, meshing figure 25.
-- Repair completed: holes filled along creases (crease ends joined across the hole,
-  corners recovered, each part faired on its own), long holes halved by short
-  diagonals, unused vertices reported, small closed parts removed by volume,
-  non-manifold edges and vertices split into manifold sheets
-  (`QAWS_MESH_REPAIR_SPLIT_NON_MANIFOLD`), self-intersections found with exact
-  predicates and marked (`QAWS_MESH_REPAIR_FIND_INTERSECTIONS`). Test 139,
-  meshing figure 24.
-- Quality reports (`qaws_quality_report.h`): angles, dihedral angles, shape (mean
-  ratio), aspect ratio, scaled Jacobian, edge ratio and size per element of 2D,
-  surface and volume meshes (inverted elements negative), and a summary
-  (statistics, histogram, worst elements, threshold counts). Test 160, meshing
-  figure 23.
-- Spatial queries on meshes (`qaws_mesh_bvh.h`): a BVH over segments, triangles or
-  tetrahedra (binned SAH), from arrays, soups, `qaws_mesh_3d`, `qaws_mesh_2d` or
-  `qaws_volume_mesh`; closest points and point location, watertight rays (closest
-  or any hit), generalized winding numbers (second-order far field), signed
-  distances signed by them, refit; batches through the executor. Test 159,
-  meshing figure 22.
-- Single-file amalgamation: `buildsystem/amalgamate.py` collapses the tree into
-  one `qaws.h` and one `qaws.c`, for consumers with no build system. Exposed as
-  the CMake `amalgamate` target and the `QAWS_AMALGAMATION` /
-  `QAWS_TEST_AMALGAMATION` options, and as the Sharpmake `QawsAmalgam` project.
-- `QAWS_UNITY_BUILD` CMake option to compile the library as one translation unit.
-- `examples/amalgam_standalone.c`, a worked no-build-system example.
-- `docs/integration.md` covering integration without CMake, including Xcode/iOS
-  notes on SIMD dispatch.
-- `.github/workflows/permutations.yml` builds every combination of OS, scalar
-  type, SIMD, and translation-unit layout, and compiles the amalgamation
-  standalone on all three platforms.
-- Boundary layers: `qaws_volume_mesh_grow_layers` (`qaws_boundary_layers.h`)
-  grows layers of prisms and hexahedra from a surface's triangles and quads,
-  inward or outward, at a first height and a growth ratio, thinned where
-  they would meet the surface or each other; every corner's Jacobian
-  positive (test 156).
-- Curved elements: `qaws_mesh_generate_nodes_surface` / `_shell` (with
-  `qaws_mesh_generate_node_counts`) give a generated mesh's nodes at order 2
-  or 3 (P2, P3 triangles; Q2, Q3 quads) on the exact geometry: order - 1 per
-  edge shared by both faces, a cubic triangle's centroid, a quad's
-  (order - 1)^2 inside, each snapped onto its element's face. A torus at
-  0.4 comes 50 to 140 times closer to the surface than its straight
-  elements (test 157, showcase figure 20).
-- Metric remeshing: `qaws_remesh_desc.metric` remeshes (LOCAL) to an
-  anisotropic metric field (as Mmgs): every length, angle and shape it
-  weighs measured in the metric, each vertex's taken in its tangent plane.
-  Metric fields (`qaws_mesh_field.h`) are given per reference vertex
-  (`qaws_metric_field_create_vertices`) or built from a solution's values
-  for its linear interpolation to stay within an error
-  (`qaws_metric_field_create_hessian`: the Hessian fitted on two rings,
-  M = (2/9) |H| / error, Frey and Alauzet 2005). A tanh layer on a 64 x 64
-  grid comes out in 133 vertices, interpolated within 1.3 times the error,
-  its triangles six times longer along the layer than across (isotropic at
-  the smallest size, the layer alone would take about 2300); a constant
-  metric gives every edge within [1/sqrt 2, sqrt 2] of unit length (test
-  158, showcase figure 21).
-- Halide evaluates the curve and surface records (`qaws_curve_record_core.h`,
-  `qaws_surface_record_core.h`) with the knot span found at run time, an
-  `Expr` per element; `qaws_index` (an `int`, an `Expr` in Halide) for the
-  indices the data decide. `examples/eval_record_halide.cpp` checks them
-  against the C cores by hand (1.5e-15 relative).
-
-### Changed
-
-- LOCAL remeshing collapses along straight feature lines and borders: the
-  feature edge a collapse carries on was refused as a chord over the crease
-  (its midpoint on it), so a straight border never coarsened. A 64 x 64
-  grid of the unit square remeshed to 0.2 now has 42 vertices (338 before);
-  generated boxes come out coarser along their edges.
-
-- Deduplicated `compute_normal` (16 identical copies) and `catmull_rom_blend`
-  (2 identical copies) across the surface sources into
-  `internal/qaws_internal_surface.{h,c}`. This removes the only symbol
-  collisions that prevented single-translation-unit builds.
-- CMake compiler settings moved into a shared `qaws_configure_target` function
-  so the per-file and amalgamated libraries cannot drift apart.
-- Shell regions: the trims' nearest-point and inside tests skip the runs of
-  their polygons whose boxes cannot matter (results unchanged, bit for bit):
-  trimmed shells about 2.5 times faster (test 108: 133 s to 45 s).
-- Tests: a fast default tier and `QAWS_TEST_HEAVY=1` for the slow checks
-  (docs/building.md); the runner reports each suite's time. The default run
-  takes 360 s serially instead of 783 s.
-- Tests: `TEST_BOUND(bound, n)`, a double bound that rounding sets in float
-  (at least n roundings of the scalar); the mesh suites 114 and 122 to 139
-  pass with `QAWS_SCALAR_IS_FLOAT` but for five quality checks against
-  baselines measured in double (126 box, 134 torus, 135 blob, 136 can, 137
-  density, stroke and attractor), which the f64 build fails too with its
-  input rounded to float: the quad meshers are sensitive to input noise of
-  1e-7 (open).
-- Sharpmake: the test project builds again at /W4 /WX (Release f32 and f64):
-  tests 93 and 94 read their data through an undefined `QAWS_TEST_DATA_DIR`
-  (now defaulted in test_common.h), variables possibly used uninitialized,
-  shadowed locals, 32-bit shifts widened; `QAWS_UNUSED` for the core
-  headers; constant conditions (the precision branches) and the SDK's
-  winbase.h warning disabled for the tests only.
+</details>
 
 ## [1.0.0] - 2026-03-12
 

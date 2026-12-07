@@ -927,7 +927,7 @@ subjects' union under the rule), every decision exact on the lattice.
 
 | Field of `qaws_surface_sample_desc` | Meaning | Zeroed |
 |---|---|---|
-| `unsigned int kind` | `QAWS_REGION_SAMPLE_*` ([region_sample.md](../../../qaws/docs/api/region_sample.md)); `BOX` not supported | random |
+| `unsigned int kind` | `QAWS_REGION_SAMPLE_*` ([region_sample.md](region_sample.md)); `BOX` not supported | random |
 | `unsigned long long seed` | the pattern's seed | 0 |
 | `qaws_scalar (*density)(void* user, qaws_scalar u, qaws_scalar v)` | optional, >= 0, per unit surface area | uniform in area |
 | `void* density_user` | passed to `density` | |
@@ -1099,7 +1099,7 @@ qaws_status qaws_surface_region_triangulate(struct qaws_mesh_2d** out_mesh, qaws
 
 - `sample`: `out_uv` and `out_points` may be NULL; `desc` NULL is random,
   seed 0.
-- `triangulate`: a (u, v) mesh (see [triangulate.md](../../../qaws/docs/api/triangulate.md)); its
+- `triangulate`: a (u, v) mesh (see [triangulate.md](triangulate.md)); its
   vertices on the surface by `qaws_surface_evaluate`.
 
 ### Medial axis and mitered skeleton

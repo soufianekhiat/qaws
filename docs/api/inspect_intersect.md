@@ -5,8 +5,8 @@ surface intersections, and geodesics on surfaces (shooting, edge flips,
 heat method) with geodesic distance fields. The result types
 (`qaws_intersection_2d`, `qaws_intersection_3d`, `qaws_plane`,
 `qaws_surface_curve_intersection`) and `qaws_tessellation_desc` are qaws's
-([inspect.md](../../../qaws/docs/api/inspect.md)). For many curves at once
-use [curve_batch_processing.md](curve_batch_intersect.md).
+([inspect.md](inspect.md)). For many curves at once
+use [curve_batch_intersect.md](curve_batch_intersect.md).
 
 Declared for both precisions (see core.md).
 

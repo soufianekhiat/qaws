@@ -3,7 +3,7 @@
 Boolean operations (intersection, union, difference, xor) on regions bounded
 by curves of any kind, and on polygons. This is Clipper2's `ClipperD`
 working on curves. The desc, the clip types, the fill rules and the result
-are qaws's `qaws_clip.h` ([clip.md](../../../qaws/docs/api/clip.md)). Use it
+are qaws's `qaws_clip.h` ([clip.md](clip.md)). Use it
 for floating-point regions; for exact integer polygons use
 [clip_int.md](clip_int.md).
 
@@ -82,7 +82,7 @@ backwards and interleaved, and checks every result vertex for vertex.
 
 1. **Hits.** One batched intersection of every input curve, including
    self-intersections, gives crossings, touches and shared stretches (see
-   [curve_batch_processing.md](curve_batch_processing.md#hit-kinds)).
+   [curve_batch_intersect.md](curve_batch_intersect.md#hit-kinds)).
 2. **Vertices.** Hits and curve ends within the tolerance are one vertex.
    - Lines whose ends lie within the tolerance of each other's line are
      collinear: their crossing would land anywhere along them, so they

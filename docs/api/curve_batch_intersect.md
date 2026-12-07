@@ -3,7 +3,7 @@
 Intersections of N curves at once (2D and 3D), queries on prepared curve
 sets, and crossings of curves with the level sets of a scalar field. The
 descs, hit types, statistics and prepared sets are qaws's
-`qaws_curve_batch.h` ([curve_batch.md](../../../qaws/docs/api/curve_batch.md));
+`qaws_curve_batch.h` ([curve_batch.md](curve_batch.md));
 this header holds the solvers. Use it instead of pairwise calls whenever
 more than a few curves meet.
 
@@ -184,7 +184,7 @@ nested contours) are polled before and after the walk only.
 ## Parallel execution
 
 Every desc takes qaws's optional `executor`
-([curve_batch.md](../../../qaws/docs/api/curve_batch.md#parallel-execution)).
+([curve_batch.md](curve_batch.md#parallel-execution)).
 Here the chunks are segments (level crossings) or the cells of the
 broad-phase grid (intersections). The grid build and the final merge and
 sort stay on the calling thread. Test 81 runs every batch serially, on a
