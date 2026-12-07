@@ -190,6 +190,105 @@ qaws_status qaws_mesh_2d_create(qaws_mesh_2d** out_mesh, qaws_mesh_2d_desc const
   quadrangulation, which follow the curves, return
   `QAWS_STATUS_UNSUPPORTED_OPERATION` on it.
 
+## Local edits
+
+```c
+qaws_status qaws_mesh_2d_split_edge(unsigned int* out_vertex, qaws_mesh_2d* mesh, qaws_scalar const* position, unsigned int a, unsigned int b);
+qaws_status qaws_mesh_2d_collapse_edge(qaws_mesh_2d* mesh, unsigned int a, unsigned int b, qaws_scalar const* position);
+qaws_status qaws_mesh_2d_flip_edge(qaws_mesh_2d* mesh, unsigned int a, unsigned int b);
+qaws_status qaws_mesh_2d_split_face(unsigned int* out_vertex, qaws_mesh_2d* mesh, qaws_scalar const* position, unsigned int face);
+```
+
+Edits on triangles of any mesh (triangulated or made from arrays); the
+getters above follow every edit. `position` is 2 scalars, or NULL for the
+default below. `out_vertex` may be NULL.
+
+| Edit | Does | NULL position |
+|---|---|---|
+| `split_edge` | a vertex on edge (a, b); the triangles on either side split in two | the edge's midpoint |
+| `split_face` | a vertex inside triangle `face`, joined to its corners | the centroid |
+| `flip_edge` | the edge of two triangles turned to join their other corners | |
+| `collapse_edge` | a merged into b, which moves to `position` | b stays where it is |
+
+- **Features.** Splitting a boundary or constraint edge leaves two feature
+  edges; the curve's parameter interval is split in the ratio where the
+  position projects on the edge, and the new vertex reports that curve and
+  parameter (`get_vertex_source`). The vertex is placed at `position`, not
+  moved onto the curve. A collapse that moves b keeps b's curve and
+  parameter.
+- **Indices.** A new vertex is the last one and new triangles are
+  appended: `split_edge` keeps each side's triangle index for one of its
+  halves (the one at a on the side holding a->b, at b on the other),
+  `split_face` keeps the face's index for the triangle on its first edge,
+  `flip_edge` keeps both indices. A collapse removes vertex a (the last
+  vertex takes index a) and the edge's triangles (the last triangles take
+  their slots). Feature edges keep their order, boundary edges first: a
+  split one is followed by its second half, a collapsed one is removed.
+- **Refusals**, `QAWS_STATUS_INVALID_TOPOLOGY` with the mesh untouched:
+  any triangle that would turn clockwise or flat (a position outside the
+  face, or past the triangles of the edge); flipping a boundary or feature
+  edge, a quadrilateral that is not strictly convex, or onto an edge that
+  exists; collapsing when the vertices next to both a and b are not just
+  the corners across the edge (the link condition), when a is on a feature
+  edge and (a, b) is not one, or when a is a corner (it ends feature edges
+  other than two, two curves or a closed curve's ends meet there, or it
+  sits on a knot of its curve) or the merged feature edge exists already.
+- `QAWS_STATUS_INVALID_ARGUMENT`: a NULL mesh, a vertex or face out of
+  range, no edge (a, b). `QAWS_STATUS_UNSUPPORTED_OPERATION`: the edge is a
+  quadrilateral's, or a collapse touches a quadrilateral's corner.
+  `QAWS_STATUS_ALLOCATION_FAILURE` leaves the mesh as it was.
+- A triangulated mesh edited this way can still be remeshed and
+  quadrangulated.
+
+## Vertex attributes
+
+```c
+typedef enum qaws_mesh_2d_attribute_rule
+{
+	QAWS_MESH_2D_ATTRIBUTE_LINEAR = 0,
+	QAWS_MESH_2D_ATTRIBUTE_NORMALIZED,
+	QAWS_MESH_2D_ATTRIBUTE_NEAREST,
+	QAWS_MESH_2D_ATTRIBUTE_ANGLE
+} qaws_mesh_2d_attribute_rule;
+
+typedef struct qaws_mesh_2d_attribute_desc
+{
+	unsigned int components;              /* 1 to 16 */
+	qaws_mesh_2d_attribute_rule rule;
+} qaws_mesh_2d_attribute_desc;
+
+qaws_status qaws_mesh_2d_add_attribute(unsigned int* out_attribute, qaws_mesh_2d* mesh, qaws_scalar const* values,
+	qaws_mesh_2d_attribute_desc const* desc);
+unsigned int qaws_mesh_2d_get_attribute_count(qaws_mesh_2d const* mesh);
+qaws_status qaws_mesh_2d_get_attribute(qaws_scalar const** out_values, qaws_mesh_2d_attribute_desc* out_desc, qaws_mesh_2d const* mesh,
+	unsigned int attribute);
+qaws_status qaws_mesh_2d_set_attribute(qaws_mesh_2d* mesh, unsigned int attribute, qaws_scalar const* values);
+qaws_status qaws_mesh_2d_remove_attribute(qaws_mesh_2d* mesh, unsigned int attribute);
+```
+
+- Values are `components` per vertex, vertex after vertex (`add`: NULL
+  for zeros; `set`: required). Attribute indices count up from 0;
+  `remove` shifts later ones down.
+- `get_attribute` gives a pointer into the mesh, valid until the next
+  edit, and the desc; either output may be NULL.
+- The edits mix values with weights: `split_edge` the edge's ends by where
+  the position projects on it, `split_face` the corners barycentrically,
+  `collapse_edge` a and b by where `position` projects on the edge (NULL:
+  b's values kept).
+
+| Rule | Mix |
+|---|---|
+| `LINEAR` | the weighted mean |
+| `NORMALIZED` | the weighted mean scaled to unit length (directions) |
+| `NEAREST` | the value of the heaviest-weighted vertex (ids, labels); ties: the edge's a, a collapse's b |
+| `ANGLE` | radians, periodic: each value taken within a half turn of the first vertex's, the mean returned in (-pi, pi] |
+
+- `QAWS_STATUS_INVALID_ARGUMENT` for a NULL mesh, `out_attribute`, `desc`
+  or `set`'s values, components outside 1..16, an unknown rule, or an
+  attribute index out of range.
+- Remeshing and quadrangulation rebuild the vertices and drop every
+  attribute.
+
 ## Numbers
 
 Test 91 checks these in f64 and f32:
@@ -206,6 +305,9 @@ Test 91 checks these in f64 and f32:
 | Crossing constraints | both diagonals: none across either, edges 8 sqrt(2) long |
 | Quads on a disc | quad-dominant: at most a fifth triangles; all quads; every quad convex; boundary on the circle |
 | Progress | a refined disc, remeshed and quadrangulated, as without progress; a cancel at any poll leaves no mesh |
+| Edits on a square from arrays | a flip there and back; diagonal split at its midpoint, face split at its centroid, a collapse: 4, 6, 4 triangles, area 1; nine refusals (border flip, outside point, corner across an inner edge, a fold, no edge, no face, no vertex) with the mesh unchanged; boundary splits: 6 boundary edges; every directed edge once, boundary consistent; attributes: positions as a LINEAR attribute stay exact, an ANGLE across the seam mixes to pi, NORMALIZED to (sqrt(1/2), sqrt(1/2)), NEAREST takes a's id |
+| Edits beside a quadrilateral | a split of its edges and a collapse onto its corner unsupported; the triangle split |
+| Edits on a constrained square | boundary and constraint splits: feature edges split, new vertices on their curves; constraint flip, box-corner collapse and a boundary vertex across an inner edge refused, mesh unchanged; a free flip, a free collapse and a slide along the boundary keep area 16; remeshing after the edits runs and drops the attributes |
 
 Test 129 reads an annulus through the corner-store view, before and after
 quadrangulation, and edits a square made from arrays. Figure 8 of

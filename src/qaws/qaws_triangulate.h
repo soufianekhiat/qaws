@@ -154,4 +154,81 @@ typedef struct qaws_mesh_2d_desc
 
 qaws_status qaws_mesh_2d_create(qaws_mesh_2d** out_mesh, qaws_mesh_2d_desc const* desc);
 
+/*
+ * Local edits on triangles. The getters above follow every edit. A refused
+ * edit returns INVALID_TOPOLOGY and leaves the mesh untouched: a triangle
+ * would turn clockwise or flat, a feature edge (boundary or constraint)
+ * would be lost, or the mesh would stop being a manifold. INVALID_ARGUMENT:
+ * a NULL mesh, a vertex or face out of range, no edge (a, b).
+ * UNSUPPORTED_OPERATION: the edit touches a quadrilateral.
+ *
+ * Indices: a new vertex is the last one; new triangles are appended. A
+ * collapse removes vertex a (the last vertex takes index a) and the
+ * triangles on the edge (the last triangles take their slots). Feature
+ * edges keep their order (boundary first, then constraints): a split one
+ * is followed by its second half, a collapsed one removed.
+ *
+ * position: 2 scalars, or NULL for the default named at each call.
+ * Attributes follow their rules: a new vertex mixes its edge's ends
+ * (weighted by where its position projects on the edge) or its face's
+ * corners (barycentric).
+ */
+
+/* A vertex on edge (a, b) at position (NULL: the midpoint): the triangles
+   on either side split in two. On a feature edge the halves are feature
+   edges, its curve's parameter interval split in the same ratio, and the
+   new vertex reports that curve and parameter (it is not moved onto the
+   curve). */
+qaws_status qaws_mesh_2d_split_edge(unsigned int* out_vertex, qaws_mesh_2d* mesh, qaws_scalar const* position, unsigned int a, unsigned int b);
+/* a merged into b, which moves to position (NULL: stays where it is) and
+   keeps its curve and parameter. Refused also when a is on a feature edge
+   and (a, b) is not one, or when a is a corner: it ends feature edges other
+   than two, two curves (or a closed curve's ends) meet there, or it sits on
+   a knot of its curve (a polyline's corner). */
+qaws_status qaws_mesh_2d_collapse_edge(qaws_mesh_2d* mesh, unsigned int a, unsigned int b, qaws_scalar const* position);
+/* The diagonal of the two triangles on (a, b) turned to join their other
+   corners; refused on a feature edge, a boundary edge, a quadrilateral that
+   is not strictly convex, or when that diagonal is an edge already. */
+qaws_status qaws_mesh_2d_flip_edge(qaws_mesh_2d* mesh, unsigned int a, unsigned int b);
+/* A vertex inside triangle face at position (NULL: its centroid), joined to
+   its corners: the face keeps the first of the three triangles. */
+qaws_status qaws_mesh_2d_split_face(unsigned int* out_vertex, qaws_mesh_2d* mesh, qaws_scalar const* position, unsigned int face);
+
+/*
+ * Vertex attributes: components values per vertex, kept through the edits
+ * above. Remeshing and quadrangulation drop every attribute.
+ */
+#ifndef QAWS_ENUM_QAWS_MESH_2D_ATTRIBUTE_RULE
+#define QAWS_ENUM_QAWS_MESH_2D_ATTRIBUTE_RULE
+typedef enum qaws_mesh_2d_attribute_rule
+{
+	QAWS_MESH_2D_ATTRIBUTE_LINEAR = 0,    /* weighted mean */
+	QAWS_MESH_2D_ATTRIBUTE_NORMALIZED,    /* weighted mean scaled to unit length (directions) */
+	QAWS_MESH_2D_ATTRIBUTE_NEAREST,       /* the heaviest-weighted vertex's value (ids, labels); a collapse keeps
+	                                         b's unless the position lies nearer a */
+	QAWS_MESH_2D_ATTRIBUTE_ANGLE          /* radians, periodic: each value taken within a half turn of the first
+	                                         vertex's, the mean returned in (-pi, pi] */
+} qaws_mesh_2d_attribute_rule;
+#endif
+
+typedef struct qaws_mesh_2d_attribute_desc
+{
+	unsigned int components;              /* 1 to 16 */
+	qaws_mesh_2d_attribute_rule rule;
+} qaws_mesh_2d_attribute_desc;
+
+/* values: components per vertex, vertex after vertex (NULL: zeros).
+   INVALID_ARGUMENT for a NULL mesh, out_attribute or desc, components out
+   of 1..16 or an unknown rule. */
+qaws_status qaws_mesh_2d_add_attribute(unsigned int* out_attribute, qaws_mesh_2d* mesh, qaws_scalar const* values,
+	qaws_mesh_2d_attribute_desc const* desc);
+unsigned int qaws_mesh_2d_get_attribute_count(qaws_mesh_2d const* mesh);
+/* *out_values points into the mesh (components per vertex), valid until the
+   next edit; either output may be NULL */
+qaws_status qaws_mesh_2d_get_attribute(qaws_scalar const** out_values, qaws_mesh_2d_attribute_desc* out_desc, qaws_mesh_2d const* mesh,
+	unsigned int attribute);
+qaws_status qaws_mesh_2d_set_attribute(qaws_mesh_2d* mesh, unsigned int attribute, qaws_scalar const* values);
+/* later attributes shift down by one */
+qaws_status qaws_mesh_2d_remove_attribute(qaws_mesh_2d* mesh, unsigned int attribute);
+
 #endif /* QAWS_TRIANGULATE_H */

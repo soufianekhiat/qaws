@@ -766,6 +766,345 @@ static void test_progress_in_place(void)
 	qaws_curve_destroy(c);
 }
 
+/* the invariants edits keep: triangles counter-clockwise, every directed edge at most once, the boundary edges
+   exactly the edges with no triangle across (the triangle on their left), every vertex used; the number of faults */
+static unsigned int trt_check(qaws_mesh_2d const* m)
+{
+	unsigned int nt = qaws_mesh_2d_get_triangle_count(m), nv = qaws_mesh_2d_get_vertex_count(m), nb = qaws_mesh_2d_get_boundary_edge_count(m);
+	unsigned int* tri = (unsigned int*)malloc(sizeof(unsigned int) * 3 * (nt + 1));
+	unsigned char* used = (unsigned char*)calloc(nv + 1, 1);
+	unsigned int i, j, k, q, bad = 0, open = 0;
+	for (i = 0; i < nt; i++)
+	{
+		qaws_mesh_2d_get_triangle(&tri[3 * i], m, i);
+		for (k = 0; k < 3; k++) used[tri[3 * i + k]] = 1;
+		if (!(trt_cross(qaws_mesh_2d_get_vertex(m, tri[3 * i]), qaws_mesh_2d_get_vertex(m, tri[3 * i + 1]), qaws_mesh_2d_get_vertex(m, tri[3 * i + 2])) > 0)) bad++;
+	}
+	for (i = 0; i < nt; i++)
+		for (k = 0; k < 3; k++)
+		{
+			unsigned int a = tri[3 * i + k], b = tri[3 * i + (k + 1) % 3], twin = 0, on = 0;
+			for (j = 0; j < nt; j++)
+				for (q = 0; q < 3; q++)
+				{
+					unsigned int u = tri[3 * j + q], w = tri[3 * j + (q + 1) % 3];
+					if (j != i && u == a && w == b) bad++;
+					twin |= u == b && w == a;
+				}
+			if (twin) continue;
+			open++;
+			for (j = 0; j < nb && !on; j++)
+			{
+				unsigned int e[2];
+				qaws_mesh_2d_get_boundary_edge(e, m, j);
+				on = e[0] == a && e[1] == b;
+			}
+			if (!on) bad++;
+		}
+	if (open != nb) bad++;
+	for (i = 0; i < nv; i++) bad += !used[i];
+	free(tri);
+	free(used);
+	return bad;
+}
+
+static unsigned long long trt_mix(unsigned long long h, void const* p, size_t n)
+{
+	unsigned char const* b = (unsigned char const*)p;
+	while (n--) { h ^= *b++; h *= 1099511628211ull; }
+	return h;
+}
+
+/* everything the getters show, hashed: a refused edit leaves it the same */
+static unsigned long long trt_hash(qaws_mesh_2d const* m)
+{
+	unsigned long long h = 14695981039346656037ull;
+	unsigned int i, n, v[4], c;
+	qaws_scalar t;
+	n = qaws_mesh_2d_get_vertex_count(m); h = trt_mix(h, &n, sizeof n);
+	for (i = 0; i < n; i++)
+	{
+		qaws_vec2 p = qaws_mesh_2d_get_vertex(m, i);
+		int s = qaws_mesh_2d_get_vertex_source(&c, &t, m, i);
+		h = trt_mix(h, &p, sizeof p);
+		h = trt_mix(h, &s, sizeof s);
+		if (s) { h = trt_mix(h, &c, sizeof c); h = trt_mix(h, &t, sizeof t); }
+	}
+	n = qaws_mesh_2d_get_triangle_count(m); h = trt_mix(h, &n, sizeof n);
+	for (i = 0; i < n; i++) { qaws_mesh_2d_get_triangle(v, m, i); h = trt_mix(h, v, 3 * sizeof(unsigned int)); }
+	n = qaws_mesh_2d_get_quad_count(m); h = trt_mix(h, &n, sizeof n);
+	for (i = 0; i < n; i++) { qaws_mesh_2d_get_quad(v, m, i); h = trt_mix(h, v, 4 * sizeof(unsigned int)); }
+	n = qaws_mesh_2d_get_boundary_edge_count(m); h = trt_mix(h, &n, sizeof n);
+	for (i = 0; i < n; i++) { qaws_mesh_2d_get_boundary_edge(v, m, i); h = trt_mix(h, v, 2 * sizeof(unsigned int)); }
+	n = qaws_mesh_2d_get_constraint_edge_count(m); h = trt_mix(h, &n, sizeof n);
+	for (i = 0; i < n; i++) { qaws_mesh_2d_get_constraint_edge(v, m, i); h = trt_mix(h, v, 2 * sizeof(unsigned int)); }
+	n = qaws_mesh_2d_get_attribute_count(m); h = trt_mix(h, &n, sizeof n);
+	for (i = 0; i < n; i++)
+	{
+		qaws_scalar const* a = NULL;
+		qaws_mesh_2d_attribute_desc ad;
+		qaws_mesh_2d_get_attribute(&a, &ad, m, i);
+		h = trt_mix(h, &ad, sizeof ad);
+		h = trt_mix(h, a, sizeof(qaws_scalar) * ad.components * qaws_mesh_2d_get_vertex_count(m));
+	}
+	return h;
+}
+
+/* attribute att (2 components) against the vertex positions: the largest difference */
+static double trt_attr_off(qaws_mesh_2d const* m, unsigned int att)
+{
+	qaws_scalar const* a = NULL;
+	unsigned int i;
+	double off = 0;
+	if (qaws_mesh_2d_get_attribute(&a, NULL, m, att) != QAWS_STATUS_OK) return 1e300;
+	for (i = 0; i < qaws_mesh_2d_get_vertex_count(m); i++)
+	{
+		qaws_vec2 p = qaws_mesh_2d_get_vertex(m, i);
+		double d = hypot((double)a[2 * i] - p.x, (double)a[2 * i + 1] - p.y);
+		if (d > off) off = d;
+	}
+	return off;
+}
+
+static double trt_area(qaws_mesh_2d const* m)
+{
+	trt_stats s;
+	trt_measure(m, &s);
+	return s.area;
+}
+
+/* edits on a unit square from arrays: the diagonal split at its midpoint, a face split at its centroid, a border flip
+   refused, a collapse; refusals leave the mesh the same; attributes of each rule mixed at the new vertices */
+static void test_edits(void)
+{
+	static qaws_scalar const p[8] = { 0, 0, 1, 0, 1, 1, 0, 1 };
+	static unsigned int const f[6] = { 0, 1, 2, 0, 2, 3 };
+	qaws_scalar ang[4] = { 3, 0, -3, 0 }, dir[8] = { 1, 0, 0, 1, 0, 1, 0, 1 }, id[4] = { 10, 11, 12, 13 };
+	qaws_scalar outside[2] = { 2, 2 }, on[2] = { 1, (qaws_scalar)0.25 };
+	qaws_mesh_2d_desc d;
+	qaws_mesh_2d_attribute_desc ad;
+	qaws_mesh_2d* m = NULL;
+	qaws_status s1, s2, s3, s4, s5, s6, r[8];
+	unsigned int nv = 0, nf = 0, nt1, nt2, nt3, nb1, at[4], nrefused = 0, k;
+	unsigned long long h;
+	qaws_scalar const *va = NULL, *vd = NULL, *vi = NULL;
+	double aoff;
+	char msg[600];
+	memset(&d, 0, sizeof d);
+	d.positions = p; d.vertex_count = 4; d.face_vertices = f; d.face_count = 2;
+	if (qaws_mesh_2d_create(&m, &d) != QAWS_STATUS_OK || !m) { TEST_ASSERT(0, "square from arrays: created"); return; }
+	memset(&ad, 0, sizeof ad);
+	ad.components = 2; ad.rule = QAWS_MESH_2D_ATTRIBUTE_LINEAR;
+	s1 = qaws_mesh_2d_add_attribute(&at[0], m, p, &ad);
+	ad.components = 1; ad.rule = QAWS_MESH_2D_ATTRIBUTE_ANGLE;
+	s1 = s1 ? s1 : qaws_mesh_2d_add_attribute(&at[1], m, ang, &ad);
+	ad.components = 2; ad.rule = QAWS_MESH_2D_ATTRIBUTE_NORMALIZED;
+	s1 = s1 ? s1 : qaws_mesh_2d_add_attribute(&at[2], m, dir, &ad);
+	ad.components = 1; ad.rule = QAWS_MESH_2D_ATTRIBUTE_NEAREST;
+	s1 = s1 ? s1 : qaws_mesh_2d_add_attribute(&at[3], m, id, &ad);
+	/* a flip there and back */
+	s4 = qaws_mesh_2d_flip_edge(m, 0, 2);
+	s4 = s4 ? s4 : qaws_mesh_2d_flip_edge(m, 1, 3);
+	s2 = qaws_mesh_2d_split_edge(&nv, m, NULL, 0, 2);
+	nt1 = qaws_mesh_2d_get_triangle_count(m);
+	qaws_mesh_2d_get_attribute(&va, NULL, m, at[1]);
+	qaws_mesh_2d_get_attribute(&vd, NULL, m, at[2]);
+	qaws_mesh_2d_get_attribute(&vi, NULL, m, at[3]);
+	aoff = fabs(fabs((double)va[4]) - TRT_PI) + fabs((double)vd[8] - sqrt(0.5)) + fabs((double)vd[9] - sqrt(0.5)) + fabs((double)vi[4] - 10);
+	s3 = qaws_mesh_2d_split_face(&nf, m, NULL, 0);
+	nt2 = qaws_mesh_2d_get_triangle_count(m);
+	/* refusals: the mesh the same after each */
+	h = trt_hash(m);
+	r[0] = qaws_mesh_2d_flip_edge(m, 0, 1);                       /* a boundary edge */
+	r[1] = qaws_mesh_2d_split_face(NULL, m, outside, 0);          /* outside the face */
+	r[2] = qaws_mesh_2d_collapse_edge(m, 0, 4, NULL);             /* a boundary vertex across an inner edge */
+	r[3] = qaws_mesh_2d_collapse_edge(m, 1, 0, NULL);             /* along the boundary: (1, 2, 5) would turn over */
+	r[4] = qaws_mesh_2d_split_edge(NULL, m, outside, 0, 4);       /* past the edge's triangles */
+	r[5] = qaws_mesh_2d_split_edge(NULL, m, NULL, 1, 3);          /* no such edge */
+	r[6] = qaws_mesh_2d_split_face(NULL, m, NULL, 99);            /* no such face */
+	r[7] = qaws_mesh_2d_collapse_edge(m, 0, 77, NULL);            /* no such vertex */
+	for (k = 0; k < 5; k++) nrefused += r[k] == QAWS_STATUS_INVALID_TOPOLOGY;
+	for (k = 5; k < 8; k++) nrefused += r[k] == QAWS_STATUS_INVALID_ARGUMENT;
+	nrefused += trt_hash(m) == h;
+	s5 = qaws_mesh_2d_collapse_edge(m, nf, nv, NULL);
+	nt3 = qaws_mesh_2d_get_triangle_count(m);
+	nb1 = qaws_mesh_2d_get_boundary_edge_count(m);
+	/* boundary splits at a given point and at the midpoint */
+	s6 = qaws_mesh_2d_split_edge(NULL, m, on, 1, 2) == QAWS_STATUS_OK ? qaws_mesh_2d_split_edge(NULL, m, NULL, 0, 1) : QAWS_STATUS_INTERNAL_ERROR;
+	sprintf(msg, "square edited: attributes %s; split edge %s (vertex %u, %u triangles; angle %.6f, direction %.6f %.6f, id %.0f), split face %s (vertex %u, %u triangles), "
+		"%u of 9 refusals right and unchanged, collapse %s (%u triangles, %u boundary edges), flips %s, boundary splits %s: %u vertices, %u boundary edges, area %.15f, "
+		"%u faults, positions attribute off by %.2e",
+		qaws_status_to_string(s1), qaws_status_to_string(s2), nv, nt1, va ? (double)va[4] : 0.0, vd ? (double)vd[8] : 0.0, vd ? (double)vd[9] : 0.0, vi ? (double)vi[4] : 0.0,
+		qaws_status_to_string(s3), nf, nt2, nrefused, qaws_status_to_string(s5), nt3, nb1, qaws_status_to_string(s4), qaws_status_to_string(s6),
+		qaws_mesh_2d_get_vertex_count(m), qaws_mesh_2d_get_boundary_edge_count(m), trt_area(m), trt_check(m), trt_attr_off(m, at[0]));
+	printf("  %s\n", msg);
+	TEST_ASSERT(s1 == QAWS_STATUS_OK && s2 == QAWS_STATUS_OK && nv == 4 && nt1 == 4 && aoff < 1e-6 && s3 == QAWS_STATUS_OK && nf == 5 && nt2 == 6
+		&& nrefused == 9 && s5 == QAWS_STATUS_OK && nt3 == 4 && nb1 == 4 && s4 == QAWS_STATUS_OK && s6 == QAWS_STATUS_OK
+		&& qaws_mesh_2d_get_vertex_count(m) == 7 && qaws_mesh_2d_get_boundary_edge_count(m) == 6 && fabs(trt_area(m) - 1) < 1e-12 && trt_check(m) == 0
+		&& trt_attr_off(m, at[0]) < 1e-6, msg);
+	/* the attribute calls themselves */
+	{
+		qaws_scalar zero[16];
+		qaws_mesh_2d_attribute_desc got;
+		unsigned int a = 0;
+		qaws_status e0, e1, e2, e3;
+		memset(zero, 0, sizeof zero);
+		ad.components = 17;
+		e0 = qaws_mesh_2d_add_attribute(&a, m, NULL, &ad);
+		ad.components = 0;
+		e1 = qaws_mesh_2d_add_attribute(&a, m, NULL, &ad);
+		e2 = qaws_mesh_2d_remove_attribute(m, at[0]);
+		e3 = qaws_mesh_2d_get_attribute(NULL, &got, m, 0);
+		sprintf(msg, "attribute calls: 17 and 0 components %s, %s; after removing the first, %u left, the first now %u components rule %d (%s); remesh of a mesh from arrays %s",
+			qaws_status_to_string(e0), qaws_status_to_string(e1), qaws_mesh_2d_get_attribute_count(m), got.components, (int)got.rule, qaws_status_to_string(e3),
+			qaws_status_to_string(qaws_mesh_2d_remesh(m, (qaws_scalar)0.1, NULL, NULL, 2, NULL)));
+		TEST_ASSERT(e0 == QAWS_STATUS_INVALID_ARGUMENT && e1 == QAWS_STATUS_INVALID_ARGUMENT && e2 == QAWS_STATUS_OK && qaws_mesh_2d_get_attribute_count(m) == 3
+			&& e3 == QAWS_STATUS_OK && got.components == 1 && got.rule == QAWS_MESH_2D_ATTRIBUTE_ANGLE
+			&& qaws_mesh_2d_set_attribute(m, 0, zero) == QAWS_STATUS_OK && qaws_mesh_2d_remove_attribute(m, 3) == QAWS_STATUS_INVALID_ARGUMENT, msg);
+	}
+	qaws_mesh_2d_destroy(m);
+	/* a quadrilateral beside a triangle: edits that touch the quadrilateral are unsupported */
+	{
+		static qaws_scalar const qp[10] = { 0, 0, 1, 0, 1, 1, 0, 1, 2, 0 };
+		static unsigned int const qf[7] = { 0, 1, 2, 3, 1, 4, 2 }, qs[2] = { 4, 3 };
+		qaws_status u0 = QAWS_STATUS_OK, u1 = QAWS_STATUS_OK, u2 = QAWS_STATUS_OK, u3 = QAWS_STATUS_OK;
+		memset(&d, 0, sizeof d);
+		d.positions = qp; d.vertex_count = 5; d.face_vertices = qf; d.face_sizes = qs; d.face_count = 2;
+		m = NULL;
+		if (qaws_mesh_2d_create(&m, &d) == QAWS_STATUS_OK && m)
+		{
+			u0 = qaws_mesh_2d_split_edge(NULL, m, NULL, 1, 2);
+			u1 = qaws_mesh_2d_split_edge(NULL, m, NULL, 0, 1);
+			u2 = qaws_mesh_2d_collapse_edge(m, 4, 1, NULL);
+			u3 = qaws_mesh_2d_split_face(NULL, m, NULL, 0);
+		}
+		sprintf(msg, "quad beside a triangle: split shared edge %s, split quad edge %s, collapse onto a quad corner %s, split the triangle %s",
+			qaws_status_to_string(u0), qaws_status_to_string(u1), qaws_status_to_string(u2), qaws_status_to_string(u3));
+		TEST_ASSERT(m && u0 == QAWS_STATUS_UNSUPPORTED_OPERATION && u1 == QAWS_STATUS_UNSUPPORTED_OPERATION && u2 == QAWS_STATUS_UNSUPPORTED_OPERATION
+			&& u3 == QAWS_STATUS_OK && qaws_mesh_2d_get_triangle_count(m) == 3, msg);
+		qaws_mesh_2d_destroy(m);
+	}
+}
+
+/* edits on a triangulated square with a constraint along y = 1: boundary and constraint splits stay on their curves
+   and split the feature edges, a constraint flip and corner collapses refused, free flips and collapses keep the area;
+   remeshing still runs after and drops the attributes */
+static void test_edits_on_curves(void)
+{
+	static double const sq[8] = { 0, 0, 4, 0, 4, 4, 0, 4 };
+	qaws_curve *box = trt_poly(sq, 4), *line = NULL;
+	qaws_curve const *cb = box, *cl;
+	qaws_path_2d pp, cp;
+	qaws_triangulate_desc d;
+	qaws_mesh_2d* m = NULL;
+	qaws_mesh_2d_attribute_desc ad;
+	qaws_scalar* pos;
+	trt_stats s;
+	unsigned int nb0, nc0, nv0, i, k, e[2], att = 0, nv = 0, nc = 0, flipped = 0, collapsed = 0, slid = 0, refused, src = 0, csrc = 0;
+	unsigned int r_flip, r_corner = 0, r_across = 0;
+	qaws_status sb = QAWS_STATUS_INTERNAL_ERROR, sc = QAWS_STATUS_INTERNAL_ERROR, rm;
+	unsigned long long h;
+	char msg[600];
+	{
+		qaws_scalar l[4] = { 0, 1, 4, 1 };
+		qaws_curve_create_polyline_2d(&line, l, 2, 0);
+	}
+	cl = line;
+	pp.curves = &cb; pp.curve_count = 1; pp.closed = 1;
+	cp.curves = &cl; cp.curve_count = 1; cp.closed = 0;
+	memset(&d, 0, sizeof(d));
+	d.paths = &pp; d.path_count = 1; d.fill_rule = QAWS_FILL_NON_ZERO;
+	d.constraints = &cp; d.constraint_count = 1;
+	d.max_area = (qaws_scalar)0.3;
+	if (qaws_triangulate_region_2d(&m, &d) != QAWS_STATUS_OK || !m)
+	{
+		TEST_ASSERT(0, "constrained square for edits: triangulated");
+		qaws_curve_destroy(box); qaws_curve_destroy(line);
+		return;
+	}
+	nv0 = qaws_mesh_2d_get_vertex_count(m);
+	nb0 = qaws_mesh_2d_get_boundary_edge_count(m);
+	nc0 = qaws_mesh_2d_get_constraint_edge_count(m);
+	pos = (qaws_scalar*)malloc(sizeof(qaws_scalar) * 2 * nv0);
+	for (i = 0; i < nv0; i++) { qaws_vec2 q = qaws_mesh_2d_get_vertex(m, i); pos[2 * i] = q.x; pos[2 * i + 1] = q.y; }
+	memset(&ad, 0, sizeof ad);
+	ad.components = 2; ad.rule = QAWS_MESH_2D_ATTRIBUTE_LINEAR;
+	qaws_mesh_2d_add_attribute(&att, m, pos, &ad);
+	free(pos);
+	/* a boundary edge and a constraint edge split at their midpoints */
+	qaws_mesh_2d_get_boundary_edge(e, m, 0);
+	sb = qaws_mesh_2d_split_edge(&nv, m, NULL, e[0], e[1]);
+	src = qaws_mesh_2d_get_vertex_source(NULL, NULL, m, nv) != 0;
+	qaws_mesh_2d_get_constraint_edge(e, m, 0);
+	sc = qaws_mesh_2d_split_edge(&nc, m, NULL, e[0], e[1]);
+	csrc = qaws_mesh_2d_get_vertex_source(NULL, NULL, m, nc) != 0;
+	/* refusals: the constraint edge's flip, collapsing a corner of the box (along the boundary), a boundary vertex
+	   across an inner edge */
+	h = trt_hash(m);
+	r_flip = qaws_mesh_2d_flip_edge(m, e[0], nc) == QAWS_STATUS_INVALID_TOPOLOGY;
+	for (i = 0; i < qaws_mesh_2d_get_boundary_edge_count(m) && !r_corner; i++)
+	{
+		qaws_vec2 q;
+		qaws_mesh_2d_get_boundary_edge(e, m, i);
+		q = qaws_mesh_2d_get_vertex(m, e[0]);
+		if (fabs((double)q.x - 4) < 1e-9 && fabs((double)q.y - 4) < 1e-9) r_corner = qaws_mesh_2d_collapse_edge(m, e[0], e[1], NULL) == QAWS_STATUS_INVALID_TOPOLOGY;
+	}
+	for (i = 0; i < qaws_mesh_2d_get_triangle_count(m) && !r_across; i++)
+	{
+		unsigned int v[3];
+		qaws_mesh_2d_get_triangle(v, m, i);
+		for (k = 0; k < 3 && !r_across; k++)
+		{
+			unsigned int a = v[k], b = v[(k + 1) % 3], j, feat = 0;
+			for (j = 0; j < qaws_mesh_2d_get_boundary_edge_count(m) + qaws_mesh_2d_get_constraint_edge_count(m); j++)
+			{
+				if (j < qaws_mesh_2d_get_boundary_edge_count(m)) qaws_mesh_2d_get_boundary_edge(e, m, j);
+				else qaws_mesh_2d_get_constraint_edge(e, m, j - qaws_mesh_2d_get_boundary_edge_count(m));
+				feat |= (e[0] == a && e[1] == b) || (e[0] == b && e[1] == a);
+			}
+			if (!feat && qaws_mesh_2d_get_vertex_source(NULL, NULL, m, a))
+				r_across = qaws_mesh_2d_collapse_edge(m, a, b, NULL) == QAWS_STATUS_INVALID_TOPOLOGY;
+		}
+	}
+	refused = r_flip + r_corner + r_across + (trt_hash(m) == h);
+	/* the first free flip, the first collapse of a free vertex, the first slide of a boundary vertex along the boundary */
+	for (i = 0; i < qaws_mesh_2d_get_triangle_count(m) && !flipped; i++)
+	{
+		unsigned int v[3];
+		qaws_mesh_2d_get_triangle(v, m, i);
+		for (k = 0; k < 3 && !flipped; k++) flipped = qaws_mesh_2d_flip_edge(m, v[k], v[(k + 1) % 3]) == QAWS_STATUS_OK;
+	}
+	for (i = 0; i < qaws_mesh_2d_get_triangle_count(m) && !collapsed; i++)
+	{
+		unsigned int v[3];
+		qaws_mesh_2d_get_triangle(v, m, i);
+		for (k = 0; k < 3 && !collapsed; k++)
+			if (!qaws_mesh_2d_get_vertex_source(NULL, NULL, m, v[k])) collapsed = qaws_mesh_2d_collapse_edge(m, v[k], v[(k + 1) % 3], NULL) == QAWS_STATUS_OK;
+	}
+	for (i = 0; i < qaws_mesh_2d_get_boundary_edge_count(m) && !slid; i++)
+	{
+		qaws_mesh_2d_get_boundary_edge(e, m, i);
+		slid = qaws_mesh_2d_collapse_edge(m, e[0], e[1], NULL) == QAWS_STATUS_OK;
+	}
+	trt_measure(m, &s);
+	sprintf(msg, "constrained square edited: boundary split %s (source %u), constraint split %s (source %u); boundary edges %u (%u before), constraint edges %u (%u before), "
+		"%u of 4 refusals right and unchanged; flip %u, free collapse %u, boundary slide %u; area %.12f of 16, vertices on their curves within %.1e, %u faults, "
+		"positions attribute off by %.2e",
+		qaws_status_to_string(sb), src, qaws_status_to_string(sc), csrc, qaws_mesh_2d_get_boundary_edge_count(m), nb0, qaws_mesh_2d_get_constraint_edge_count(m), nc0,
+		refused, flipped, collapsed, slid, s.area, s.on_curve, trt_check(m), trt_attr_off(m, att));
+	printf("  %s\n", msg);
+	TEST_ASSERT(sb == QAWS_STATUS_OK && src && sc == QAWS_STATUS_OK && csrc && qaws_mesh_2d_get_boundary_edge_count(m) == nb0 && qaws_mesh_2d_get_constraint_edge_count(m) == nc0 + 1
+		&& refused == 4 && flipped && collapsed && slid && fabs(s.area - 16) < 1e-9 && s.on_curve < (TRT_F32 ? 1e-5 : 1e-12) && trt_check(m) == 0
+		&& trt_attr_off(m, att) < (TRT_F32 ? 1e-5 : 1e-12), msg);
+	rm = qaws_mesh_2d_remesh(m, (qaws_scalar)0.5, NULL, NULL, 2, NULL);
+	trt_measure(m, &s);
+	sprintf(msg, "edited constrained square remeshed: %s, %u attributes left, area %.12f, %u faults", qaws_status_to_string(rm), qaws_mesh_2d_get_attribute_count(m), s.area, trt_check(m));
+	TEST_ASSERT(rm == QAWS_STATUS_OK && qaws_mesh_2d_get_attribute_count(m) == 0 && fabs(s.area - 16) < 1e-9 && trt_check(m) == 0, msg);
+	qaws_mesh_2d_destroy(m);
+	qaws_curve_destroy(box);
+	qaws_curve_destroy(line);
+}
+
 int test_91_triangulate_main(void)
 {
 	g_pass = 0;
@@ -780,6 +1119,8 @@ int test_91_triangulate_main(void)
 	test_constraints_and_quads();
 	test_progress();
 	test_progress_in_place();
+	test_edits();
+	test_edits_on_curves();
 	printf("  Results: %d passed, %d failed\n", g_pass, g_fail);
 	return g_fail;
 }

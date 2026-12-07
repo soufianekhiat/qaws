@@ -53,6 +53,13 @@ typedef struct tm_seg
 	unsigned char kind;          /* 0 boundary, 1 constraint (inside: no side change across it) */
 } tm_seg;
 
+typedef struct te_attr
+{
+	qaws_scalar* v;             /* comps per output vertex */
+	unsigned int comps;
+	qaws_mesh_2d_attribute_rule rule;
+} te_attr;
+
 struct qaws_mesh_2d
 {
 	qaws_clip_result* region;   /* owns the boundary curves */
@@ -86,12 +93,23 @@ struct qaws_mesh_2d
 	unsigned int onbe, once;
 	unsigned int* oquad;        /* quadrilaterals (after quadrangulation) */
 	unsigned int onq;
+	te_attr* attr;              /* vertex attributes on the output */
+	unsigned int nattr;
 	/* cavity scratch */
 	unsigned int* stack;
 	unsigned int capstack;
 	unsigned int* cav;
 	unsigned int ncav, capcav;
 };
+
+static void te_attr_clear(qaws_mesh_2d* m)
+{
+	unsigned int i;
+	for (i = 0; i < m->nattr; i++) qaws_internal_free(m->attr[i].v);
+	qaws_internal_free(m->attr);
+	m->attr = NULL;
+	m->nattr = 0;
+}
 
 /* ======================================================================== */
 /*  Meshes from arrays                                                      */
@@ -1350,6 +1368,7 @@ void qaws_mesh_2d_destroy(qaws_mesh_2d* m)
 	qaws_internal_free(m->v); qaws_internal_free(m->t); qaws_internal_free(m->dead); qaws_internal_free(m->sg);
 	qaws_internal_free(m->ov); qaws_internal_free(m->otri); qaws_internal_free(m->ovc); qaws_internal_free(m->ovt); qaws_internal_free(m->obe); qaws_internal_free(m->obc); qaws_internal_free(m->obt); qaws_internal_free(m->obk); qaws_internal_free(m->oquad);
 	qaws_internal_free(m->stack); qaws_internal_free(m->cav);
+	te_attr_clear(m);
 	qaws_internal_free(m);
 }
 
@@ -2176,6 +2195,7 @@ static int rm_store(rm_ctx* x, unsigned int const* quads, unsigned int nq)
 	unsigned int* map = (unsigned int*)qaws_internal_malloc(qaws_internal_mul2(sizeof(unsigned int), (x->nv + 1)));
 	unsigned int i, k, kind, nt = 0, nv = 0;
 	if (!map) return 0;
+	te_attr_clear(m);   /* the vertices change: attributes are dropped */
 	for (i = 0; i < x->nv; i++) map[i] = TM_NONE;
 	for (i = 0; i < x->nt; i++)
 		if (x->tri[3 * i] != TM_NONE)
@@ -2761,4 +2781,432 @@ void qaws_mesh_2d_get_constraint_edge(unsigned int out[2], qaws_mesh_2d const* m
 {
 	out[0] = m->obe[2 * (m->onbe + e)];
 	out[1] = m->obe[2 * (m->onbe + e) + 1];
+}
+
+/* ======================================================================== */
+/*  Local edits and vertex attributes on the output mesh                    */
+/* ======================================================================== */
+
+#define TE_GROW(p, type, n) do { type* q_ = (type*)qaws_internal_realloc((p), qaws_internal_mul2(sizeof(type), (size_t)(n) + 1)); \
+	if (!q_) return 0; (p) = q_; } while (0)
+
+/* room for nv vertices, nt triangles and nf feature edges (the counts unchanged, so a failure leaves the mesh as it was) */
+static int te_reserve(qaws_mesh_2d* m, unsigned int nv, unsigned int nt, unsigned int nf)
+{
+	unsigned int i;
+	TE_GROW(m->ov, double, 2 * (size_t)nv);
+	TE_GROW(m->ovc, unsigned int, nv);
+	TE_GROW(m->ovt, double, nv);
+	TE_GROW(m->otri, unsigned int, 3 * (size_t)nt);
+	TE_GROW(m->obe, unsigned int, 2 * (size_t)nf);
+	TE_GROW(m->obc, unsigned int, nf);
+	TE_GROW(m->obt, double, 2 * (size_t)nf);
+	TE_GROW(m->obk, unsigned char, nf);
+	for (i = 0; i < m->nattr; i++) TE_GROW(m->attr[i].v, qaws_scalar, (size_t)m->attr[i].comps * nv);
+	return 1;
+}
+
+#undef TE_GROW
+
+static double te_cross(double const* a, double const* b, double const* c)
+{
+	return (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+}
+
+/* where p projects on segment a b, clamped to [0, 1] */
+static double te_along(double const* a, double const* b, double const* p)
+{
+	double dx = b[0] - a[0], dy = b[1] - a[1], l = dx * dx + dy * dy;
+	double s = l > 0 ? ((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / l : 0.5;
+	return s < 0 ? 0 : s > 1 ? 1 : s;
+}
+
+/* the triangle with the directed edge a->b, and a's corner in it */
+static int te_tri_edge(qaws_mesh_2d const* m, unsigned int a, unsigned int b, unsigned int* out_t, unsigned int* out_k)
+{
+	unsigned int i, k;
+	for (i = 0; i < m->ont; i++)
+		for (k = 0; k < 3; k++)
+			if (m->otri[3 * i + k] == a && m->otri[3 * i + (k + 1) % 3] == b) { *out_t = i; *out_k = k; return 1; }
+	return 0;
+}
+
+static int te_quad_edge(qaws_mesh_2d const* m, unsigned int a, unsigned int b)
+{
+	unsigned int i, k;
+	for (i = 0; i < m->onq; i++)
+		for (k = 0; k < 4; k++)
+		{
+			unsigned int u = m->oquad[4 * i + k], w = m->oquad[4 * i + (k + 1) % 4];
+			if ((u == a && w == b) || (u == b && w == a)) return 1;
+		}
+	return 0;
+}
+
+/* the feature edge joining a and b (either way), or TM_NONE */
+static unsigned int te_feature(qaws_mesh_2d const* m, unsigned int a, unsigned int b)
+{
+	unsigned int e;
+	for (e = 0; e < m->onbe + m->once; e++)
+		if ((m->obe[2 * e] == a && m->obe[2 * e + 1] == b) || (m->obe[2 * e] == b && m->obe[2 * e + 1] == a)) return e;
+	return TM_NONE;
+}
+
+/* the triangles on edge (a, b): t1 holds a->b (corner k1 at a), t2 holds b->a (corner k2 at b), TM_NONE when absent */
+static qaws_status te_edge(qaws_mesh_2d const* m, unsigned int a, unsigned int b, unsigned int* t1, unsigned int* k1, unsigned int* t2, unsigned int* k2)
+{
+	if (a >= m->onv || b >= m->onv || a == b) return QAWS_STATUS_INVALID_ARGUMENT;
+	if (!te_tri_edge(m, a, b, t1, k1)) *t1 = TM_NONE;
+	if (!te_tri_edge(m, b, a, t2, k2)) *t2 = TM_NONE;
+	if (te_quad_edge(m, a, b)) return QAWS_STATUS_UNSUPPORTED_OPERATION;
+	return *t1 == TM_NONE && *t2 == TM_NONE ? QAWS_STATUS_INVALID_ARGUMENT : QAWS_STATUS_OK;
+}
+
+static void te_feature_insert(qaws_mesh_2d* m, unsigned int at, unsigned int a, unsigned int b, unsigned int curve, double t0, double t1, unsigned char kind)
+{
+	size_t n = (size_t)m->onbe + m->once - at;
+	memmove(m->obe + 2 * (size_t)at + 2, m->obe + 2 * (size_t)at, sizeof(unsigned int) * 2 * n);
+	memmove(m->obc + at + 1, m->obc + at, sizeof(unsigned int) * n);
+	memmove(m->obt + 2 * (size_t)at + 2, m->obt + 2 * (size_t)at, sizeof(double) * 2 * n);
+	memmove(m->obk + at + 1, m->obk + at, n);
+	m->obe[2 * (size_t)at] = a; m->obe[2 * (size_t)at + 1] = b;
+	m->obc[at] = curve;
+	m->obt[2 * (size_t)at] = t0; m->obt[2 * (size_t)at + 1] = t1;
+	m->obk[at] = kind;
+	if (kind) m->once++; else m->onbe++;
+}
+
+static void te_feature_remove(qaws_mesh_2d* m, unsigned int e)
+{
+	size_t n = (size_t)m->onbe + m->once - e - 1;
+	unsigned char kind = m->obk[e];
+	memmove(m->obe + 2 * (size_t)e, m->obe + 2 * (size_t)e + 2, sizeof(unsigned int) * 2 * n);
+	memmove(m->obc + e, m->obc + e + 1, sizeof(unsigned int) * n);
+	memmove(m->obt + 2 * (size_t)e, m->obt + 2 * (size_t)e + 2, sizeof(double) * 2 * n);
+	memmove(m->obk + e, m->obk + e + 1, n);
+	if (kind) m->once--; else m->onbe--;
+}
+
+static void te_tri_append(qaws_mesh_2d* m, unsigned int a, unsigned int b, unsigned int c)
+{
+	unsigned int* t = m->otri + 3 * (size_t)m->ont++;
+	t[0] = a; t[1] = b; t[2] = c;
+}
+
+/* the last triangle into slot t */
+static void te_tri_remove(qaws_mesh_2d* m, unsigned int t)
+{
+	m->ont--;
+	memmove(m->otri + 3 * (size_t)t, m->otri + 3 * (size_t)m->ont, sizeof(unsigned int) * 3);
+}
+
+/* every attribute of vertex dst mixed from the n vertices src with weights w (summing to 1); dst may be among src */
+static void te_mix(qaws_mesh_2d* m, unsigned int dst, unsigned int const* src, double const* w, unsigned int n)
+{
+	unsigned int i, j, c;
+	for (i = 0; i < m->nattr; i++)
+	{
+		te_attr* at = &m->attr[i];
+		unsigned int nc = at->comps, best = 0;
+		double r[16], len = 0;
+		for (j = 1; j < n; j++)
+			if (w[j] > w[best]) best = j;
+		for (c = 0; c < nc; c++)
+		{
+			double base = (double)at->v[(size_t)src[0] * nc + c];
+			r[c] = 0;
+			for (j = 0; j < n; j++)
+			{
+				double x = (double)at->v[(size_t)src[j] * nc + c];
+				if (at->rule == QAWS_MESH_2D_ATTRIBUTE_ANGLE) x -= 2 * TM_PI * floor((x - base) / (2 * TM_PI) + 0.5);
+				r[c] += w[j] * x;
+			}
+			if (at->rule == QAWS_MESH_2D_ATTRIBUTE_NEAREST) r[c] = (double)at->v[(size_t)src[best] * nc + c];
+			if (at->rule == QAWS_MESH_2D_ATTRIBUTE_ANGLE)
+			{
+				r[c] = fmod(r[c] + TM_PI, 2 * TM_PI);
+				if (r[c] <= 0) r[c] += 2 * TM_PI;
+				r[c] -= TM_PI;
+			}
+			len += r[c] * r[c];
+		}
+		len = sqrt(len);
+		for (c = 0; c < nc; c++)
+			at->v[(size_t)dst * nc + c] = (qaws_scalar)(at->rule == QAWS_MESH_2D_ATTRIBUTE_NORMALIZED && len > 0 ? r[c] / len : r[c]);
+	}
+}
+
+/* a new last vertex at p (reserved before), free of curves */
+static unsigned int te_vertex(qaws_mesh_2d* m, double const* p)
+{
+	unsigned int n = m->onv;
+	m->ov[2 * (size_t)n] = p[0];
+	m->ov[2 * (size_t)n + 1] = p[1];
+	m->ovc[n] = TM_NONE;
+	m->ovt[n] = 0;
+	return n;
+}
+
+qaws_status qaws_mesh_2d_split_edge(unsigned int* out_vertex, qaws_mesh_2d* m, qaws_scalar const* position, unsigned int a, unsigned int b)
+{
+	unsigned int t1, k1, t2, k2, e, n, src[2];
+	double p[2], w[2], s;
+	double const *pa, *pb;
+	qaws_status st;
+	if (!m) return QAWS_STATUS_INVALID_ARGUMENT;
+	st = te_edge(m, a, b, &t1, &k1, &t2, &k2);
+	if (st != QAWS_STATUS_OK) return st;
+	pa = m->ov + 2 * (size_t)a;
+	pb = m->ov + 2 * (size_t)b;
+	if (position) { p[0] = (double)position[0]; p[1] = (double)position[1]; }
+	else { p[0] = 0.5 * (pa[0] + pb[0]); p[1] = 0.5 * (pa[1] + pb[1]); }
+	if (t1 != TM_NONE)
+	{
+		double const* pc = m->ov + 2 * (size_t)m->otri[3 * t1 + (k1 + 2) % 3];
+		if (!(te_cross(pa, p, pc) > 0) || !(te_cross(p, pb, pc) > 0)) return QAWS_STATUS_INVALID_TOPOLOGY;
+	}
+	if (t2 != TM_NONE)
+	{
+		double const* pd = m->ov + 2 * (size_t)m->otri[3 * t2 + (k2 + 2) % 3];
+		if (!(te_cross(pb, p, pd) > 0) || !(te_cross(p, pa, pd) > 0)) return QAWS_STATUS_INVALID_TOPOLOGY;
+	}
+	s = te_along(pa, pb, p);
+	e = te_feature(m, a, b);
+	if (!te_reserve(m, m->onv + 1, m->ont + (t1 != TM_NONE) + (t2 != TM_NONE), m->onbe + m->once + (e != TM_NONE)))
+		return QAWS_STATUS_ALLOCATION_FAILURE;
+	n = te_vertex(m, p);
+	if (e != TM_NONE)
+	{
+		/* the feature edge (x, y) becomes (x, n) and (n, y), its parameter interval split as the edge is */
+		unsigned int y = m->obe[2 * e + 1];
+		double t0 = m->obt[2 * e], tb = m->obt[2 * e + 1], tm = t0 + (m->obe[2 * e] == a ? s : 1 - s) * (tb - t0);
+		if (m->obc[e] != TM_NONE) { m->ovc[n] = m->obc[e]; m->ovt[n] = tm; }
+		m->obe[2 * e + 1] = n;
+		m->obt[2 * e + 1] = tm;
+		te_feature_insert(m, e + 1, n, y, m->obc[e], tm, tb, m->obk[e]);
+	}
+	src[0] = a; src[1] = b;
+	w[0] = 1 - s; w[1] = s;
+	te_mix(m, n, src, w, 2);
+	m->onv++;
+	if (t1 != TM_NONE)
+	{
+		unsigned int c = m->otri[3 * t1 + (k1 + 2) % 3];
+		m->otri[3 * t1 + (k1 + 1) % 3] = n;   /* (a, n, c) */
+		te_tri_append(m, n, b, c);
+	}
+	if (t2 != TM_NONE)
+	{
+		unsigned int d = m->otri[3 * t2 + (k2 + 2) % 3];
+		m->otri[3 * t2 + (k2 + 1) % 3] = n;   /* (b, n, d) */
+		te_tri_append(m, n, a, d);
+	}
+	if (out_vertex) *out_vertex = n;
+	return QAWS_STATUS_OK;
+}
+
+qaws_status qaws_mesh_2d_split_face(unsigned int* out_vertex, qaws_mesh_2d* m, qaws_scalar const* position, unsigned int face)
+{
+	unsigned int v[3], n;
+	double p[2], w[3], sum;
+	double const *pa, *pb, *pc;
+	if (!m || face >= m->ont) return QAWS_STATUS_INVALID_ARGUMENT;
+	memcpy(v, m->otri + 3 * (size_t)face, sizeof v);
+	pa = m->ov + 2 * (size_t)v[0];
+	pb = m->ov + 2 * (size_t)v[1];
+	pc = m->ov + 2 * (size_t)v[2];
+	if (position) { p[0] = (double)position[0]; p[1] = (double)position[1]; }
+	else { p[0] = (pa[0] + pb[0] + pc[0]) / 3; p[1] = (pa[1] + pb[1] + pc[1]) / 3; }
+	w[0] = te_cross(pb, pc, p);
+	w[1] = te_cross(pc, pa, p);
+	w[2] = te_cross(pa, pb, p);
+	if (!(w[0] > 0 && w[1] > 0 && w[2] > 0)) return QAWS_STATUS_INVALID_TOPOLOGY;   /* not strictly inside */
+	sum = w[0] + w[1] + w[2];
+	w[0] /= sum; w[1] /= sum; w[2] /= sum;
+	if (!te_reserve(m, m->onv + 1, m->ont + 2, m->onbe + m->once)) return QAWS_STATUS_ALLOCATION_FAILURE;
+	n = te_vertex(m, p);
+	te_mix(m, n, v, w, 3);
+	m->onv++;
+	m->otri[3 * (size_t)face + 2] = n;
+	te_tri_append(m, v[1], v[2], n);
+	te_tri_append(m, v[2], v[0], n);
+	if (out_vertex) *out_vertex = n;
+	return QAWS_STATUS_OK;
+}
+
+qaws_status qaws_mesh_2d_flip_edge(qaws_mesh_2d* m, unsigned int a, unsigned int b)
+{
+	unsigned int t1, k1, t2, k2, c, d, t, k;
+	double const *pa, *pb, *pc, *pd;
+	qaws_status st;
+	if (!m) return QAWS_STATUS_INVALID_ARGUMENT;
+	st = te_edge(m, a, b, &t1, &k1, &t2, &k2);
+	if (st != QAWS_STATUS_OK) return st;
+	if (t1 == TM_NONE || t2 == TM_NONE || te_feature(m, a, b) != TM_NONE) return QAWS_STATUS_INVALID_TOPOLOGY;
+	c = m->otri[3 * t1 + (k1 + 2) % 3];
+	d = m->otri[3 * t2 + (k2 + 2) % 3];
+	if (te_tri_edge(m, c, d, &t, &k) || te_tri_edge(m, d, c, &t, &k) || te_quad_edge(m, c, d)) return QAWS_STATUS_INVALID_TOPOLOGY;
+	pa = m->ov + 2 * (size_t)a; pb = m->ov + 2 * (size_t)b;
+	pc = m->ov + 2 * (size_t)c; pd = m->ov + 2 * (size_t)d;
+	if (!(te_cross(pc, pa, pd) > 0) || !(te_cross(pd, pb, pc) > 0)) return QAWS_STATUS_INVALID_TOPOLOGY;
+	m->otri[3 * t1] = c; m->otri[3 * t1 + 1] = a; m->otri[3 * t1 + 2] = d;
+	m->otri[3 * t2] = d; m->otri[3 * t2 + 1] = b; m->otri[3 * t2 + 2] = c;
+	return QAWS_STATUS_OK;
+}
+
+qaws_status qaws_mesh_2d_collapse_edge(qaws_mesh_2d* m, unsigned int a, unsigned int b, qaws_scalar const* position)
+{
+	unsigned int t1, k1, t2, k2, c = TM_NONE, d = TM_NONE, e1, e2 = TM_NONE, fa = 0, i, k, last, src[2];
+	unsigned char* mark;
+	double p[2], w[2], s;
+	int bad = 0;
+	qaws_status st;
+	if (!m) return QAWS_STATUS_INVALID_ARGUMENT;
+	st = te_edge(m, a, b, &t1, &k1, &t2, &k2);
+	if (st != QAWS_STATUS_OK) return st;
+	for (i = 0; i < 4 * m->onq; i++)
+		if (m->oquad[i] == a || m->oquad[i] == b) return QAWS_STATUS_UNSUPPORTED_OPERATION;
+	if (t1 != TM_NONE) c = m->otri[3 * t1 + (k1 + 2) % 3];
+	if (t2 != TM_NONE) d = m->otri[3 * t2 + (k2 + 2) % 3];
+	/* features: a on two feature edges of one curve slides along (a, b) into b; (x, a) becomes (x, b) */
+	e1 = te_feature(m, a, b);
+	for (i = 0; i < m->onbe + m->once; i++)
+		if (m->obe[2 * i] == a || m->obe[2 * i + 1] == a)
+		{
+			fa++;
+			if (i != e1) e2 = i;
+		}
+	if (fa)
+	{
+		unsigned int x;
+		if (fa != 2 || e1 == TM_NONE || m->obc[e1] != m->obc[e2] || m->obk[e1] != m->obk[e2]) return QAWS_STATUS_INVALID_TOPOLOGY;
+		x = m->obe[2 * e2] == a ? m->obe[2 * e2 + 1] : m->obe[2 * e2];
+		/* a curve's seam (its parameter jumps at a), or (x, b) a feature edge already */
+		if (m->obt[2 * e1 + (m->obe[2 * e1] == a ? 0 : 1)] != m->obt[2 * e2 + (m->obe[2 * e2] == a ? 0 : 1)] || te_feature(m, x, b) != TM_NONE)
+			return QAWS_STATUS_INVALID_TOPOLOGY;
+		if (m->obc[e1] != TM_NONE)
+		{
+			/* a on a knot of its curve: a polyline's corner */
+			qaws_curve const* cv = m->curves[m->obc[e1]];
+			double ta = m->obt[2 * e1 + (m->obe[2 * e1] == a ? 0 : 1)], wd = cv->parameter_range.max_value - cv->parameter_range.min_value;
+			for (k = 1; k < cv->span_count; k++)
+				if (fabs(ta - cv->span_boundaries[k]) <= 1e-12 * (wd + 1)) return QAWS_STATUS_INVALID_TOPOLOGY;
+		}
+	}
+	/* the link condition: the vertices next to both a and b are the corners across the edge */
+	mark = (unsigned char*)qaws_internal_zalloc((size_t)m->onv + 1, 1);
+	if (!mark) return QAWS_STATUS_ALLOCATION_FAILURE;
+	for (i = 0; i < m->ont; i++)
+		for (k = 0; k < 3; k++)
+		{
+			unsigned int v = m->otri[3 * i + k];
+			if (v == a || v == b)
+			{
+				mark[m->otri[3 * i + (k + 1) % 3]] |= (unsigned char)(v == a ? 1 : 2);
+				mark[m->otri[3 * i + (k + 2) % 3]] |= (unsigned char)(v == a ? 1 : 2);
+			}
+		}
+	for (i = 0; i < m->onv; i++)
+		if (mark[i] == 3 && i != c && i != d) bad = 1;
+	qaws_internal_free(mark);
+	if (bad) return QAWS_STATUS_INVALID_TOPOLOGY;
+	if (position) { p[0] = (double)position[0]; p[1] = (double)position[1]; }
+	else { p[0] = m->ov[2 * (size_t)b]; p[1] = m->ov[2 * (size_t)b + 1]; }
+	/* no triangle left around a or b may fold */
+	for (i = 0; i < m->ont; i++)
+	{
+		double const* q[3];
+		int touched = 0;
+		if (i == t1 || i == t2) continue;
+		for (k = 0; k < 3; k++)
+		{
+			unsigned int v = m->otri[3 * i + k];
+			touched |= v == a || v == b;
+			q[k] = v == a || v == b ? p : m->ov + 2 * (size_t)v;
+		}
+		if (touched && !(te_cross(q[0], q[1], q[2]) > 0)) return QAWS_STATUS_INVALID_TOPOLOGY;
+	}
+	s = te_along(m->ov + 2 * (size_t)a, m->ov + 2 * (size_t)b, p);
+	src[0] = b; src[1] = a;   /* b first: a tie keeps b's value */
+	w[0] = s; w[1] = 1 - s;
+	te_mix(m, b, src, w, 2);
+	m->ov[2 * (size_t)b] = p[0];
+	m->ov[2 * (size_t)b + 1] = p[1];
+	if (fa)
+	{
+		unsigned int j = m->obe[2 * e2] == a ? 0 : 1;
+		m->obe[2 * e2 + j] = b;
+		m->obt[2 * e2 + j] = m->obt[2 * e1 + (m->obe[2 * e1] == b ? 0 : 1)];
+		te_feature_remove(m, e1);
+	}
+	for (i = 0; i < 3 * m->ont; i++)
+		if (m->otri[i] == a) m->otri[i] = b;
+	if (t1 != TM_NONE && t2 != TM_NONE && t2 > t1) { k = t1; t1 = t2; t2 = k; }   /* the higher slot first */
+	if (t1 != TM_NONE) te_tri_remove(m, t1);
+	if (t2 != TM_NONE) te_tri_remove(m, t2);
+	/* vertex a removed: the last one takes its index */
+	last = m->onv - 1;
+	if (a != last)
+	{
+		m->ov[2 * (size_t)a] = m->ov[2 * (size_t)last];
+		m->ov[2 * (size_t)a + 1] = m->ov[2 * (size_t)last + 1];
+		m->ovc[a] = m->ovc[last];
+		m->ovt[a] = m->ovt[last];
+		for (i = 0; i < m->nattr; i++)
+			memcpy(m->attr[i].v + (size_t)a * m->attr[i].comps, m->attr[i].v + (size_t)last * m->attr[i].comps, sizeof(qaws_scalar) * m->attr[i].comps);
+		for (i = 0; i < 3 * m->ont; i++)
+			if (m->otri[i] == last) m->otri[i] = a;
+		for (i = 0; i < 4 * m->onq; i++)
+			if (m->oquad[i] == last) m->oquad[i] = a;
+		for (i = 0; i < 2 * (m->onbe + m->once); i++)
+			if (m->obe[i] == last) m->obe[i] = a;
+	}
+	m->onv--;
+	return QAWS_STATUS_OK;
+}
+
+qaws_status qaws_mesh_2d_add_attribute(unsigned int* out_attribute, qaws_mesh_2d* m, qaws_scalar const* values,
+	qaws_mesh_2d_attribute_desc const* desc)
+{
+	te_attr* na;
+	qaws_scalar* v;
+	if (!out_attribute || !m || !desc || desc->components < 1 || desc->components > 16 || (unsigned int)desc->rule > (unsigned int)QAWS_MESH_2D_ATTRIBUTE_ANGLE)
+		return QAWS_STATUS_INVALID_ARGUMENT;
+	v = (qaws_scalar*)qaws_internal_zalloc((size_t)m->onv * desc->components + 1, sizeof(qaws_scalar));
+	na = (te_attr*)qaws_internal_realloc(m->attr, qaws_internal_mul2(sizeof(te_attr), (size_t)m->nattr + 1));
+	if (na) m->attr = na;
+	if (!v || !na) { qaws_internal_free(v); return QAWS_STATUS_ALLOCATION_FAILURE; }
+	if (values) memcpy(v, values, sizeof(qaws_scalar) * desc->components * (size_t)m->onv);
+	na[m->nattr].v = v;
+	na[m->nattr].comps = desc->components;
+	na[m->nattr].rule = desc->rule;
+	*out_attribute = m->nattr++;
+	return QAWS_STATUS_OK;
+}
+
+unsigned int qaws_mesh_2d_get_attribute_count(qaws_mesh_2d const* m) { return m ? m->nattr : 0; }
+
+qaws_status qaws_mesh_2d_get_attribute(qaws_scalar const** out_values, qaws_mesh_2d_attribute_desc* out_desc, qaws_mesh_2d const* m,
+	unsigned int attribute)
+{
+	if (!m || attribute >= m->nattr) return QAWS_STATUS_INVALID_ARGUMENT;
+	if (out_values) *out_values = m->attr[attribute].v;
+	if (out_desc) { out_desc->components = m->attr[attribute].comps; out_desc->rule = m->attr[attribute].rule; }
+	return QAWS_STATUS_OK;
+}
+
+qaws_status qaws_mesh_2d_set_attribute(qaws_mesh_2d* m, unsigned int attribute, qaws_scalar const* values)
+{
+	if (!m || attribute >= m->nattr || !values) return QAWS_STATUS_INVALID_ARGUMENT;
+	memcpy(m->attr[attribute].v, values, sizeof(qaws_scalar) * m->attr[attribute].comps * (size_t)m->onv);
+	return QAWS_STATUS_OK;
+}
+
+qaws_status qaws_mesh_2d_remove_attribute(qaws_mesh_2d* m, unsigned int attribute)
+{
+	if (!m || attribute >= m->nattr) return QAWS_STATUS_INVALID_ARGUMENT;
+	qaws_internal_free(m->attr[attribute].v);
+	memmove(m->attr + attribute, m->attr + attribute + 1, sizeof(te_attr) * (m->nattr - attribute - 1));
+	m->nattr--;
+	return QAWS_STATUS_OK;
 }
