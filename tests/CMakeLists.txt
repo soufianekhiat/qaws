@@ -63,6 +63,8 @@ add_executable(
   83_path.c
   84_interpolating_offset.c
   85_shatter.c
+  183_stack.c
+  100_mean_value.c
   101_surface_geodesic.c
   102_surface_region.c
   103_surface_offset.c

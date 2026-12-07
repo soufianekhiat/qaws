@@ -66,10 +66,19 @@ may be the input array.
 
 ## Clipping and Boolean operations
 
-`qaws_clip.h` defines the model of Boolean operations on regions of curves, and `qaws_boolean_2d.h` defines the
-`qaws_boolean_op` enum (union, intersection, difference). qaws itself provides the types and the result accessors,
-but no function that runs a clip. Those types exist so that libraries built on qaws can share one description of
-inputs and results.
+`qaws_clip.h` defines the model of Boolean operations on regions of curves (the desc, the result and its accessors),
+and `qaws_boolean_2d.h` defines the `qaws_boolean_op` enum (union, intersection, difference) and Booleans on paths.
+Two engines run the clips:
+
+| Engine | Header | Input | Robustness |
+|---|---|---|---|
+| float | `qaws_clip_engine.h` | paths of any curve kind | vertices and hits within a tolerance merge; a line passing near a vertex is cut there |
+| int64 | `qaws_clip_int.h` | integer polygons, `\|x\|, \|y\| <= 2^61 - 1` | exact topology (crossings in wide integers); output rounded to the nearest integer, the exact vertices also given as doubles |
+
+Rectangle clipping and Minkowski sums (`qaws_rectclip.h`) exist on both engines. The batch calls
+(`qaws_clip_engine.h`, `qaws_clip_int.h`) run many independent clips in parallel through an executor, each job
+serially; results come in order, all or nothing. Signatures: [api/clip_engine.md](api/clip_engine.md),
+[api/clip_int.md](api/clip_int.md), [api/rectclip.md](api/rectclip.md).
 
 ### Inputs
 
@@ -120,6 +129,53 @@ The boundary between inside and outside faces, walked with the inside on the lef
 Every output curve is a new curve that lies exactly on an input, as a `qaws_curve_extract` piece. Without
 `QAWS_CLIP_PRESERVE_COLLINEAR`, runs of collinear line pieces are fused. The path views, curves and vertices belong to
 the result and stay valid until `qaws_clip_result_destroy`.
+
+## Offsets
+
+`qaws_offset.h` offsets paths: lines and arcs exactly, other curves by G1 cubics fitted within the tolerance.
+Backward runs become the evolute, and one positive-fill union cleans the result. In double a distance check
+rebuilds paths that shrank wrongly; in float shrinking paths are always rebuilt in integers. Signatures:
+[api/offset.md](api/offset.md).
+
+## Skeletons
+
+`qaws_skeleton.h` computes mitered skeletons and medial axes by a kinetic wavefront in space-time:
+
+- Edges are lines or circular arcs; a line's wavefront is a plane, an arc's a cone.
+- An event is three supports meeting: a linear system plus at most one quadratic (a quartic for cones of different
+  speeds). Coincident events are taken at once as one generalised event.
+- The splice angle runs from pi (the medial axis) to 2 pi (mitered, the default).
+- Free-form curves are first made G1 biarc splines; the skeleton is exact for that spline.
+- A run that fails its checks returns `QAWS_STATUS_NUMERICAL_FAILURE`.
+
+Signatures: [api/skeleton.md](api/skeleton.md).
+
+## Triangulation
+
+`qaws_triangulate.h` makes planar meshes (`qaws_mesh_2d`) of regions: constrained Delaunay, boundary vertices on the
+true curves, refinement, remeshing and constraint curves. Coordinates are snapped to a lattice of 2^-48 of the extent
+so orientation and in-circle tests are exact. Signatures: [api/triangulate.md](api/triangulate.md).
+
+## Sampling a region
+
+`qaws_region_sample.h` maps points into a region with an area-keeping map built from the boundary alone (no mesh);
+the points are the same with or without an executor. Signatures: [api/region_sample.md](api/region_sample.md).
+
+## Mean value coordinates
+
+`qaws_mean_value.h` gives generalized barycentric coordinates over a region bounded by curves of any kind (concave,
+with holes), the curves' control points the handles: interpolating boundary data and deforming points by moving the
+handles. Signatures: [api/mean_value.md](api/mean_value.md).
+
+## Stacks
+
+`qaws_stack.h` handles 2.5D shapes as stacks of planar contours at increasing heights, interpolated between them:
+sections at any height and Booleans of two stacks level by level. Signatures: [api/stack.md](api/stack.md).
+
+## Regions on surfaces
+
+The same operations on curves traced on a surface or across the faces of a shell: see
+[regions_on_surfaces.md](regions_on_surfaces.md).
 
 ## Seams and shatter of regions
 

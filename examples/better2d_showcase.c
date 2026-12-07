@@ -9,6 +9,10 @@
  *   b2d3_clipper2.svg  Clipper2's own test records through qaws_clip
  *   b2d4_offset.svg    offsets with every join and end type, curves and holes
  *   b2d5_stack.svg     2.5D stacks: interpolated sections, splits, Booleans by level
+ *   b2d6_curve_offset.svg  offsets of curves: cusps, evolutes, G1 cubics
+ *   b2d7_offset_extremes.svg  offsets of curves: the hard cases, as strokes
+ *   b2d8_triangulate.svg  meshing regions of curves: constrained Delaunay,
+ *                      refinement, remeshing, constraint curves, quads
  *   b2d11_region_sample.svg  points uniform or by a density over Boolean
  *                      results of lines, arcs and Beziers (qaws_region_sampler)
  *   b2d12_skeleton.svg straight skeletons: roofs, wavefronts, degenerate events
@@ -26,8 +30,6 @@
  *                      a wavy patch and a torus, across seams
  *   b2d20_surface_sample.svg  sampling and meshing in the metric: Sobol points, blue
  *                      noise, a density, meshes on a sphere, a wavy patch and a torus
- *   b2d21_surface_exact.svg  exact Booleans on surfaces: shared and touching edges,
- *                      a ring of squares across the seam united into a band
  *   b2d22_surface_medial.svg  medial axes on surfaces: junctions and the largest
  *                      inscribed geodesic circles on a sphere, a patch and a torus
  *   b2d23_shell_region.svg  curves and regions across shell faces: geodesics over
@@ -37,7 +39,12 @@
  *   b2d25_shell_trimmed.svg  shells of trimmed faces: a plane split by a circle, a
  *                      plate with a hole and a tube, a cube of trimmed planes, a T-junction,
  *                      a cylinder and a torus with holes on their seams
- *   b2d26_splines.svg  splines through points by each method, open and closed
+ *   b2d26_shell_paths.svg  shortest paths round holes on shells
+ *   b2d27_geodesic_enclosure.svg  validated geodesics
+ *   b2d28_geodesic_query.svg  geodesic queries
+ *   b2d38_weighted_skeleton.svg  weighted skeletons: every edge at its own speed,
+ *                      lines and arcs
+ *   b2d43_splines.svg  splines through points by each method, open and closed
  *                      with a curvature comb, and their offsets as cubics
  *
  * Each figure lives in better2d_showcase/NN_*.c, compiled as one translation
@@ -62,7 +69,32 @@
 #include "example_svg.h"
 
 #include "better2d_showcase/01_extract.c"
-#include "better2d_showcase/02_splines.c"
+#include "better2d_showcase/02_boolean.c"
+#include "better2d_showcase/03_clipper2.c"
+#include "better2d_showcase/04_offset.c"
+#include "better2d_showcase/05_stack.c"
+#include "better2d_showcase/06_curve_offset.c"
+#include "better2d_showcase/07_offset_extremes.c"
+#include "better2d_showcase/08_triangulate.c"
+#include "better2d_showcase/11_region_sample.c"
+#include "better2d_showcase/12_skeleton.c"
+#include "better2d_showcase/13_curved_skeleton.c"
+#include "better2d_showcase/14_freeform_skeleton.c"
+#include "better2d_showcase/15_mean_value.c"
+#include "better2d_showcase/16_surface_geodesic.c"
+#include "better2d_showcase/17_surface_boolean.c"
+#include "better2d_showcase/18_surface_seams.c"
+#include "better2d_showcase/19_surface_offset.c"
+#include "better2d_showcase/20_surface_sample.c"
+#include "better2d_showcase/22_surface_medial.c"
+#include "better2d_showcase/23_shell_region.c"
+#include "better2d_showcase/24_shell_saddle.c"
+#include "better2d_showcase/25_shell_trimmed.c"
+#include "better2d_showcase/26_shell_paths.c"
+#include "better2d_showcase/27_geodesic_enclosure.c"
+#include "better2d_showcase/28_geodesic_query.c"
+#include "better2d_showcase/38_weighted_skeleton.c"
+#include "better2d_showcase/43_splines.c"
 
 /* figure n wanted: every one with no arguments, else those listed */
 static int b2d_want(int argc, char** argv, int n)
@@ -79,6 +111,31 @@ int main(int argc, char** argv)
 	setvbuf(stdout, NULL, _IONBF, 0);
 	MAKE_DIR("shots");
 	if (b2d_want(argc, argv, 1)) demo_extract();
-	if (b2d_want(argc, argv, 26)) demo_splines();
+	if (b2d_want(argc, argv, 2)) demo_boolean();
+	if (b2d_want(argc, argv, 3)) demo_clipper2();
+	if (b2d_want(argc, argv, 4)) demo_offset();
+	if (b2d_want(argc, argv, 5)) demo_stack();
+	if (b2d_want(argc, argv, 6)) demo_curve_offset();
+	if (b2d_want(argc, argv, 7)) demo_offset_extremes();
+	if (b2d_want(argc, argv, 8)) demo_triangulate();
+	if (b2d_want(argc, argv, 11)) demo_region_sample();
+	if (b2d_want(argc, argv, 12)) demo_skeleton();
+	if (b2d_want(argc, argv, 13)) demo_curved_skeleton();
+	if (b2d_want(argc, argv, 14)) demo_freeform_skeleton();
+	if (b2d_want(argc, argv, 15)) demo_mean_value();
+	if (b2d_want(argc, argv, 16)) demo_surface_geodesic();
+	if (b2d_want(argc, argv, 17)) demo_surface_boolean();
+	if (b2d_want(argc, argv, 18)) demo_surface_seams();
+	if (b2d_want(argc, argv, 19)) demo_surface_offset();
+	if (b2d_want(argc, argv, 20)) demo_surface_sample();
+	if (b2d_want(argc, argv, 22)) demo_surface_medial();
+	if (b2d_want(argc, argv, 23)) demo_shell_region();
+	if (b2d_want(argc, argv, 24)) demo_shell_saddle();
+	if (b2d_want(argc, argv, 25)) demo_shell_trimmed();
+	if (b2d_want(argc, argv, 26)) demo_shell_paths();
+	if (b2d_want(argc, argv, 27)) demo_geodesic_enclosure();
+	if (b2d_want(argc, argv, 28)) demo_geodesic_query();
+	if (b2d_want(argc, argv, 38)) demo_weighted_skeleton();
+	if (b2d_want(argc, argv, 43)) demo_splines();
 	return 0;
 }

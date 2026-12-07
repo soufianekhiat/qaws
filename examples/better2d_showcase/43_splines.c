@@ -74,7 +74,7 @@ static void demo_splines(void)
 	svg s;
 	int m, row;
 
-	if (!svg_open(&s, "shots/b2d26_splines.svg", W, H, "Splines through points, and their offsets as cubics",
+	if (!svg_open(&s, "shots/b2d43_splines.svg", W, H, "Splines through points, and their offsets as cubics",
 		"qaws_curve_create_interpolating_spline: open, closed with its curvature comb; qaws_curve_offset_cubic_2d of the closed one at +-0.3, +-0.6 (tolerance 1e-3)"))
 		return;
 	for (row = 0; row < rows; row++)

@@ -3,7 +3,8 @@
 Queries over N curves at once: closest points for many query points, on
 one-shot descriptors or on prepared sets that keep the flattening. The
 header also declares the types of batched curve intersections and level
-crossings, shared by code built on qaws.
+crossings, which `qaws_curve_batch_intersect.h` fills
+([curve_batch_intersect.md](curve_batch_intersect.md)).
 
 Precision-bearing names exist as `name_f32` and `name_f64`; this page uses
 the unsuffixed names (see [precision.md](precision.md)). Thread-safe on

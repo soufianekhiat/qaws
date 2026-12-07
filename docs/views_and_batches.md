@@ -101,8 +101,8 @@ pairs.
   and stay unchanged.
 - **Shared types.** The intersection, level-crossing, ray and surface-curve hit types in these headers
   (`qaws_curve_batch_hit_*`, `qaws_level_crossing*`, `qaws_curve_surface_batch_*`, `qaws_surface_batch_curve`,
-  `qaws_surface_ray_*`, `families`, `QAWS_CURVE_BATCH_SELF`) describe batched intersections and ray casts. qaws does
-  not provide those operations. The types are declared here so that libraries built on qaws can share them.
+  `qaws_surface_ray_*`, `families`, `QAWS_CURVE_BATCH_SELF`) describe batched intersections and ray casts, which
+  `qaws_curve_batch_intersect.h` and `qaws_surface_batch_intersect.h` compute.
 
 ### Parallel execution
 

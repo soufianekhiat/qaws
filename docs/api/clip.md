@@ -3,8 +3,9 @@
 The 2D clip types and the clip result: Boolean operations on regions of
 curves in the style of Clipper2 (Clipper64 / ClipperD, on curves), their
 output paths, nesting and vertices. The header declares the descriptor and
-the result accessors; it declares no function that computes a result, so
-the types are shared by code built on qaws that does.
+the result accessors; the clips themselves run in `qaws_clip_engine.h`
+([clip_engine.md](clip_engine.md)) and on integer polygons in
+`qaws_clip_int.h` ([clip_int.md](clip_int.md)).
 
 Names are shown without precision suffix; each exists as `_f32` and `_f64`
 (see [precision.md](precision.md)). Thread-safe on immutable curves. Paths

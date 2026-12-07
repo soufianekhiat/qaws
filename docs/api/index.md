@@ -100,6 +100,8 @@ For concepts and design, start at [../index.md](../index.md).
 | [skeleton.md](skeleton.md) | `qaws_skeleton.h` (straight, mitered and curved skeletons) |
 | [surface_region.md](surface_region.md) | `qaws_surface_region.h` (curves and regions on a parametric surface) |
 | [shell_region.md](shell_region.md) | `qaws_shell_region.h` (curves and regions across shell faces) |
+| [mean_value.md](mean_value.md) | `qaws_mean_value.h` (mean value coordinates over regions of curves) |
+| [stack.md](stack.md) | `qaws_stack.h` (2.5D shapes as stacks of contours: sections, Booleans by level) |
 
 ## Exact kernel
 

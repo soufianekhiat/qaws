@@ -64,6 +64,8 @@ set(QAWS_SOURCES
   src/qaws/qaws_curve_batch.c
   src/qaws/qaws_view.c
   src/qaws/qaws_surface_batch.c
+  src/qaws/qaws_stack.c
+  src/qaws/qaws_mean_value.c
   src/qaws/qaws_surface_region.c
   src/qaws/qaws_shell_region.c
   src/qaws/qaws_surface_geodesic.c

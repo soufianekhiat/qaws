@@ -20,7 +20,8 @@ Two documentation sets:
 
 - [Curve families](curve_families.md) -- Every curve type, its parameters and continuity
 - [Surfaces](surfaces.md) -- Patches, swept and lofted surfaces, trims, T-splines, subdivision, offsets
-- [2D regions](regions_2d.md) -- Paths, fill rules, clipping and Boolean operations
+- [2D regions](regions_2d.md) -- Paths, fill rules, clipping, Booleans, offsets, skeletons, triangulation
+- [Regions on surfaces](regions_on_surfaces.md) -- Curves and regions on surfaces and across shells
 - [B-rep](brep.md) -- The boundary representation and how trimmed surfaces relate to it
 - [Shatter](shatter.md) -- Shatter and seams
 
