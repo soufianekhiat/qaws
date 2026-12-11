@@ -52,4 +52,15 @@ qaws_status qaws_surface_trim_contains(
 	qaws_surface const* trimmed_surface, qaws_scalar u,
 	qaws_scalar v);
 
+/* A trimmed surface read back (a trimmed surface made here, by
+   qaws_surface_region_create_trimmed, or a shatter's piece): its base surface
+   (NULL when the surface is not trimmed), its loop count (0 then), and loop
+   index's 2D curves in the base's (u, v) - their count in *out_count, and
+   *out_outer 1 for an outer loop, 0 for a hole - NULL past the loops. The
+   curves are the trimmed surface's: valid while it lives. */
+qaws_surface const* qaws_surface_get_trim_base(qaws_surface const* surface);
+unsigned int qaws_surface_get_trim_loop_count(qaws_surface const* surface);
+qaws_curve const* const* qaws_surface_get_trim_loop(unsigned int* out_count, int* out_outer, qaws_surface const* surface,
+	unsigned int index);
+
 #endif /* QAWS_SURFACE_TRIM_H */

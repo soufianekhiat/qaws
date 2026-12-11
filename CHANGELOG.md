@@ -7,7 +7,7 @@ All notable changes to Qaws are documented here. The format follows
 ## [2.0.0] - Unreleased
 
 The first release since 1.0.0. The public API grows
-from 135 functions in 33 headers to 695 functions in 85 headers. Every 1.0.0
+from 135 functions in 33 headers to 698 functions in 85 headers. Every 1.0.0
 function, type and macro is still there; 112 functions take their arguments in
 a new order, and the binary interface changes. Release notes:
 [RELEASE_NOTE_2_0_0.md](RELEASE_NOTE_2_0_0.md).
@@ -79,7 +79,8 @@ a new order, and the binary interface changes. Release notes:
 
 - 13 new families, each in its own header: Coons, extrusion, revolution, pipe,
   bilinear, biquadratic, loft, Gordon, offset, trimmed (`qaws_surface_trim.h`,
-  with `qaws_surface_trim_contains`), T-spline, subdivision (Catmull-Clark and
+  with `qaws_surface_trim_contains`, and read back by `qaws_surface_get_trim_base`
+  and `qaws_surface_get_trim_loop`), T-spline, subdivision (Catmull-Clark and
   Loop, `qaws_surface_subdiv_get_mesh`), plus borrowed surfaces
   (`qaws_view.h`). `QAWS_SURFACE_KIND_FILLET` is listed in `qaws_surface_kind`, though no qaws
   constructor makes one.
@@ -370,7 +371,7 @@ a new order, and the binary interface changes. Release notes:
 ### New functions by header
 
 <details>
-<summary>560 functions new since 1.0.0 (each also as <code>_f32</code> and <code>_f64</code>)</summary>
+<summary>563 functions new since 1.0.0 (each also as <code>_f32</code> and <code>_f64</code>)</summary>
 
 - `qaws_alloc.h` (21): `qaws_curve_create_arc_ex`, `qaws_curve_create_clothoid_ex`, `qaws_curve_create_composite_ex`, `qaws_curve_create_polynomial_ex`, `qaws_curve_create_rational_bezier_ex`, `qaws_curve_create_subdivision_ex`, `qaws_curve_create_yuksel_ex`, `qaws_surface_create_bilinear_ex`, `qaws_surface_create_biquadratic_ex`, `qaws_surface_create_coons_ex`, `qaws_surface_create_extrusion_ex`, `qaws_surface_create_gordon_ex`, `qaws_surface_create_loft_ex`, `qaws_surface_create_offset_ex`, `qaws_surface_create_pipe_ex`, `qaws_surface_create_revolution_ex`, `qaws_surface_create_ruled_ex`, `qaws_surface_create_subdiv_ex`, `qaws_surface_create_swept_ex`, `qaws_surface_create_trimmed_ex`, `qaws_surface_create_tspline_ex`
 - `qaws_allocator.h` (10): `qaws_allocator_extended`, `qaws_arena_init`, `qaws_arena_reset`, `qaws_exchange_thread_allocator`, `qaws_exchange_thread_scratch_allocator`, `qaws_get_thread_allocator`, `qaws_release_kept_memory`, `qaws_set_default_allocator`, `qaws_set_kept_memory_limit`, `qaws_set_thread_allocator`
@@ -424,7 +425,7 @@ a new order, and the binary interface changes. Release notes:
 - `qaws_surface_region.h` (50): `qaws_geodesic_enclosure_cross`, `qaws_geodesic_enclosure_destroy`, `qaws_geodesic_enclosure_get_end`, `qaws_geodesic_enclosure_get_step`, `qaws_geodesic_enclosure_get_step_count`, `qaws_surface_clip`, `qaws_surface_clip_exact`, `qaws_surface_curve_closest_point`, `qaws_surface_curve_closest_points`, `qaws_surface_curve_create_geodesic`, `qaws_surface_curve_create_geodesic_arc`, `qaws_surface_curve_create_geodesic_ray`, `qaws_surface_curve_create_offset`, `qaws_surface_curve_create_shortest_path`, `qaws_surface_curve_create_uv`, `qaws_surface_curve_destroy`, `qaws_surface_curve_evaluate`, `qaws_surface_curve_get_kind`, `qaws_surface_curve_get_length`, `qaws_surface_curve_get_surface`, `qaws_surface_curve_get_uv`, `qaws_surface_curve_intersect`, `qaws_surface_distance`, `qaws_surface_exp`, `qaws_surface_geodesic_enclose`, `qaws_surface_geodesic_polygon_area`, `qaws_surface_geodesics_certify`, `qaws_surface_get_metric`, `qaws_surface_medial_axis_destroy`, `qaws_surface_medial_axis_get_junction`, `qaws_surface_medial_axis_get_junction_count`, `qaws_surface_medial_axis_get_max_inscribed`, `qaws_surface_medial_axis_get_segment`, `qaws_surface_medial_axis_get_segment_count`, `qaws_surface_offset`, `qaws_surface_region_contains`, `qaws_surface_region_create_trimmed`, `qaws_surface_region_destroy`, `qaws_surface_region_distance`, `qaws_surface_region_get_area`, `qaws_surface_region_get_path`, `qaws_surface_region_get_path_count`, `qaws_surface_region_get_perimeter`, `qaws_surface_region_get_surface`, `qaws_surface_region_integrate`, `qaws_surface_region_is_hole`, `qaws_surface_region_medial_axis`, `qaws_surface_region_mitered_skeleton`, `qaws_surface_region_sample`, `qaws_surface_region_triangulate`
 - `qaws_surface_revolution.h` (1): `qaws_surface_create_revolution`
 - `qaws_surface_subdiv.h` (2): `qaws_surface_create_subdiv`, `qaws_surface_subdiv_get_mesh`
-- `qaws_surface_trim.h` (2): `qaws_surface_create_trimmed`, `qaws_surface_trim_contains`
+- `qaws_surface_trim.h` (5): `qaws_surface_create_trimmed`, `qaws_surface_get_trim_base`, `qaws_surface_get_trim_loop`, `qaws_surface_get_trim_loop_count`, `qaws_surface_trim_contains`
 - `qaws_surface_tspline.h` (1): `qaws_surface_create_tspline`
 - `qaws_transform.h` (2): `qaws_transform_points`, `qaws_transform_points_inverse`
 - `qaws_triangulate.h` (27): `qaws_mesh_2d_add_attribute`, `qaws_mesh_2d_collapse_edge`, `qaws_mesh_2d_create`, `qaws_mesh_2d_destroy`, `qaws_mesh_2d_flip_edge`, `qaws_mesh_2d_get_attribute`, `qaws_mesh_2d_get_attribute_count`, `qaws_mesh_2d_get_boundary_curve`, `qaws_mesh_2d_get_boundary_curve_count`, `qaws_mesh_2d_get_boundary_edge`, `qaws_mesh_2d_get_boundary_edge_count`, `qaws_mesh_2d_get_constraint_edge`, `qaws_mesh_2d_get_constraint_edge_count`, `qaws_mesh_2d_get_quad`, `qaws_mesh_2d_get_quad_count`, `qaws_mesh_2d_get_triangle`, `qaws_mesh_2d_get_triangle_count`, `qaws_mesh_2d_get_vertex`, `qaws_mesh_2d_get_vertex_count`, `qaws_mesh_2d_get_vertex_source`, `qaws_mesh_2d_quadrangulate`, `qaws_mesh_2d_remesh`, `qaws_mesh_2d_remove_attribute`, `qaws_mesh_2d_set_attribute`, `qaws_mesh_2d_split_edge`, `qaws_mesh_2d_split_face`, `qaws_triangulate_region_2d`

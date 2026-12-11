@@ -298,3 +298,19 @@ qaws_curve const* const* qaws_internal_trim_loop(unsigned int* out_count, int* o
 	*out_outer = impl->loops[index].is_outer;
 	return impl->loops[index].curves;
 }
+
+qaws_surface const* qaws_surface_get_trim_base(qaws_surface const* surface)
+{
+	return qaws_internal_trim_base(surface);
+}
+
+unsigned int qaws_surface_get_trim_loop_count(qaws_surface const* surface)
+{
+	return qaws_internal_trim_loop_count(surface);
+}
+
+qaws_curve const* const* qaws_surface_get_trim_loop(unsigned int* out_count, int* out_outer, qaws_surface const* surface,
+	unsigned int index)
+{
+	return qaws_internal_trim_loop(out_count, out_outer, surface, index);
+}
