@@ -241,6 +241,11 @@ a new order, and the binary interface changes. Release notes:
   NURBS curves returns the true box (each span's ends and the roots of each
   coordinate's derivative); 64 samples per span could miss an extreme between
   them. 12 times faster on a 64-point cubic.
+- `qaws_surface_seams_create` and `qaws_surface_shatter_create` on a surface closed
+  in a direction (a periodic tube): a seam crossing the parameter's wrap was
+  filled in back round the whole domain, so a sheet cut by a tube came out in
+  eight pieces instead of the disc and the rest. The points between two seam
+  points now go the short way across the wrap.
 
 ### Removed
 

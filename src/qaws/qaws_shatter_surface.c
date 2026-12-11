@@ -24,6 +24,8 @@ typedef struct shs_surf
 	qaws_surface const* base;          /* s itself when not trimmed */
 	unsigned int operand, index;
 	double u0, u1, v0, v1;             /* the base's domain */
+	double pu, pv;                     /* the domain's width where the base closes on itself that way (a tube's
+	                                      round), else 0 */
 } shs_surf;
 
 typedef struct shs_seam
@@ -90,7 +92,59 @@ static qaws_status shs_scene(shs_surf** out, unsigned int* out_n, double* out_ex
 	*out = f;
 	*out_n = n;
 	*out_ext = fmax(fmax(hi[0] - lo[0], hi[1] - lo[1]), fmax(hi[2] - lo[2], 1e-300));
+	/* a base closed in a direction (its two borders that way one curve, at three points of it): there a parameter
+	   wraps, and a seam crossing the wrap steps from one border to the other */
+	for (k = 0; k < n; k++)
+	{
+		double const tol = 1e-9 * *out_ext;
+		int dir;
+		for (dir = 0; dir < 2; dir++)
+		{
+			int closed = 1;
+			for (i = 0; i <= 2 && closed; i++)
+			{
+				qaws_surface_eval_result ra, rb;
+				double const t = dir == 0 ? f[k].v0 + (f[k].v1 - f[k].v0) * i / 2 : f[k].u0 + (f[k].u1 - f[k].u0) * i / 2;
+				memset(&ra, 0, sizeof ra);
+				memset(&rb, 0, sizeof rb);
+				qaws_surface_evaluate(&ra, f[k].base, (qaws_scalar)(dir == 0 ? f[k].u0 : t), (qaws_scalar)(dir == 0 ? t : f[k].v0),
+					QAWS_SURFACE_EVAL_POSITION);
+				qaws_surface_evaluate(&rb, f[k].base, (qaws_scalar)(dir == 0 ? f[k].u1 : t), (qaws_scalar)(dir == 0 ? t : f[k].v1),
+					QAWS_SURFACE_EVAL_POSITION);
+				closed = fabs((double)ra.position.x - (double)rb.position.x) <= tol && fabs((double)ra.position.y - (double)rb.position.y) <= tol &&
+					fabs((double)ra.position.z - (double)rb.position.z) <= tol;
+			}
+			if (closed && dir == 0)
+				f[k].pu = f[k].u1 - f[k].u0;
+			else if (closed)
+				f[k].pv = f[k].v1 - f[k].v0;
+		}
+	}
 	return QAWS_STATUS_OK;
+}
+
+/* b moved by whole periods to the nearest of its copies to a (period 0: b) */
+static double shs_unwrap(double a, double b, double period)
+{
+	if (period <= 0)
+		return b;
+	while (b - a > 0.5 * period)
+		b -= period;
+	while (a - b > 0.5 * period)
+		b += period;
+	return b;
+}
+
+/* x moved by whole periods into [lo, lo + period] (period 0: x) */
+static double shs_wrap(double x, double lo, double period)
+{
+	if (period <= 0)
+		return x;
+	while (x > lo + period)
+		x -= period;
+	while (x < lo)
+		x += period;
+	return x;
 }
 
 static int shs_on_border(shs_surf const* f, double u, double v)
@@ -496,8 +550,11 @@ static qaws_status shs_seams(qaws_surface_seams* R, shs_surf const* f, unsigned 
 						{
 							double const t = (double)j / m;
 							double pp[4], x[3];
-							pp[0] = (1 - t) * (double)prev.u1 + t * (double)q->u1, pp[1] = (1 - t) * (double)prev.v1 + t * (double)q->v1;
-							pp[2] = (1 - t) * (double)prev.u2 + t * (double)q->u2, pp[3] = (1 - t) * (double)prev.v2 + t * (double)q->v2;
+							/* across a closed direction's wrap the short way round, not back across the whole domain */
+							pp[0] = shs_wrap((1 - t) * (double)prev.u1 + t * shs_unwrap((double)prev.u1, (double)q->u1, fa->pu), fa->u0, fa->pu);
+							pp[1] = shs_wrap((1 - t) * (double)prev.v1 + t * shs_unwrap((double)prev.v1, (double)q->v1, fa->pv), fa->v0, fa->pv);
+							pp[2] = shs_wrap((1 - t) * (double)prev.u2 + t * shs_unwrap((double)prev.u2, (double)q->u2, fb->pu), fb->u0, fb->pu);
+							pp[3] = shs_wrap((1 - t) * (double)prev.v2 + t * shs_unwrap((double)prev.v2, (double)q->v2, fb->pv), fb->v0, fb->pv);
 							if (!shs_newton(fa, fb, pp, x, gap_tol))
 								continue;
 							o = &run[n++];

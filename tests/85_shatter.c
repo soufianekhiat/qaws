@@ -268,6 +268,52 @@ static void test_shatter(void)
 	printf("  %s\n", msg);
 	TEST_ASSERT(n == 3 && !bad && fabs(total - 1) < 0.01, msg);
 	qaws_surface_shatter_destroy(H);
+	/* a sheet by a CLOSED tube read as a surface: a periodic NURBS (its v wraps, the ring's first three points again
+	   at its end, uniform knots), the seam a whole ring crossing the wrap. Two pieces: the disc and the rest (the
+	   points between two seam points across the wrap taken the short way round, not back round the whole tube) */
+	{
+		qaws_vec3 tp[54];
+		qaws_scalar tw[54], ku[4] = { 0, 0, 1, 1 }, kv[31];
+		qaws_surface_nurbs_desc td;
+		qaws_surface* tube = NULL;
+		qaws_surface* at_half = sht_bilinear(sht_v(-1, -1, 0.5), sht_v(1, -1, 0.5), sht_v(-1, 1, 0.5), sht_v(1, 1, 0.5));
+		double disc = 1, rest = 0;
+		for (i = 0; i < 54; i++)
+		{
+			double const a = 6.283185307179586 * (double)((i % 27) % 24) / 24;
+			tp[i] = sht_v(0.6 * cos(a), 0.6 * sin(a), i < 27 ? 0.0 : 1.0);
+			tw[i] = 1;
+		}
+		for (i = 0; i < 31; i++)
+			kv[i] = (qaws_scalar)i;
+		memset(&td, 0, sizeof td);
+		td.u_degree = 1, td.v_degree = 3, td.u_point_count = 2, td.v_point_count = 27;
+		td.control_points = tp, td.weights = tw;
+		td.u_knots = ku, td.u_knot_count = 4, td.v_knots = kv, td.v_knot_count = 31;
+		TEST_ASSERT_STATUS(qaws_surface_create_nurbs(&tube, &td));
+		d.a = (qaws_surface const* const*)&at_half;
+		d.b = (qaws_surface const* const*)&tube;
+		d.b_count = 1;
+		H = NULL;
+		TEST_ASSERT_STATUS(qaws_surface_shatter_create(&H, &d, 0));
+		n = qaws_surface_shatter_get_count(H);
+		for (i = 0; i < n; i++)
+		{
+			qaws_surface const* p = NULL;
+			double s;
+			qaws_surface_shatter_get(&p, NULL, NULL, H, i);
+			s = sht_trim_share(p);
+			disc = fmin(disc, s);
+			rest = fmax(rest, s);
+		}
+		sprintf(msg, "sheet by a closed tube: %u pieces (2), the disc %.4f (0.276), the rest %.4f", n, disc, rest);
+		printf("  %s\n", msg);
+		TEST_ASSERT(n == 2 && fabs(disc - 0.2764) < 0.01 && fabs(disc + rest - 1) < 0.01, msg);
+		qaws_surface_shatter_destroy(H);
+		qaws_surface_destroy(tube);
+		qaws_surface_destroy(at_half);
+		d.a = (qaws_surface const* const*)&saddle;
+	}
 	/* refusals: B empty */
 	d.b_count = 0;
 	H = (qaws_surface_shatter*)1;
