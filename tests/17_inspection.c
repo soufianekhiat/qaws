@@ -1097,6 +1097,160 @@ static void test_bounds_exact(void)
 	}
 }
 
+/* A surface read back through its NURBS form and rebuilt with
+   qaws_surface_create_nurbs: the same surface, evaluated on a grid. */
+static void nurbs_form_round_trip(qaws_surface const* surface, char const* what)
+{
+	qaws_surface_nurbs_form form;
+	qaws_surface_nurbs_desc nd;
+	qaws_surface* back = NULL;
+	qaws_status s;
+	double worst = 0;
+	unsigned int i, j, n;
+
+	memset(&form, 0, sizeof form);
+	s = qaws_surface_get_nurbs_form(&form, surface);
+	TEST_ASSERT(s == QAWS_STATUS_OK, what);
+	if (s != QAWS_STATUS_OK)
+		return;
+	n = form.u_point_count * form.v_point_count;
+	TEST_ASSERT(form.u_knot_count == form.u_point_count + form.u_degree + 1
+		&& form.v_knot_count == form.v_point_count + form.v_degree + 1, "nurbs form: knot counts");
+	form.control_points = (qaws_vec3*)malloc(sizeof(qaws_vec3) * n);
+	form.weights = (qaws_scalar*)malloc(sizeof(qaws_scalar) * n);
+	form.u_knots = (qaws_scalar*)malloc(sizeof(qaws_scalar) * form.u_knot_count);
+	form.v_knots = (qaws_scalar*)malloc(sizeof(qaws_scalar) * form.v_knot_count);
+	TEST_ASSERT_STATUS(qaws_surface_get_nurbs_form(&form, surface));
+
+	memset(&nd, 0, sizeof nd);
+	nd.u_degree = form.u_degree, nd.v_degree = form.v_degree;
+	nd.control_points = form.control_points, nd.u_point_count = form.u_point_count, nd.v_point_count = form.v_point_count;
+	nd.weights = form.weights;
+	nd.u_knots = form.u_knots, nd.u_knot_count = form.u_knot_count;
+	nd.v_knots = form.v_knots, nd.v_knot_count = form.v_knot_count;
+	TEST_ASSERT_STATUS(qaws_surface_create_nurbs(&back, &nd));
+	if (back)
+	{
+		qaws_range ur = qaws_surface_get_u_range(surface), vr = qaws_surface_get_v_range(surface);
+		for (i = 0; i <= 8; i++)
+			for (j = 0; j <= 8; j++)
+			{
+				qaws_scalar u = ur.min_value + (ur.max_value - ur.min_value) * (qaws_scalar)i / 8;
+				qaws_scalar v = vr.min_value + (vr.max_value - vr.min_value) * (qaws_scalar)j / 8;
+				qaws_surface_eval_result a, b;
+				memset(&a, 0, sizeof a);
+				memset(&b, 0, sizeof b);
+				qaws_surface_evaluate(&a, surface, u, v, QAWS_SURFACE_EVAL_POSITION);
+				qaws_surface_evaluate(&b, back, u, v, QAWS_SURFACE_EVAL_POSITION);
+				worst = fmax(worst, fabs((double)(a.position.x - b.position.x)));
+				worst = fmax(worst, fabs((double)(a.position.y - b.position.y)));
+				worst = fmax(worst, fabs((double)(a.position.z - b.position.z)));
+			}
+		qaws_surface_destroy(back);
+	}
+	printf("  %s: degrees (%u, %u), %u x %u points, rebuilt within %.3g\n", what, form.u_degree, form.v_degree,
+		form.u_point_count, form.v_point_count, worst);
+	TEST_ASSERT(worst <= TOLERANCE, what);
+	free(form.control_points);
+	free(form.weights);
+	free(form.u_knots);
+	free(form.v_knots);
+}
+
+static void test_surface_nurbs_form(void)
+{
+	qaws_vec3 grid[15];
+	qaws_scalar weights[15];
+	qaws_scalar uk[9] = {0, 0, 0, 0, (qaws_scalar)0.3, 1, 1, 1, 1};
+	qaws_scalar vk[6] = {0, 0, 0, 1, 1, 1};
+	qaws_surface* srf = NULL;
+	qaws_surface* off = NULL;
+	qaws_surface_nurbs_form form;
+	unsigned int i, j;
+
+	printf("test_surface_nurbs_form\n");
+	for (i = 0; i < 5; i++)
+		for (j = 0; j < 3; j++)
+		{
+			grid[i * 3 + j].x = (qaws_scalar)i;
+			grid[i * 3 + j].y = (qaws_scalar)j;
+			grid[i * 3 + j].z = (qaws_scalar)((i * 7 + j * 3) % 5) * (qaws_scalar)0.25;
+			weights[i * 3 + j] = (qaws_scalar)(1 + (i + 2 * j) % 3) * (qaws_scalar)0.5;
+		}
+
+	{ /* NURBS: its own data back, exactly */
+		qaws_surface_nurbs_desc nd;
+		memset(&nd, 0, sizeof nd);
+		nd.u_degree = 3, nd.v_degree = 2;
+		nd.control_points = grid, nd.u_point_count = 5, nd.v_point_count = 3;
+		nd.weights = weights;
+		nd.u_knots = uk, nd.u_knot_count = 9, nd.v_knots = vk, nd.v_knot_count = 6;
+		TEST_ASSERT_STATUS(qaws_surface_create_nurbs(&srf, &nd));
+		if (srf)
+		{
+			qaws_vec3 cp[15];
+			qaws_scalar w[15], u9[9], v6[6];
+			memset(&form, 0, sizeof form);
+			form.control_points = cp, form.weights = w, form.u_knots = u9, form.v_knots = v6;
+			TEST_ASSERT_STATUS(qaws_surface_get_nurbs_form(&form, srf));
+			TEST_ASSERT(memcmp(cp, grid, sizeof cp) == 0 && memcmp(w, weights, sizeof w) == 0
+				&& memcmp(u9, uk, sizeof u9) == 0 && memcmp(v6, vk, sizeof v6) == 0, "nurbs form: NURBS data unchanged");
+			nurbs_form_round_trip(srf, "NURBS");
+
+			/* an offset has no exact NURBS form */
+			{
+				qaws_surface_offset_desc od;
+				od.base = srf, od.distance = (qaws_scalar)0.1;
+				TEST_ASSERT_STATUS(qaws_surface_create_offset(&off, &od));
+				memset(&form, 0, sizeof form);
+				TEST_ASSERT(off && qaws_surface_get_nurbs_form(&form, off) == QAWS_STATUS_UNSUPPORTED_OPERATION,
+					"nurbs form: offset unsupported");
+				qaws_surface_destroy(off);
+			}
+			TEST_ASSERT(qaws_surface_get_nurbs_form(NULL, srf) == QAWS_STATUS_INVALID_ARGUMENT, "nurbs form: NULL form");
+			qaws_surface_destroy(srf);
+			srf = NULL;
+		}
+	}
+	{
+		qaws_surface_bspline_desc bd;
+		memset(&bd, 0, sizeof bd);
+		bd.u_degree = 2, bd.v_degree = 2;
+		bd.control_points = grid, bd.u_point_count = 5, bd.v_point_count = 3;
+		TEST_ASSERT_STATUS(qaws_surface_create_bspline(&srf, &bd));
+		if (srf) nurbs_form_round_trip(srf, "B-spline");
+		qaws_surface_destroy(srf);
+		srf = NULL;
+	}
+	{
+		qaws_surface_bezier_desc zd;
+		memset(&zd, 0, sizeof zd);
+		zd.u_degree = 4, zd.v_degree = 2;
+		zd.control_points = grid, zd.u_point_count = 5, zd.v_point_count = 3;
+		TEST_ASSERT_STATUS(qaws_surface_create_bezier(&srf, &zd));
+		if (srf) nurbs_form_round_trip(srf, "Bezier");
+		qaws_surface_destroy(srf);
+		srf = NULL;
+	}
+	{
+		qaws_surface_bilinear_desc ld;
+		ld.p00 = grid[0], ld.p10 = grid[4], ld.p01 = grid[1], ld.p11 = grid[13];
+		TEST_ASSERT_STATUS(qaws_surface_create_bilinear(&srf, &ld));
+		if (srf) nurbs_form_round_trip(srf, "bilinear");
+		qaws_surface_destroy(srf);
+		srf = NULL;
+	}
+	{
+		qaws_surface_biquadratic_desc qd;
+		for (i = 0; i < 9; i++)
+			qd.control_points[i] = grid[i + 3];
+		TEST_ASSERT_STATUS(qaws_surface_create_biquadratic(&srf, &qd));
+		if (srf) nurbs_form_round_trip(srf, "biquadratic");
+		qaws_surface_destroy(srf);
+		srf = NULL;
+	}
+}
+
 int test_17_inspection_main(void)
 {
 	g_pass = 0; g_fail = 0;
@@ -1112,6 +1266,7 @@ int test_17_inspection_main(void)
 	test_curvature_comb();
 	test_winding_number();
 	test_bounds_exact();
+	test_surface_nurbs_form();
 
 	printf("17_inspection: %d passed, %d failed\n", g_pass, g_fail);
 	return g_fail > 0 ? 1 : 0;

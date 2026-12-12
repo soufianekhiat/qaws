@@ -196,11 +196,27 @@ static qaws_surface_diff_vtable const bilinear_surface_diff_vtable = {
 	NULL
 };
 
+static qaws_status bilinear_surface_nurbs_form(qaws_surface const* surface, struct qaws_surface_nurbs_form* io_form)
+{
+	qaws_surface_bilinear_impl const* impl = (qaws_surface_bilinear_impl const*)surface->impl;
+	qaws_vec3 const grid[4] = {impl->p00, impl->p01, impl->p10, impl->p11}; /* row u, column v */
+	qaws_scalar cp[12];
+	unsigned int i;
+	for (i = 0; i < 4; i++)
+	{
+		cp[i * 3] = grid[i].x;
+		cp[i * 3 + 1] = grid[i].y;
+		cp[i * 3 + 2] = grid[i].z;
+	}
+	return qaws_internal_surface_write_nurbs_form(io_form, 1, 1, 2, 2, cp, NULL, NULL, NULL);
+}
+
 static qaws_surface_vtable const bilinear_surface_vtable = {
 	bilinear_surface_eval,
 	bilinear_surface_destroy,
 	bilinear_surface_is_rational,
-	&bilinear_surface_diff_vtable
+	&bilinear_surface_diff_vtable,
+	bilinear_surface_nurbs_form
 };
 
 qaws_status qaws_surface_create_bilinear_ex(

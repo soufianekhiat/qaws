@@ -370,11 +370,19 @@ static qaws_surface_diff_vtable const bspline_surface_diff_vtable = {
 	NULL
 };
 
+static qaws_status bspline_surface_nurbs_form(qaws_surface const* surface, struct qaws_surface_nurbs_form* io_form)
+{
+	qaws_surface_bspline_impl const* impl = (qaws_surface_bspline_impl const*)surface->impl;
+	return qaws_internal_surface_write_nurbs_form(io_form, surface->u_degree, surface->v_degree,
+		impl->u_count, impl->v_count, impl->control_points, NULL, impl->u_knots, impl->v_knots);
+}
+
 static qaws_surface_vtable const bspline_surface_vtable = {
 	bspline_surface_eval,
 	bspline_surface_destroy,
 	bspline_surface_is_rational,
-	&bspline_surface_diff_vtable
+	&bspline_surface_diff_vtable,
+	bspline_surface_nurbs_form
 };
 
 qaws_status qaws_surface_create_bspline_ex(

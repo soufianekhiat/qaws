@@ -6,6 +6,7 @@
 #include "qaws_surface.h"
 #include "qaws_platform.h"
 #include "internal/qaws_internal_types.h"
+#include "internal/qaws_internal_surface.h"
 #include "internal/qaws_internal_arc_length.h"
 #include "internal/qaws_internal_closest.h"
 #include "internal/qaws_internal_basis.h"
@@ -837,6 +838,17 @@ qaws_status qaws_curve_get_control_points(
 	memcpy(out_control_points, cps,
 		(size_t)count * (size_t)curve->dimension * sizeof(qaws_scalar));
 	return QAWS_STATUS_OK;
+}
+
+qaws_status qaws_surface_get_nurbs_form(
+	qaws_surface_nurbs_form* io_form,
+	qaws_surface const* surface)
+{
+	if (!io_form || !surface)
+		return QAWS_STATUS_INVALID_ARGUMENT;
+	if (!surface->vtable || !surface->vtable->nurbs_form)
+		return QAWS_STATUS_UNSUPPORTED_OPERATION;
+	return surface->vtable->nurbs_form(surface, io_form);
 }
 
 /* ------------------------------------------------------------------ */

@@ -422,11 +422,19 @@ static qaws_surface_diff_vtable const nurbs_surface_diff_vtable = {
 	NULL
 };
 
+static qaws_status nurbs_surface_nurbs_form(qaws_surface const* surface, struct qaws_surface_nurbs_form* io_form)
+{
+	qaws_surface_nurbs_impl const* impl = (qaws_surface_nurbs_impl const*)surface->impl;
+	return qaws_internal_surface_write_nurbs_form(io_form, surface->u_degree, surface->v_degree,
+		impl->u_count, impl->v_count, impl->control_points, impl->weights, impl->u_knots, impl->v_knots);
+}
+
 static qaws_surface_vtable const nurbs_surface_vtable = {
 	nurbs_surface_eval,
 	nurbs_surface_destroy,
 	nurbs_surface_is_rational,
-	&nurbs_surface_diff_vtable
+	&nurbs_surface_diff_vtable,
+	nurbs_surface_nurbs_form
 };
 
 qaws_status qaws_surface_create_nurbs_ex(

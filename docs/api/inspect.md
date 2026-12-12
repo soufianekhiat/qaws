@@ -360,6 +360,33 @@ qaws_status qaws_nurbs_get_weights(
 - The count is always written; `QAWS_STATUS_BUFFER_TOO_SMALL` when the capacity is below it (nothing copied).
   `QAWS_STATUS_UNSUPPORTED_OPERATION` for other kinds, `QAWS_STATUS_INVALID_ARGUMENT` for a null pointer.
 
+### Surface NURBS form
+
+```c
+typedef struct qaws_surface_nurbs_form {
+    unsigned int u_degree, v_degree;
+    unsigned int u_point_count, v_point_count;
+    unsigned int u_knot_count, v_knot_count;
+    qaws_vec3* control_points;   /* u_point_count x v_point_count; NULL: not written */
+    qaws_scalar* weights;        /* same layout; NULL: not written */
+    qaws_scalar* u_knots;        /* NULL: not written */
+    qaws_scalar* v_knots;        /* NULL: not written */
+} qaws_surface_nurbs_form;
+
+qaws_status qaws_surface_get_nurbs_form(
+    qaws_surface_nurbs_form* io_form,
+    qaws_surface const* surface);
+```
+
+- The data `qaws_surface_create_nurbs` takes back to the same surface: control grid row u, column v (the
+  `qaws_surface_nurbs_desc` layout), weights in the same layout, knot vectors of `point_count + degree + 1`.
+- Two calls: every array NULL writes the degrees and counts; then each non-NULL array, sized from them, is filled.
+- NURBS (its own data, unchanged), B-spline (weights 1), Bezier, bilinear and biquadratic patches (weights 1, knots 0 and
+  1 each `degree + 1` times), and families that give their own form (a grid evaluated bilinearly: degree (1, 1),
+  weights 1, uniform clamped knots on [0, 1]).
+- `QAWS_STATUS_UNSUPPORTED_OPERATION` for a surface without an exact NURBS form (swept, offset, trimmed, ...),
+  `QAWS_STATUS_INVALID_ARGUMENT` for a null pointer.
+
 ---
 
 ## Surface measures and curvature

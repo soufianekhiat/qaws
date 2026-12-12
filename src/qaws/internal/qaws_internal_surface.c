@@ -1,5 +1,6 @@
 #include "qaws_internal_surface.h"
 #include "qaws_internal_curve.h"
+#include "../qaws_inspect.h"
 #include <stdlib.h>
 #include <string.h>
 
@@ -85,6 +86,49 @@ unsigned int qaws_internal_surface_uniform_knots(
 	for (i = 0; i <= degree; i++)
 		out_knots[knot_count - 1 - i] = (qaws_scalar)1;
 	return knot_count;
+}
+
+qaws_status qaws_internal_surface_write_nurbs_form(
+	struct qaws_surface_nurbs_form* io_form,
+	unsigned int u_degree,
+	unsigned int v_degree,
+	unsigned int u_count,
+	unsigned int v_count,
+	qaws_scalar const* control_points,
+	qaws_scalar const* weights,
+	qaws_scalar const* u_knots,
+	qaws_scalar const* v_knots)
+{
+	size_t n = (size_t)u_count * v_count, i;
+	io_form->u_degree = u_degree;
+	io_form->v_degree = v_degree;
+	io_form->u_point_count = u_count;
+	io_form->v_point_count = v_count;
+	io_form->u_knot_count = u_count + u_degree + 1;
+	io_form->v_knot_count = v_count + v_degree + 1;
+	for (i = 0; io_form->control_points && i < n; i++)
+	{
+		io_form->control_points[i].x = control_points[i * 3];
+		io_form->control_points[i].y = control_points[i * 3 + 1];
+		io_form->control_points[i].z = control_points[i * 3 + 2];
+	}
+	for (i = 0; io_form->weights && i < n; i++)
+		io_form->weights[i] = weights ? weights[i] : (qaws_scalar)1;
+	if (io_form->u_knots)
+	{
+		if (u_knots)
+			memcpy(io_form->u_knots, u_knots, sizeof(qaws_scalar) * io_form->u_knot_count);
+		else
+			qaws_internal_surface_uniform_knots(io_form->u_knots, io_form->u_knot_count, u_degree, u_count);
+	}
+	if (io_form->v_knots)
+	{
+		if (v_knots)
+			memcpy(io_form->v_knots, v_knots, sizeof(qaws_scalar) * io_form->v_knot_count);
+		else
+			qaws_internal_surface_uniform_knots(io_form->v_knots, io_form->v_knot_count, v_degree, v_count);
+	}
+	return QAWS_STATUS_OK;
 }
 
 void qaws_internal_surface_catmull_rom_blend(

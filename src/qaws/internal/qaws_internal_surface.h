@@ -6,6 +6,7 @@
 
 typedef struct qaws_surface_vtable qaws_surface_vtable;
 typedef struct qaws_surface_diff_vtable qaws_surface_diff_vtable;
+struct qaws_surface_nurbs_form; /* qaws_inspect.h */
 
 struct qaws_surface
 {
@@ -34,6 +35,10 @@ struct qaws_surface_vtable
 
 	/* Differential rules, NULL when the family is not differentiable yet. */
 	qaws_surface_diff_vtable const* diff;
+
+	/* The surface's exact NURBS form into io_form (qaws_surface_get_nurbs_form's
+	   two calls), NULL when the family has none. */
+	qaws_status (*nurbs_form)(qaws_surface const* surface, struct qaws_surface_nurbs_form* io_form);
 };
 
 /* Bezier surface impl */
@@ -100,6 +105,20 @@ qaws_surface* qaws_internal_surface_alloc_ex(
 	qaws_allocator const* allocator);
 
 void qaws_internal_surface_free(qaws_surface* surface);
+
+/* Writes a NURBS form into io_form: the degrees and counts always, then each
+   of its non-NULL arrays. control_points: 3 scalars a point, row u, column v.
+   weights NULL: 1. u_knots / v_knots NULL: uniform clamped on [0, 1]. */
+qaws_status qaws_internal_surface_write_nurbs_form(
+	struct qaws_surface_nurbs_form* io_form,
+	unsigned int u_degree,
+	unsigned int v_degree,
+	unsigned int u_count,
+	unsigned int v_count,
+	qaws_scalar const* control_points,
+	qaws_scalar const* weights,
+	qaws_scalar const* u_knots,
+	qaws_scalar const* v_knots);
 
 /* Generate uniform clamped knot vector into out_knots.
    knot_count = num_cp + degree + 1. Returns knot_count. */

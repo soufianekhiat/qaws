@@ -267,11 +267,19 @@ static qaws_surface_diff_vtable const bezier_surface_diff_vtable = {
 	NULL
 };
 
+static qaws_status bezier_surface_nurbs_form(qaws_surface const* surface, struct qaws_surface_nurbs_form* io_form)
+{
+	qaws_surface_bezier_impl const* impl = (qaws_surface_bezier_impl const*)surface->impl;
+	return qaws_internal_surface_write_nurbs_form(io_form, surface->u_degree, surface->v_degree,
+		impl->u_count, impl->v_count, impl->control_points, NULL, NULL, NULL);
+}
+
 static qaws_surface_vtable const bezier_surface_vtable = {
 	bezier_surface_eval,
 	bezier_surface_destroy,
 	bezier_surface_is_rational,
-	&bezier_surface_diff_vtable
+	&bezier_surface_diff_vtable,
+	bezier_surface_nurbs_form
 };
 
 qaws_status qaws_surface_create_bezier_ex(

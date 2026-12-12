@@ -7,7 +7,7 @@ All notable changes to Qaws are documented here. The format follows
 ## [2.0.0] - Unreleased
 
 The first release since 1.0.0. The public API grows
-from 135 functions in 33 headers to 698 functions in 85 headers. Every 1.0.0
+from 135 functions in 33 headers to 699 functions in 85 headers. Every 1.0.0
 function, type and macro is still there; 112 functions take their arguments in
 a new order, and the binary interface changes. Release notes:
 [RELEASE_NOTE_2_0_0.md](RELEASE_NOTE_2_0_0.md).
@@ -70,7 +70,9 @@ a new order, and the binary interface changes. Release notes:
 - Inspection: `qaws_curve_compute_parameter_at_arc_length`, Hausdorff distance
   (2D, 3D), rotation-minimizing frames, certified closest points, guaranteed
   enclosures of C, C' and C'' over a parameter interval (`qaws_curve_enclose`),
-  `qaws_curve_get_control_points`.
+  `qaws_curve_get_control_points`, a surface's NURBS form
+  (`qaws_surface_get_nurbs_form`: NURBS, B-spline, Bezier, bilinear and
+  biquadratic patches, and families that give their own).
 - Adaptive tessellation to tolerances: `qaws_curve_tessellate_2d/3d`.
 - Allocator-taking constructors for every family (`_ex` forms in
   `qaws_alloc.h`).
@@ -400,7 +402,7 @@ a new order, and the binary interface changes. Release notes:
 - `qaws_exact_solve.h` (9): `qaws_exact_bezout`, `qaws_exact_bezout_poly`, `qaws_exact_det_cofactors`, `qaws_exact_ratio_enclose`, `qaws_exact_solve3`, `qaws_exact_solve3_to`, `qaws_exact_solve_system`, `qaws_exact_solve_system_multiple`, `qaws_exact_substitute`
 - `qaws_exact_surface.h` (3): `qaws_exact_patch_box`, `qaws_exact_surface_eval_rational`, `qaws_exact_surface_normal_rational`
 - `qaws_export.h` (1): `qaws_surface_export_obj`
-- `qaws_inspect.h` (19): `qaws_curve_compute_hausdorff_distance_2d`, `qaws_curve_compute_hausdorff_distance_3d`, `qaws_curve_compute_parameter_at_arc_length`, `qaws_curve_compute_rotation_minimizing_frames_3d`, `qaws_curve_enclose`, `qaws_curve_find_closest_point_certified_2d`, `qaws_curve_find_closest_point_certified_3d`, `qaws_curve_get_control_points`, `qaws_surface_compute_area`, `qaws_surface_compute_bounds`, `qaws_surface_compute_gaussian_curvature`, `qaws_surface_compute_mean_curvature`, `qaws_surface_compute_principal_curvatures`, `qaws_surface_enclose`, `qaws_surface_find_closest_point`, `qaws_surface_find_closest_point_certified`, `qaws_surface_project_curve`, `qaws_surface_tessellate`, `qaws_surface_tessellate_adaptive`
+- `qaws_inspect.h` (20): `qaws_curve_compute_hausdorff_distance_2d`, `qaws_curve_compute_hausdorff_distance_3d`, `qaws_curve_compute_parameter_at_arc_length`, `qaws_curve_compute_rotation_minimizing_frames_3d`, `qaws_curve_enclose`, `qaws_curve_find_closest_point_certified_2d`, `qaws_curve_find_closest_point_certified_3d`, `qaws_curve_get_control_points`, `qaws_surface_compute_area`, `qaws_surface_compute_bounds`, `qaws_surface_compute_gaussian_curvature`, `qaws_surface_compute_mean_curvature`, `qaws_surface_compute_principal_curvatures`, `qaws_surface_enclose`, `qaws_surface_find_closest_point`, `qaws_surface_find_closest_point_certified`, `qaws_surface_get_nurbs_form`, `qaws_surface_project_curve`, `qaws_surface_tessellate`, `qaws_surface_tessellate_adaptive`
 - `qaws_inspect_intersect.h` (6): `qaws_curve_find_plane_intersections`, `qaws_surface_compute_geodesic`, `qaws_surface_compute_geodesic_distance`, `qaws_surface_compute_geodesic_flip`, `qaws_surface_compute_geodesic_heat`, `qaws_surface_find_curve_intersections`
 - `qaws_interpolating.h` (1): `qaws_curve_create_interpolating_spline`
 - `qaws_mean_value.h` (8): `qaws_mean_value_coordinates`, `qaws_mean_value_create`, `qaws_mean_value_deform`, `qaws_mean_value_deform_ex`, `qaws_mean_value_destroy`, `qaws_mean_value_get_handle`, `qaws_mean_value_get_handle_count`, `qaws_mean_value_interpolate`

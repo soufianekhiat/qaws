@@ -300,11 +300,27 @@ static qaws_surface_diff_vtable const biquadratic_surface_diff_vtable = {
 	NULL
 };
 
+static qaws_status biquadratic_surface_nurbs_form(qaws_surface const* surface, struct qaws_surface_nurbs_form* io_form)
+{
+	qaws_surface_biquadratic_impl const* impl = (qaws_surface_biquadratic_impl const*)surface->impl;
+	qaws_scalar cp[27];
+	unsigned int i, j;
+	for (i = 0; i < 3; i++) /* the patch's rows run along u: transposed */
+		for (j = 0; j < 3; j++)
+		{
+			cp[(i * 3 + j) * 3] = impl->cp[j * 3 + i].x;
+			cp[(i * 3 + j) * 3 + 1] = impl->cp[j * 3 + i].y;
+			cp[(i * 3 + j) * 3 + 2] = impl->cp[j * 3 + i].z;
+		}
+	return qaws_internal_surface_write_nurbs_form(io_form, 2, 2, 3, 3, cp, NULL, NULL, NULL);
+}
+
 static qaws_surface_vtable const biquadratic_surface_vtable = {
 	biquadratic_surface_eval,
 	biquadratic_surface_destroy,
 	biquadratic_surface_is_rational,
-	&biquadratic_surface_diff_vtable
+	&biquadratic_surface_diff_vtable,
+	biquadratic_surface_nurbs_form
 };
 
 qaws_status qaws_surface_create_biquadratic_ex(
