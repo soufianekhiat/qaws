@@ -7,7 +7,7 @@ All notable changes to Qaws are documented here. The format follows
 ## [2.0.0] - Unreleased
 
 The first release since 1.0.0. The public API grows
-from 135 functions in 33 headers to 699 functions in 85 headers. Every 1.0.0
+from 135 functions in 33 headers to 701 functions in 85 headers. Every 1.0.0
 function, type and macro is still there; 112 functions take their arguments in
 a new order, and the binary interface changes. Release notes:
 [RELEASE_NOTE_2_0_0.md](RELEASE_NOTE_2_0_0.md).
@@ -72,7 +72,10 @@ a new order, and the binary interface changes. Release notes:
   enclosures of C, C' and C'' over a parameter interval (`qaws_curve_enclose`),
   `qaws_curve_get_control_points`, a surface's NURBS form
   (`qaws_surface_get_nurbs_form`: NURBS, B-spline, Bezier, bilinear and
-  biquadratic patches, and families that give their own).
+  biquadratic patches, and families that give their own), a curve's NURBS
+  form (`qaws_curve_get_nurbs_form`: every polynomial or rational family, arcs
+  and composites as one knot vector) and `qaws_curve_approximate_nurbs` (a
+  cubic B-spline within a tolerance for the others: clothoids, offsets).
 - Adaptive tessellation to tolerances: `qaws_curve_tessellate_2d/3d`.
 - Allocator-taking constructors for every family (`_ex` forms in
   `qaws_alloc.h`).
@@ -391,6 +394,7 @@ a new order, and the binary interface changes. Release notes:
 - `qaws_curve_batch_intersect.h` (7): `qaws_curve_batch_find_intersections_2d`, `qaws_curve_batch_find_intersections_3d`, `qaws_curve_batch_find_level_crossings`, `qaws_curve_set_find_intersections_2d`, `qaws_curve_set_find_intersections_2d_ex`, `qaws_curve_set_find_intersections_3d`, `qaws_curve_set_find_intersections_3d_ex`
 - `qaws_diff.h` (44): `qaws_curve_build_support_index`, `qaws_curve_clone_with_fields`, `qaws_curve_describe_fields`, `qaws_curve_diff_children`, `qaws_curve_eval_adjoint_2d`, `qaws_curve_eval_adjoint_3d`, `qaws_curve_eval_batch_adjoint_2d`, `qaws_curve_eval_batch_adjoint_3d`, `qaws_curve_eval_batch_tangent2_2d`, `qaws_curve_eval_batch_tangent2_3d`, `qaws_curve_eval_batch_tangent_2d`, `qaws_curve_eval_batch_tangent_3d`, `qaws_curve_eval_tangent_2d`, `qaws_curve_eval_tangent_3d`, `qaws_curve_get_coordinate_kind`, `qaws_curve_get_diff_capabilities`, `qaws_curve_get_diff_class`, `qaws_curve_local_support`, `qaws_curve_read_field`, `qaws_diff_context_init`, `qaws_diff_field_from_name`, `qaws_diff_field_name`, `qaws_diff_report_reset`, `qaws_diff_views_clear`, `qaws_diff_views_find`, `qaws_field_view_make`, `qaws_param_key_compare`, `qaws_param_key_make`, `qaws_param_key_parse`, `qaws_param_key_prepend_child`, `qaws_param_key_to_string`, `qaws_surface_build_support_index`, `qaws_surface_describe_fields`, `qaws_surface_diff_children`, `qaws_surface_eval_adjoint`, `qaws_surface_eval_batch_adjoint`, `qaws_surface_eval_batch_tangent`, `qaws_surface_eval_batch_tangent2`, `qaws_surface_eval_jet`, `qaws_surface_eval_tangent`, `qaws_surface_get_diff_capabilities`, `qaws_surface_get_diff_class`, `qaws_surface_local_support`, `qaws_surface_read_field`
 - `qaws_diff_geometry.h` (6): `qaws_curve_geometry_adjoint_2d`, `qaws_curve_geometry_adjoint_3d`, `qaws_curve_geometry_eval_2d`, `qaws_curve_geometry_eval_3d`, `qaws_surface_geometry_adjoint`, `qaws_surface_geometry_eval`
+- `qaws_convert.h` (1): `qaws_curve_approximate_nurbs`
 - `qaws_diff_map.h` (16): `qaws_curve_convert_bezier_to_bspline_diff`, `qaws_curve_convert_bspline_to_nurbs_diff`, `qaws_curve_convert_hermite_to_bezier_diff`, `qaws_curve_elevate_degree_diff`, `qaws_curve_fit_bspline_diff`, `qaws_curve_join_diff`, `qaws_curve_offset_3d_diff`, `qaws_curve_reduce_degree_diff`, `qaws_curve_split_diff`, `qaws_diff_map_adjoint`, `qaws_diff_map_destroy`, `qaws_diff_map_get_entries`, `qaws_diff_map_get_kind`, `qaws_diff_map_input_count`, `qaws_diff_map_output_count`, `qaws_diff_map_tangent`
 - `qaws_diff_ops.h` (14): `qaws_curve_closest_point_adjoint`, `qaws_curve_closest_point_tangent`, `qaws_curve_extremum_adjoint`, `qaws_curve_extremum_tangent`, `qaws_curve_inflection_adjoint`, `qaws_curve_inflection_tangent`, `qaws_curve_pair_point_adjoint`, `qaws_curve_pair_point_tangent`, `qaws_curve_plane_point_adjoint`, `qaws_curve_plane_point_tangent`, `qaws_surface_closest_point_adjoint`, `qaws_surface_closest_point_tangent`, `qaws_surface_curve_point_adjoint`, `qaws_surface_curve_point_tangent`
 - `qaws_diff_sampling.h` (7): `qaws_curve_cdf_sample_adjoint`, `qaws_curve_cdf_sample_hvp`, `qaws_curve_cdf_sample_tangent`, `qaws_surface_cdf_sample_adjoint`, `qaws_surface_cdf_sample_hvp`, `qaws_surface_cdf_sample_tangent`, `qaws_traversal_cdf_targets`
@@ -402,7 +406,7 @@ a new order, and the binary interface changes. Release notes:
 - `qaws_exact_solve.h` (9): `qaws_exact_bezout`, `qaws_exact_bezout_poly`, `qaws_exact_det_cofactors`, `qaws_exact_ratio_enclose`, `qaws_exact_solve3`, `qaws_exact_solve3_to`, `qaws_exact_solve_system`, `qaws_exact_solve_system_multiple`, `qaws_exact_substitute`
 - `qaws_exact_surface.h` (3): `qaws_exact_patch_box`, `qaws_exact_surface_eval_rational`, `qaws_exact_surface_normal_rational`
 - `qaws_export.h` (1): `qaws_surface_export_obj`
-- `qaws_inspect.h` (20): `qaws_curve_compute_hausdorff_distance_2d`, `qaws_curve_compute_hausdorff_distance_3d`, `qaws_curve_compute_parameter_at_arc_length`, `qaws_curve_compute_rotation_minimizing_frames_3d`, `qaws_curve_enclose`, `qaws_curve_find_closest_point_certified_2d`, `qaws_curve_find_closest_point_certified_3d`, `qaws_curve_get_control_points`, `qaws_surface_compute_area`, `qaws_surface_compute_bounds`, `qaws_surface_compute_gaussian_curvature`, `qaws_surface_compute_mean_curvature`, `qaws_surface_compute_principal_curvatures`, `qaws_surface_enclose`, `qaws_surface_find_closest_point`, `qaws_surface_find_closest_point_certified`, `qaws_surface_get_nurbs_form`, `qaws_surface_project_curve`, `qaws_surface_tessellate`, `qaws_surface_tessellate_adaptive`
+- `qaws_inspect.h` (20): `qaws_curve_compute_hausdorff_distance_3d`, `qaws_curve_compute_parameter_at_arc_length`, `qaws_curve_compute_rotation_minimizing_frames_3d`, `qaws_curve_enclose`, `qaws_curve_find_closest_point_certified_2d`, `qaws_curve_find_closest_point_certified_3d`, `qaws_curve_get_control_points`, `qaws_curve_get_nurbs_form`, `qaws_surface_compute_area`, `qaws_surface_compute_bounds`, `qaws_surface_compute_gaussian_curvature`, `qaws_surface_compute_mean_curvature`, `qaws_surface_compute_principal_curvatures`, `qaws_surface_enclose`, `qaws_surface_find_closest_point`, `qaws_surface_find_closest_point_certified`, `qaws_surface_get_nurbs_form`, `qaws_surface_project_curve`, `qaws_surface_tessellate`, `qaws_surface_tessellate_adaptive`
 - `qaws_inspect_intersect.h` (6): `qaws_curve_find_plane_intersections`, `qaws_surface_compute_geodesic`, `qaws_surface_compute_geodesic_distance`, `qaws_surface_compute_geodesic_flip`, `qaws_surface_compute_geodesic_heat`, `qaws_surface_find_curve_intersections`
 - `qaws_interpolating.h` (1): `qaws_curve_create_interpolating_spline`
 - `qaws_mean_value.h` (8): `qaws_mean_value_coordinates`, `qaws_mean_value_create`, `qaws_mean_value_deform`, `qaws_mean_value_deform_ex`, `qaws_mean_value_destroy`, `qaws_mean_value_get_handle`, `qaws_mean_value_get_handle_count`, `qaws_mean_value_interpolate`

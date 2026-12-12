@@ -38,6 +38,18 @@ qaws_status qaws_curve_convert_bspline_to_nurbs(
 	qaws_curve** out_nurbs,
 	qaws_curve const* curve);
 
+/* A NURBS curve for any curve: its exact NURBS form (qaws_curve_get_nurbs_form,
+   qaws_inspect.h) when it has one, tolerance then unused; otherwise a cubic
+   B-spline within tolerance (world units, > 0) of it, on the same parameter
+   range with its span boundaries kept as knots. Each span is split until the
+   fit is within a quarter of the tolerance at three probes per piece (the
+   quarter is margin for between the probes). INVALID_ARGUMENT for a NULL
+   pointer or a tolerance not > 0. */
+qaws_status qaws_curve_approximate_nurbs(
+	qaws_curve** out_curve,
+	qaws_curve const* curve,
+	qaws_scalar tolerance);
+
 /* Degree elevation */
 qaws_status qaws_curve_elevate_degree(
 	qaws_curve** out_elevated,

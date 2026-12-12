@@ -540,7 +540,8 @@ static qaws_scalar ex_snap_boundary(qaws_curve const* c, qaws_scalar t)
 	return t;
 }
 
-static qaws_status ex_cubic_kind(qaws_curve const* c, qaws_scalar t0, qaws_scalar t1, int fit, qaws_curve** out)
+/* fit: 0 exact (cubic spans), < 0 within EX_FIT_REL of the extent, > 0 within that distance */
+static qaws_status ex_cubic_kind(qaws_curve const* c, qaws_scalar t0, qaws_scalar t1, qaws_scalar fit, qaws_curve** out)
 {
 	ex_cubics q;
 	qaws_scalar u0, u1;
@@ -556,11 +557,13 @@ static qaws_status ex_cubic_kind(qaws_curve const* c, qaws_scalar t0, qaws_scala
 	if (s1 > s0 && u1 <= QAWS_ZERO) { s1--; u1 = QAWS_ONE; }
 	memset(&q, 0, sizeof(q));
 	q.status = QAWS_STATUS_OK;
-	if (fit)
+	if (fit < QAWS_ZERO)
 	{
 		q.tol = ex_extent(c, t0, t1) * (qaws_scalar)EX_FIT_REL;
 		if (q.tol <= QAWS_ZERO) q.tol = (qaws_scalar)EX_FIT_REL;
 	}
+	else
+		q.tol = fit;
 	for (s = s0; s <= s1; s++)
 	{
 		qaws_scalar ua = s == s0 ? u0 : QAWS_ZERO, ub = s == s1 ? u1 : QAWS_ONE;
@@ -751,7 +754,7 @@ qaws_status qaws_curve_extract(
 	case QAWS_CURVE_KIND_SUBDIVISION:
 		return ex_cubic_kind(curve, t0, t1, 0, out_curve);
 	case QAWS_CURVE_KIND_YUKSEL:
-		return ex_cubic_kind(curve, t0, t1, 1, out_curve);
+		return ex_cubic_kind(curve, t0, t1, -1, out_curve);
 	case QAWS_CURVE_KIND_POLYNOMIAL:
 		return ex_polynomial(curve, t0, t1, out_curve);
 	case QAWS_CURVE_KIND_ARC:
@@ -786,5 +789,11 @@ qaws_status qaws_curve_extract(
 
 qaws_status qaws_internal_curve_fit_cubic(qaws_curve** out_curve, qaws_curve const* curve, qaws_scalar t0, qaws_scalar t1)
 {
-	return ex_cubic_kind(curve, t0, t1, 1, out_curve);
+	return ex_cubic_kind(curve, t0, t1, -1, out_curve);
+}
+
+qaws_status qaws_internal_curve_fit_cubic_within(qaws_curve** out_curve, qaws_curve const* curve, qaws_scalar t0, qaws_scalar t1,
+	qaws_scalar tolerance)
+{
+	return ex_cubic_kind(curve, t0, t1, tolerance, out_curve);
 }

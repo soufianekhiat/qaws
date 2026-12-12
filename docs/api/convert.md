@@ -50,6 +50,25 @@ qaws_status qaws_curve_convert_bspline_to_nurbs(
 
 ---
 
+## Any curve as a NURBS
+
+```c
+qaws_status qaws_curve_approximate_nurbs(
+    qaws_curve** out_curve,
+    qaws_curve const* curve,
+    qaws_scalar tolerance);
+```
+
+- A curve with an exact NURBS form (`qaws_curve_get_nurbs_form`, `qaws_inspect.h`): that NURBS, exactly; the
+  tolerance is unused.
+- Any other curve (clothoid, Yuksel, offset, ...): a cubic B-spline within `tolerance` (world units) of it, on the same
+  parameter range, its span boundaries kept as knots. Each span is split until the fit is within a quarter of the
+  tolerance at three probes per piece; the quarter is margin for the points between probes. A clothoid of length 4
+  fitted to 1e-6 stays within 3e-7 of it at 1000 samples.
+- `QAWS_STATUS_INVALID_ARGUMENT` for a null pointer or a tolerance not above 0.
+
+---
+
 ## Degree elevation and reduction
 
 ```c

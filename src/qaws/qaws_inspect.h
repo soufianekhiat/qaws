@@ -239,6 +239,50 @@ qaws_status qaws_nurbs_get_weights(
 	qaws_curve const* curve,
 	unsigned int weight_capacity);
 
+/* A curve's NURBS form, the data qaws_curve_create_nurbs takes back to the
+   same curve: its degree, point_count control points (dimension scalars each,
+   Cartesian), their weights and point_count + degree + 1 knots. */
+typedef struct qaws_curve_nurbs_form
+{
+	qaws_dimension dimension;
+	unsigned int degree;
+	unsigned int point_count;
+	unsigned int knot_count;
+	qaws_scalar* control_points;   /* dimension scalars per point; NULL: not written */
+	qaws_scalar* weights;          /* NULL: not written */
+	qaws_scalar* knots;            /* NULL: not written */
+} qaws_curve_nurbs_form;
+
+/* Two calls: with every array NULL, the dimension, degree and counts; then,
+   the caller's arrays sized from those counts, each non-NULL array filled.
+     - B-spline and NURBS: as they are (their own knots; a B-spline's weights 1).
+     - Bezier and rational Bezier: one piece, knots at the parameter range's
+       ends, each degree + 1 times.
+     - Hermite, Catmull-Rom, trajectory, subdivision and polynomial curves:
+       one Bezier piece per span (weights 1), interpolated at degree + 1
+       points of the span, so exact to rounding.
+     - Arcs: each segment as rational quadratic pieces of at most a quarter
+       turn (end weights 1, middle weight the cosine of half the piece's
+       angle). The shape is exact, but the parameter is not: arc length at
+       the segment's ends and at the pieces' joins, a rational parameter in
+       between.
+     - Composites (the interpolating splines among them): each segment's
+       pieces on its interval [i, i + 1].
+   Pieces are raised to the highest degree among them. A piece starting where
+   the last one ended shares that control point (its weights scaled to match,
+   which leaves its curve unchanged) behind a knot of multiplicity degree (C0
+   at least; a cubic C2 interpolating spline gives knots of multiplicity 3 at
+   its joins). A gap gets a knot of multiplicity degree + 1. The parameter is
+   kept: the knots span the curve's parameter range, and its span boundaries
+   are knots.
+   QAWS_STATUS_UNSUPPORTED_OPERATION for a curve without an exact NURBS form:
+   clothoid, Yuksel, offset, arc-length reparameterized, or a composite
+   holding one of these (qaws_curve_approximate_nurbs, qaws_convert.h, fits
+   them). INVALID_ARGUMENT for a NULL pointer. */
+qaws_status qaws_curve_get_nurbs_form(
+	qaws_curve_nurbs_form* io_form,
+	qaws_curve const* curve);
+
 /* A surface's NURBS form, the data qaws_surface_create_nurbs takes back to the
    same surface: degrees, the control grid (u_point_count x v_point_count, row
    u, column v, the qaws_surface_nurbs_desc layout), its weights and both knot

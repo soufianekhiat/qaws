@@ -360,6 +360,45 @@ qaws_status qaws_nurbs_get_weights(
 - The count is always written; `QAWS_STATUS_BUFFER_TOO_SMALL` when the capacity is below it (nothing copied).
   `QAWS_STATUS_UNSUPPORTED_OPERATION` for other kinds, `QAWS_STATUS_INVALID_ARGUMENT` for a null pointer.
 
+### Curve NURBS form
+
+```c
+typedef struct qaws_curve_nurbs_form {
+    qaws_dimension dimension;
+    unsigned int degree;
+    unsigned int point_count;
+    unsigned int knot_count;
+    qaws_scalar* control_points;   /* dimension scalars per point, Cartesian; NULL: not written */
+    qaws_scalar* weights;          /* NULL: not written */
+    qaws_scalar* knots;            /* NULL: not written */
+} qaws_curve_nurbs_form;
+
+qaws_status qaws_curve_get_nurbs_form(
+    qaws_curve_nurbs_form* io_form,
+    qaws_curve const* curve);
+```
+
+- The data `qaws_curve_create_nurbs` takes back to the same curve: `point_count` control points, their weights,
+  `point_count + degree + 1` knots spanning the curve's parameter range.
+- Two calls: every array NULL writes the dimension, degree and counts; then each non-NULL array, sized from them, is
+  filled.
+
+| Family | Form |
+|---|---|
+| B-spline, NURBS | as they are (a B-spline's weights 1) |
+| Bezier, rational Bezier | one piece, knots at the range's ends `degree + 1` times each |
+| Hermite, Catmull-Rom, trajectory, subdivision, polynomial | one Bezier piece per span (weights 1), interpolated at `degree + 1` points of the span: exact to rounding |
+| Arc | each segment as rational quadratics of at most a quarter turn (end weights 1, middle weight the cosine of half the piece's angle); the shape is exact, the parameter is arc length only at the segment ends and piece joins |
+| Composite (interpolating splines among them) | each segment's pieces on its interval `[i, i + 1]` |
+
+- Pieces are raised to the highest degree among them. A piece starting where the last ended shares that control point
+  (its weights scaled to match, which leaves its curve unchanged) behind a knot of multiplicity `degree`: a cubic C2
+  interpolating spline through 4 points gives 10 points and knots of multiplicity 3 at its joins. A gap between two
+  pieces gets a knot of multiplicity `degree + 1`.
+- `QAWS_STATUS_UNSUPPORTED_OPERATION` for a curve without an exact NURBS form (clothoid, Yuksel, offset, arc-length
+  reparameterized, or a composite holding one): `qaws_curve_approximate_nurbs` (`qaws_convert.h`) fits those.
+  `QAWS_STATUS_INVALID_ARGUMENT` for a null pointer.
+
 ### Surface NURBS form
 
 ```c

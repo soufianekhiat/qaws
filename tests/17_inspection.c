@@ -1157,6 +1157,304 @@ static void nurbs_form_round_trip(qaws_surface const* surface, char const* what)
 	free(form.v_knots);
 }
 
+static void curve_point(double* out, qaws_curve const* c, qaws_scalar t)
+{
+	if (qaws_curve_get_dimension(c) == QAWS_DIMENSION_2D)
+	{
+		qaws_eval_result_2d r;
+		memset(&r, 0, sizeof r);
+		qaws_curve_evaluate_2d(&r, c, t, QAWS_EVAL_FLAG_POSITION);
+		out[0] = (double)r.position.x, out[1] = (double)r.position.y, out[2] = 0;
+	}
+	else
+	{
+		qaws_eval_result_3d r;
+		memset(&r, 0, sizeof r);
+		qaws_curve_evaluate_3d(&r, c, t, QAWS_EVAL_FLAG_POSITION);
+		out[0] = (double)r.position.x, out[1] = (double)r.position.y, out[2] = (double)r.position.z;
+	}
+}
+
+/* The largest distance between two curves at n + 1 parameters of a's range (the ends and, when skip_middle, the
+   middle left out: a gap's two sides). */
+static double curves_apart(qaws_curve const* a, qaws_curve const* b, unsigned int n, int skip_middle)
+{
+	qaws_range r = qaws_curve_get_parameter_range(a);
+	double worst = 0, p[3], q[3];
+	unsigned int i;
+	for (i = 0; i <= n; i++)
+	{
+		qaws_scalar t = r.min_value + (r.max_value - r.min_value) * (qaws_scalar)i / (qaws_scalar)n;
+		if (skip_middle && 2 * i == n)
+			continue;
+		curve_point(p, a, t);
+		curve_point(q, b, t);
+		worst = fmax(worst, sqrt((p[0] - q[0]) * (p[0] - q[0]) + (p[1] - q[1]) * (p[1] - q[1]) + (p[2] - q[2]) * (p[2] - q[2])));
+	}
+	return worst;
+}
+
+/* A curve read back through its NURBS form (both calls) and rebuilt with qaws_curve_create_nurbs; form's arrays
+   malloc'd, freed by curve_form_free. */
+static qaws_curve* curve_form_rebuild(qaws_curve_nurbs_form* form, qaws_curve const* c, char const* what)
+{
+	qaws_nurbs_desc nd;
+	qaws_curve* back = NULL;
+	unsigned int dim = (unsigned int)qaws_curve_get_dimension(c);
+	memset(form, 0, sizeof *form);
+	if (qaws_curve_get_nurbs_form(form, c) != QAWS_STATUS_OK)
+	{
+		TEST_ASSERT(0, what);
+		return NULL;
+	}
+	TEST_ASSERT(form->dimension == (qaws_dimension)dim && form->knot_count == form->point_count + form->degree + 1, what);
+	form->control_points = (qaws_scalar*)malloc(sizeof(qaws_scalar) * dim * form->point_count);
+	form->weights = (qaws_scalar*)malloc(sizeof(qaws_scalar) * form->point_count);
+	form->knots = (qaws_scalar*)malloc(sizeof(qaws_scalar) * form->knot_count);
+	TEST_ASSERT_STATUS(qaws_curve_get_nurbs_form(form, c));
+	memset(&nd, 0, sizeof nd);
+	nd.dimension = form->dimension, nd.degree = form->degree;
+	nd.control_points = form->control_points, nd.control_point_count = form->point_count;
+	nd.knots = form->knots, nd.knot_count = form->knot_count;
+	nd.weights = form->weights, nd.weight_count = form->point_count;
+	TEST_ASSERT_STATUS(qaws_curve_create_nurbs(&back, &nd));
+	return back;
+}
+
+static void curve_form_free(qaws_curve_nurbs_form* form)
+{
+	free(form->control_points), free(form->weights), free(form->knots);
+}
+
+/* Rebuilt, then the same points at the same parameters. */
+static void curve_form_round_trip(qaws_curve* c, char const* what, int skip_middle)
+{
+	qaws_curve_nurbs_form form;
+	qaws_curve* back = curve_form_rebuild(&form, c, what);
+	double worst = back ? curves_apart(c, back, 256, skip_middle) : 1, size = 0, p[3];
+	unsigned int i;
+	for (i = 0; i <= 16; i++)
+	{
+		qaws_range r = qaws_curve_get_parameter_range(c);
+		curve_point(p, c, r.min_value + (r.max_value - r.min_value) * (qaws_scalar)i / 16);
+		size = fmax(size, fabs(p[0]) + fabs(p[1]) + fabs(p[2]));
+	}
+	printf("  %s: degree %u, %u points, rebuilt within %.3g\n", what, form.degree, form.point_count, worst);
+	/* relative to the curve's size: a float polynomial's own evaluation is that noisy */
+	TEST_ASSERT(worst <= TOLERANCE * (1 + size), what);
+	qaws_curve_destroy(back);
+	curve_form_free(&form);
+	qaws_curve_destroy(c);
+}
+
+/* How many knots equal v. */
+static unsigned int knot_multiplicity(qaws_curve_nurbs_form const* form, qaws_scalar v)
+{
+	unsigned int i, m = 0;
+	for (i = 0; i < form->knot_count; i++)
+		m += form->knots[i] == v;
+	return m;
+}
+
+static void test_curve_nurbs_form(void)
+{
+	qaws_scalar p3[18] = {0, 0, 0, 1, 2, 0, 3, 2, 1, 4, 0, (qaws_scalar)0.5, 5, -1, 2, 6, 1, 1};
+	qaws_scalar p2[12] = {0, 0, 1, 2, 3, 1, 4, 3, 6, 0, 7, 2};
+	qaws_scalar w3[3] = {1, (qaws_scalar)0.5, 2};
+	qaws_scalar kn[9] = {0, 0, 0, 0, (qaws_scalar)0.4, 1, 1, 1, 1};
+	qaws_scalar w5[5] = {1, 2, (qaws_scalar)0.5, 1, 3};
+	qaws_curve* c = NULL;
+	qaws_curve_nurbs_form form;
+	unsigned int i;
+
+	printf("test_curve_nurbs_form\n");
+	{
+		qaws_bezier_desc d;
+		memset(&d, 0, sizeof d);
+		d.dimension = QAWS_DIMENSION_3D, d.degree = 3, d.control_points = p3, d.control_point_count = 4;
+		TEST_ASSERT_STATUS(qaws_curve_create_bezier(&c, &d));
+		curve_form_round_trip(c, "cubic Bezier", 0);
+	}
+	{
+		qaws_rational_bezier_desc d;
+		memset(&d, 0, sizeof d);
+		d.dimension = QAWS_DIMENSION_2D, d.degree = 2, d.control_points = p2, d.control_point_count = 3;
+		d.weights = w3, d.weight_count = 3;
+		TEST_ASSERT_STATUS(qaws_curve_create_rational_bezier(&c, &d));
+		curve_form_round_trip(c, "rational quadratic Bezier", 0);
+	}
+	{
+		qaws_nurbs_desc d;
+		memset(&d, 0, sizeof d);
+		d.dimension = QAWS_DIMENSION_2D, d.degree = 3, d.control_points = p2, d.control_point_count = 5;
+		d.knots = kn, d.knot_count = 9, d.weights = w5, d.weight_count = 5;
+		TEST_ASSERT_STATUS(qaws_curve_create_nurbs(&c, &d));
+		curve_form_round_trip(c, "NURBS (its own knots)", 0);
+	}
+	{
+		qaws_scalar tangents[18] = {1, 0, 0, 0, 1, 1, -1, 0, 2, 0, 0, 1, 1, 1, 0, 2, 0, 0};
+		qaws_hermite_desc d;
+		memset(&d, 0, sizeof d);
+		d.dimension = QAWS_DIMENSION_3D, d.degree = 3, d.points = p3, d.point_count = 6;
+		d.derivatives = tangents, d.derivative_count = 6;
+		TEST_ASSERT_STATUS(qaws_curve_create_hermite(&c, &d));
+		curve_form_round_trip(c, "cubic Hermite, 5 spans", 0);
+	}
+	{
+		qaws_catmull_rom_desc d;
+		memset(&d, 0, sizeof d);
+		d.dimension = QAWS_DIMENSION_2D, d.control_points = p2, d.control_point_count = 6;
+		d.parameterization = QAWS_PARAMETERIZATION_CENTRIPETAL;
+		TEST_ASSERT_STATUS(qaws_curve_create_catmull_rom(&c, &d));
+		curve_form_round_trip(c, "centripetal Catmull-Rom", 0);
+	}
+	{
+		qaws_polynomial_desc d;
+		memset(&d, 0, sizeof d);
+		d.dimension = QAWS_DIMENSION_3D, d.degree = 5, d.coefficients = p3, d.coefficient_count = 6;
+		d.t_min = -1, d.t_max = 2;
+		TEST_ASSERT_STATUS(qaws_curve_create_polynomial(&c, &d));
+		curve_form_round_trip(c, "quintic polynomial on [-1, 2]", 0);
+	}
+	{
+		/* a quarter arc: weights 1, cos 45, 1; every point on the circle, the ends the arc's */
+		qaws_arc_segment g;
+		qaws_arc_desc d;
+		qaws_curve* back;
+		double worst = 0, p[3], q[3];
+		memset(&g, 0, sizeof g);
+		g.center[0] = 1, g.center[1] = 2, g.radius = 3, g.angle_start = 0, g.angle_end = (qaws_scalar)(3.14159265358979323846 / 2);
+		memset(&d, 0, sizeof d);
+		d.dimension = QAWS_DIMENSION_2D, d.segments = &g, d.segment_count = 1;
+		TEST_ASSERT_STATUS(qaws_curve_create_arc(&c, &d));
+		back = curve_form_rebuild(&form, c, "quarter arc");
+		TEST_ASSERT(form.degree == 2 && form.point_count == 3, "quarter arc: one rational quadratic");
+		TEST_ASSERT(fabs((double)form.weights[0] - 1) <= TOLERANCE && fabs((double)form.weights[1] - sqrt(0.5)) <= TOLERANCE
+			&& fabs((double)form.weights[2] - 1) <= TOLERANCE, "quarter arc: weights 1, cos 45, 1");
+		for (i = 0; back && i <= 256; i++)
+		{
+			qaws_range r = qaws_curve_get_parameter_range(back);
+			curve_point(p, back, r.min_value + (r.max_value - r.min_value) * (qaws_scalar)i / 256);
+			worst = fmax(worst, fabs(sqrt((p[0] - 1) * (p[0] - 1) + (p[1] - 2) * (p[1] - 2)) - 3));
+		}
+		TEST_ASSERT(back && worst <= TOLERANCE, "quarter arc: on the circle");
+		curve_point(p, c, qaws_curve_get_parameter_range(c).max_value);
+		if (back) curve_point(q, back, qaws_curve_get_parameter_range(back).max_value);
+		TEST_ASSERT(back && fabs(p[0] - q[0]) + fabs(p[1] - q[1]) <= TOLERANCE, "quarter arc: same end");
+		printf("  quarter arc: weights %g %g %g, off the circle %.3g\n", (double)form.weights[0], (double)form.weights[1],
+			(double)form.weights[2], worst);
+		qaws_curve_destroy(back);
+		curve_form_free(&form);
+		qaws_curve_destroy(c);
+	}
+	{
+		/* a cubic C2 interpolating spline through 4 points: 3 cubics, joins of multiplicity 3 */
+		qaws_vec2 pts[4];
+		qaws_interpolating_spline_desc d;
+		qaws_curve* back;
+		pts[0].x = 0, pts[0].y = 0, pts[1].x = 1, pts[1].y = 2, pts[2].x = 3, pts[2].y = 1, pts[3].x = 4, pts[3].y = 3;
+		memset(&d, 0, sizeof d);
+		d.points = pts, d.point_count = 4, d.method = QAWS_INTERPOLATING_CUBIC_C2;
+		TEST_ASSERT_STATUS(qaws_curve_create_interpolating_spline(&c, &d));
+		back = curve_form_rebuild(&form, c, "interpolating cubic C2");
+		TEST_ASSERT(form.degree == 3 && form.point_count == 10, "interpolating cubic C2: degree 3, 10 points");
+		TEST_ASSERT(knot_multiplicity(&form, 1) == 3 && knot_multiplicity(&form, 2) == 3, "interpolating cubic C2: joins of multiplicity 3");
+		TEST_ASSERT(back && curves_apart(c, back, 256, 0) <= TOLERANCE, "interpolating cubic C2: rebuilt");
+		qaws_curve_destroy(back);
+		curve_form_free(&form);
+		qaws_curve_destroy(c);
+	}
+	{
+		/* a composite: a quadratic Bezier, the NURBS (split at its inner knot) and a half circle: all raised to degree 3 */
+		qaws_curve* seg[3];
+		qaws_composite_desc cd;
+		qaws_bezier_desc bd;
+		qaws_nurbs_desc nd;
+		qaws_arc_segment g;
+		qaws_arc_desc ad;
+		qaws_scalar q2[6] = {-2, 0, -1, 1, 0, 0};
+		qaws_scalar moved[10];
+		qaws_curve* back;
+		for (i = 0; i < 10; i++) moved[i] = p2[i];
+		memset(&bd, 0, sizeof bd);
+		bd.dimension = QAWS_DIMENSION_2D, bd.degree = 2, bd.control_points = q2, bd.control_point_count = 3;
+		qaws_curve_create_bezier(&seg[0], &bd);
+		memset(&nd, 0, sizeof nd);
+		nd.dimension = QAWS_DIMENSION_2D, nd.degree = 3, nd.control_points = moved, nd.control_point_count = 5;
+		nd.knots = kn, nd.knot_count = 9, nd.weights = w5, nd.weight_count = 5;
+		qaws_curve_create_nurbs(&seg[1], &nd);
+		/* the NURBS ends at (6, 0): a half circle from there to (8, 0) */
+		memset(&g, 0, sizeof g);
+		g.center[0] = 7, g.radius = 1, g.angle_start = (qaws_scalar)3.14159265358979323846, g.angle_end = 0;
+		memset(&ad, 0, sizeof ad);
+		ad.dimension = QAWS_DIMENSION_2D, ad.segments = &g, ad.segment_count = 1;
+		qaws_curve_create_arc(&seg[2], &ad);
+		memset(&cd, 0, sizeof cd);
+		cd.dimension = QAWS_DIMENSION_2D, cd.segments = seg, cd.segment_count = 3;
+		TEST_ASSERT_STATUS(qaws_curve_create_composite(&c, &cd));
+		back = curve_form_rebuild(&form, c, "composite");
+		/* 1 + 2 Bezier pieces (shared ends) + 2 quarter turns: 5 pieces of degree 3, all joined */
+		TEST_ASSERT(form.degree == 3 && form.point_count == 16, "composite: degree 3, 5 joined pieces");
+		/* the arc's parameter differs inside its pieces: compare the Bezier and NURBS segments, and the ends */
+		{
+			double worst = 0, p[3], q[3];
+			for (i = 0; back && i <= 200; i++)
+			{
+				qaws_scalar t = (qaws_scalar)2 * (qaws_scalar)i / 200;
+				curve_point(p, c, t), curve_point(q, back, t);
+				worst = fmax(worst, fabs(p[0] - q[0]) + fabs(p[1] - q[1]));
+			}
+			curve_point(p, c, 3), curve_point(q, back, 3);
+			worst = fmax(worst, fabs(p[0] - q[0]) + fabs(p[1] - q[1]));
+			printf("  composite: degree %u, %u points, rebuilt within %.3g\n", form.degree, form.point_count, worst);
+			TEST_ASSERT(back && worst <= TOLERANCE, "composite: rebuilt");
+		}
+		qaws_curve_destroy(back);
+		curve_form_free(&form);
+		qaws_curve_destroy(c);
+	}
+	{
+		/* two segments apart: a knot of multiplicity degree + 1 between them */
+		qaws_curve* seg[2];
+		qaws_composite_desc cd;
+		qaws_bezier_desc bd;
+		qaws_scalar l0[4] = {0, 0, 1, 0}, l1[4] = {2, 0, 3, 1};
+		memset(&bd, 0, sizeof bd);
+		bd.dimension = QAWS_DIMENSION_2D, bd.degree = 1, bd.control_points = l0, bd.control_point_count = 2;
+		qaws_curve_create_bezier(&seg[0], &bd);
+		bd.control_points = l1;
+		qaws_curve_create_bezier(&seg[1], &bd);
+		memset(&cd, 0, sizeof cd);
+		cd.dimension = QAWS_DIMENSION_2D, cd.segments = seg, cd.segment_count = 2;
+		TEST_ASSERT_STATUS(qaws_curve_create_composite(&c, &cd));
+		memset(&form, 0, sizeof form);
+		TEST_ASSERT_STATUS(qaws_curve_get_nurbs_form(&form, c));
+		TEST_ASSERT(form.degree == 1 && form.point_count == 4 && form.knot_count == 6, "gap: 4 points, the join twice");
+		curve_form_round_trip(c, "composite with a gap", 1);
+	}
+	{
+		/* the clothoid: no exact form; fitted within 1e-6 (1e-3 in float) */
+		qaws_clothoid_desc d;
+		qaws_curve* fit = NULL;
+		qaws_scalar tol = QAWS_SCALAR_IS_FLOAT ? (qaws_scalar)1e-3 : (qaws_scalar)1e-6;
+		double worst;
+		memset(&d, 0, sizeof d);
+		d.start_angle = (qaws_scalar)0.3, d.start_curvature = 0, d.end_curvature = 2, d.length = 4;
+		TEST_ASSERT_STATUS(qaws_curve_create_clothoid(&c, &d));
+		memset(&form, 0, sizeof form);
+		TEST_ASSERT(qaws_curve_get_nurbs_form(&form, c) == QAWS_STATUS_UNSUPPORTED_OPERATION, "clothoid: no exact form");
+		TEST_ASSERT_STATUS(qaws_curve_approximate_nurbs(&fit, c, tol));
+		worst = fit ? curves_apart(c, fit, 1000, 0) : 1;
+		TEST_ASSERT(fit && qaws_curve_get_nurbs_form(&form, fit) == QAWS_STATUS_OK && form.degree == 3, "clothoid: a cubic B-spline");
+		printf("  clothoid fitted: %u points, within %.3g of %.3g\n", form.point_count, worst, (double)tol);
+		TEST_ASSERT(worst <= (double)tol, "clothoid: within the tolerance at 1000 samples");
+		TEST_ASSERT(qaws_curve_approximate_nurbs(&fit, c, 0) == QAWS_STATUS_INVALID_ARGUMENT, "approximate: tolerance 0");
+		qaws_curve_destroy(fit);
+		qaws_curve_destroy(c);
+	}
+	TEST_ASSERT(qaws_curve_get_nurbs_form(NULL, NULL) == QAWS_STATUS_INVALID_ARGUMENT, "curve nurbs form: NULL");
+}
+
 static void test_surface_nurbs_form(void)
 {
 	qaws_vec3 grid[15];
@@ -1267,6 +1565,7 @@ int test_17_inspection_main(void)
 	test_winding_number();
 	test_bounds_exact();
 	test_surface_nurbs_form();
+	test_curve_nurbs_form();
 
 	printf("17_inspection: %d passed, %d failed\n", g_pass, g_fail);
 	return g_fail > 0 ? 1 : 0;

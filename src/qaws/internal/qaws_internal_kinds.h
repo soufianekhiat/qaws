@@ -50,6 +50,9 @@ int qaws_internal_reparam_source(
 /* The curve on [t0, t1] as a cubic B-spline (or Bezier) fitted span by span
    to 1e-9 of its extent (1e-5 in float builds); exact for cubic spans. */
 qaws_status qaws_internal_curve_fit_cubic(qaws_curve** out_curve, qaws_curve const* curve, qaws_scalar t0, qaws_scalar t1);
+/* The same, its spans split until three probes per piece are within tolerance (world units). */
+qaws_status qaws_internal_curve_fit_cubic_within(qaws_curve** out_curve, qaws_curve const* curve, qaws_scalar t0, qaws_scalar t1,
+	qaws_scalar tolerance);
 
 /* 1 when the curve's two ends coincide, relative to the size of the curve. */
 int qaws_internal_curve_ends_meet(qaws_curve const* curve);
