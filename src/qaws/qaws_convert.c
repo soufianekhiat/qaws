@@ -7,6 +7,9 @@
 #include "qaws_bspline.h"
 #include "qaws_nurbs.h"
 #include "qaws_inspect.h"
+#include "qaws_surface.h"
+#include "qaws_surface_nurbs.h"
+#include "internal/qaws_internal_surface.h"
 #include "qaws_platform.h"
 #include "internal/qaws_internal_types.h"
 #include "internal/qaws_internal_kinds.h"
@@ -1113,4 +1116,99 @@ qaws_status qaws_curve_approximate_nurbs(
 	}
 	qaws_internal_free(data);
 	return st;
+}
+
+/* the surface from a form held in one block (control points, weights, knots after the counting call) */
+static qaws_status cv_surface_from_form(qaws_surface** out, qaws_surface const* surface, qaws_surface_nurbs_form* form,
+	qaws_internal_spline_space const* su, qaws_internal_spline_space const* sv)
+{
+	size_t n = (size_t)form->u_point_count * form->v_point_count;
+	qaws_surface_nurbs_desc d;
+	void* data = qaws_internal_malloc(sizeof(qaws_vec3) * n + sizeof(qaws_scalar) * (n + form->u_knot_count + form->v_knot_count));
+	qaws_status st;
+	if (!data)
+		return QAWS_STATUS_ALLOCATION_FAILURE;
+	form->control_points = (qaws_vec3*)data;
+	form->weights = (qaws_scalar*)(form->control_points + n);
+	form->u_knots = form->weights + n;
+	form->v_knots = form->u_knots + form->u_knot_count;
+	st = su ? qaws_internal_surface_fit_space(form, surface, su, sv) : qaws_surface_get_nurbs_form(form, surface);
+	if (st == QAWS_STATUS_OK)
+	{
+		memset(&d, 0, sizeof d);
+		d.u_degree = form->u_degree, d.v_degree = form->v_degree;
+		d.control_points = form->control_points, d.u_point_count = form->u_point_count, d.v_point_count = form->v_point_count;
+		d.weights = form->weights;
+		d.u_knots = form->u_knots, d.u_knot_count = form->u_knot_count, d.v_knots = form->v_knots, d.v_knot_count = form->v_knot_count;
+		st = qaws_surface_create_nurbs_ex(out, &d, surface->allocator);
+	}
+	qaws_internal_free(data);
+	memset(form, 0, sizeof *form);
+	return st;
+}
+
+qaws_status qaws_surface_approximate_nurbs(
+	qaws_surface** out_surface,
+	qaws_surface const* surface,
+	qaws_scalar tolerance)
+{
+	qaws_surface_nurbs_form form;
+	qaws_status st;
+	unsigned int spans;
+	double u0, du, v0, dv;
+	if (!out_surface || !surface || !(tolerance > 0))
+		return QAWS_STATUS_INVALID_ARGUMENT;
+	*out_surface = NULL;
+	memset(&form, 0, sizeof form);
+	st = qaws_surface_get_nurbs_form(&form, surface);
+	if (st != QAWS_STATUS_UNSUPPORTED_OPERATION)
+		return st == QAWS_STATUS_OK ? cv_surface_from_form(out_surface, surface, &form, NULL, NULL) : st;
+	u0 = (double)surface->u_range.min_value, du = (double)surface->u_range.max_value - u0;
+	v0 = (double)surface->v_range.min_value, dv = (double)surface->v_range.max_value - v0;
+	for (spans = 1; spans <= 512; spans *= 2)
+	{
+		qaws_internal_spline_space su, sv;
+		qaws_surface* fit = NULL;
+		unsigned int a, b, q, r;
+		double worst = 0;
+		qaws_internal_spline_space_init(&su, 3);
+		qaws_internal_spline_space_init(&sv, 3);
+		st = qaws_internal_spline_space_add_uniform(&su, 3, spans);
+		if (st == QAWS_STATUS_OK)
+			st = qaws_internal_spline_space_add_uniform(&sv, 3, spans);
+		if (st == QAWS_STATUS_OK && (st = qaws_internal_surface_fit_space(&form, surface, &su, &sv)) == QAWS_STATUS_OK)
+			st = cv_surface_from_form(&fit, surface, &form, &su, &sv);
+		qaws_internal_spline_space_free(&su);
+		qaws_internal_spline_space_free(&sv);
+		if (st != QAWS_STATUS_OK)
+			return st;
+		/* nine probes per cell, at its quarters */
+		for (a = 0; a < spans && st == QAWS_STATUS_OK; a++)
+			for (b = 0; b < spans && st == QAWS_STATUS_OK; b++)
+				for (q = 1; q < 4 && st == QAWS_STATUS_OK; q++)
+					for (r = 1; r < 4; r++)
+					{
+						qaws_scalar u = (qaws_scalar)(u0 + du * (a + 0.25 * q) / spans), v = (qaws_scalar)(v0 + dv * (b + 0.25 * r) / spans);
+						qaws_surface_eval_result e, f;
+						double dx, dy, dz;
+						memset(&e, 0, sizeof e);
+						memset(&f, 0, sizeof f);
+						if ((st = qaws_surface_evaluate(&e, surface, u, v, QAWS_SURFACE_EVAL_POSITION)) != QAWS_STATUS_OK
+							|| (st = qaws_surface_evaluate(&f, fit, u, v, QAWS_SURFACE_EVAL_POSITION)) != QAWS_STATUS_OK)
+							break;
+						dx = (double)e.position.x - f.position.x, dy = (double)e.position.y - f.position.y, dz = (double)e.position.z - f.position.z;
+						dx = sqrt(dx * dx + dy * dy + dz * dz);
+						if (dx > worst)
+							worst = dx;
+					}
+		if (st == QAWS_STATUS_OK && worst <= 0.25 * (double)tolerance)
+		{
+			*out_surface = fit;
+			return QAWS_STATUS_OK;
+		}
+		qaws_surface_destroy(fit);
+		if (st != QAWS_STATUS_OK)
+			return st;
+	}
+	return QAWS_STATUS_NUMERICAL_FAILURE;
 }

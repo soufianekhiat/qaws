@@ -69,6 +69,26 @@ qaws_status qaws_curve_approximate_nurbs(
 
 ---
 
+## Any surface as a NURBS
+
+```c
+qaws_status qaws_surface_approximate_nurbs(
+    qaws_surface** out_surface,
+    qaws_surface const* surface,
+    qaws_scalar tolerance);
+```
+
+- A surface with an exact NURBS form (`qaws_surface_get_nurbs_form`, `qaws_inspect.h`): that NURBS, exactly; the
+  tolerance is unused.
+- Any other surface (Coons or Gordon of a rational curve, swept, offset, ...): a bicubic B-spline on the same
+  parameter ranges, interpolating it at the Greville points of uniform spans. The spans double in both directions
+  until the fit is within a quarter of the tolerance at nine probes per cell. A Coons patch with a rational quadratic
+  edge fitted to 1e-3 takes 8 x 8 spans and stays within 5e-5 of it on a 17 x 17 grid.
+- `QAWS_STATUS_NUMERICAL_FAILURE` when 512 spans a direction are not enough (a crease or a jump inside),
+  `QAWS_STATUS_INVALID_ARGUMENT` for a null pointer or a tolerance not above 0.
+
+---
+
 ## Degree elevation and reduction
 
 ```c

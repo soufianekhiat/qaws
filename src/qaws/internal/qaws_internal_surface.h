@@ -195,4 +195,36 @@ qaws_status qaws_internal_nurbs_surface_eval_batch(
 	unsigned int count,
 	unsigned int eval_flags);
 
+/* A spline space along one direction of a surface's [0, 1]: a degree and its breakpoints inside (0, 1), each with the
+   continuity the space keeps there (C^k). Spaces add up: the degree the highest, at each breakpoint the lowest
+   continuity, so the sum of functions from each lies in the merged space. */
+typedef struct qaws_internal_spline_space
+{
+	unsigned int degree;
+	unsigned int count;
+	unsigned int capacity;
+	qaws_scalar* at;          /* sorted */
+	int* continuity;
+} qaws_internal_spline_space;
+
+void qaws_internal_spline_space_init(qaws_internal_spline_space* space, unsigned int degree);
+void qaws_internal_spline_space_free(qaws_internal_spline_space* space);
+/* A curve's polynomial pieces, its parameter range mapped onto [0, 1]. UNSUPPORTED_OPERATION when it has no NURBS form,
+   is rational (weights not all equal) or breaks (a knot of multiplicity past its degree inside the range). */
+qaws_status qaws_internal_spline_space_add_curve(qaws_internal_spline_space* space, qaws_curve const* curve);
+/* The pieces of qaws_internal_surface_catmull_rom_blend through count points at params: cubic and C1 at the inner
+   params, linear for two, constant past the ends (C0 there). UNSUPPORTED_OPERATION for params not increasing. */
+qaws_status qaws_internal_spline_space_add_blend(qaws_internal_spline_space* space, qaws_scalar const* params, unsigned int count);
+/* degree, spans uniform spans, C^(degree - 1) between them */
+qaws_status qaws_internal_spline_space_add_uniform(qaws_internal_spline_space* space, unsigned int degree, unsigned int spans);
+
+/* The surface's NURBS form in the tensor space u_space x v_space (their [0, 1] mapped onto the surface's parameter
+   ranges; weights 1, clamped knots): the control grid interpolating the surface at the space's Greville points. Exact to rounding when the surface lies in that space;
+   otherwise an interpolant. The fit runs only when io_form->control_points is set (the counting call is cheap). */
+qaws_status qaws_internal_surface_fit_space(
+	struct qaws_surface_nurbs_form* io_form,
+	qaws_surface const* surface,
+	qaws_internal_spline_space const* u_space,
+	qaws_internal_spline_space const* v_space);
+
 #endif /* QAWS_INTERNAL_SURFACE_H */

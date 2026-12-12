@@ -586,11 +586,31 @@ static int coons_surface_is_rational(qaws_surface const* s)
 	return 0;
 }
 
+/* Exact when the four curves are polynomial: (1 - v) c0(u) + v c1(u) lies in c0's and c1's spaces in u (degree 1 in v),
+   (1 - u) d0(v) + u d1(v) in d0's and d1's in v, the corners' bilinear patch in both; the sum in the merged spaces. */
+static qaws_status coons_surface_nurbs_form(qaws_surface const* surface, struct qaws_surface_nurbs_form* io_form)
+{
+	qaws_surface_coons_impl const* impl = (qaws_surface_coons_impl const*)surface->impl;
+	qaws_internal_spline_space su, sv;
+	qaws_status st;
+	qaws_internal_spline_space_init(&su, 1);
+	qaws_internal_spline_space_init(&sv, 1);
+	if ((st = qaws_internal_spline_space_add_curve(&su, impl->c0)) == QAWS_STATUS_OK
+		&& (st = qaws_internal_spline_space_add_curve(&su, impl->c1)) == QAWS_STATUS_OK
+		&& (st = qaws_internal_spline_space_add_curve(&sv, impl->d0)) == QAWS_STATUS_OK
+		&& (st = qaws_internal_spline_space_add_curve(&sv, impl->d1)) == QAWS_STATUS_OK)
+		st = qaws_internal_surface_fit_space(io_form, surface, &su, &sv);
+	qaws_internal_spline_space_free(&su);
+	qaws_internal_spline_space_free(&sv);
+	return st;
+}
+
 static qaws_surface_vtable const coons_surface_vtable = {
 	coons_surface_eval,
 	coons_surface_destroy,
 	coons_surface_is_rational,
-	&coons_surface_diff_vtable
+	&coons_surface_diff_vtable,
+	coons_surface_nurbs_form
 };
 
 qaws_status qaws_surface_create_coons_ex(

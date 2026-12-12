@@ -423,6 +423,13 @@ qaws_status qaws_surface_get_nurbs_form(
 - NURBS (its own data, unchanged), B-spline (weights 1), Bezier, bilinear and biquadratic patches (weights 1, knots 0 and
   1 each `degree + 1` times), and families that give their own form (a grid evaluated bilinearly: degree (1, 1),
   weights 1, uniform clamped knots on [0, 1]).
+- Coons and Gordon surfaces whose curves are all polynomial (their NURBS forms with equal weights): exact, in the sum of
+  the spaces each term lies in. Coons is (1 - v) c0(u) + v c1(u) + (1 - u) d0(v) + u d1(v) minus the corners' bilinear
+  patch; Gordon's lofts blend the curves with Catmull-Rom pieces (cubic, C1 at the curve parameters; linear for two
+  curves). The degree in each direction is the highest among the terms, each breakpoint (each curve's knot, its range
+  mapped onto [0, 1], and each curve parameter) gets the multiplicity the least smooth term needs there, and the
+  control grid interpolates the surface at the Greville points of those knots: exact to rounding. A rational or broken
+  curve gives `QAWS_STATUS_UNSUPPORTED_OPERATION` (`qaws_surface_approximate_nurbs`, `qaws_convert.h`, fits those).
 - `QAWS_STATUS_UNSUPPORTED_OPERATION` for a surface without an exact NURBS form (swept, offset, trimmed, ...),
   `QAWS_STATUS_INVALID_ARGUMENT` for a null pointer.
 

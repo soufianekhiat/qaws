@@ -711,11 +711,34 @@ static int gordon_surface_is_rational(qaws_surface const* s)
 	return 0;
 }
 
+/* Exact when every curve is polynomial: L_u lies in the u-curves' spaces in u and the Catmull-Rom blend's over v_params
+   in v, L_v in the blend's over u_params in u and the v-curves' in v, T in both blends; the sum in the merged spaces. */
+static qaws_status gordon_surface_nurbs_form(qaws_surface const* surface, struct qaws_surface_nurbs_form* io_form)
+{
+	qaws_surface_gordon_impl const* impl = (qaws_surface_gordon_impl const*)surface->impl;
+	qaws_internal_spline_space su, sv;
+	unsigned int i;
+	qaws_status st;
+	qaws_internal_spline_space_init(&su, 1);
+	qaws_internal_spline_space_init(&sv, 1);
+	st = qaws_internal_spline_space_add_blend(&su, impl->u_params, impl->v_curve_count);
+	if (st == QAWS_STATUS_OK)
+		st = qaws_internal_spline_space_add_blend(&sv, impl->v_params, impl->u_curve_count);
+	for (i = 0; st == QAWS_STATUS_OK && i < impl->u_curve_count; i++) st = qaws_internal_spline_space_add_curve(&su, impl->u_curves[i]);
+	for (i = 0; st == QAWS_STATUS_OK && i < impl->v_curve_count; i++) st = qaws_internal_spline_space_add_curve(&sv, impl->v_curves[i]);
+	if (st == QAWS_STATUS_OK)
+		st = qaws_internal_surface_fit_space(io_form, surface, &su, &sv);
+	qaws_internal_spline_space_free(&su);
+	qaws_internal_spline_space_free(&sv);
+	return st;
+}
+
 static qaws_surface_vtable const gordon_surface_vtable = {
 	gordon_surface_eval,
 	gordon_surface_destroy,
 	gordon_surface_is_rational,
-	&gordon_surface_diff_vtable
+	&gordon_surface_diff_vtable,
+	gordon_surface_nurbs_form
 };
 
 qaws_status qaws_surface_create_gordon_ex(

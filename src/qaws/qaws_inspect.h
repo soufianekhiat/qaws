@@ -306,7 +306,12 @@ typedef struct qaws_surface_nurbs_form
    (weights 1) and Bezier, bilinear and biquadratic patches (weights 1, knots 0
    and 1 each degree + 1 times), and any surface whose family gives its own
    (a grid evaluated bilinearly: degree (1, 1), weights 1, uniform clamped
-   knots on [0, 1]). QAWS_STATUS_UNSUPPORTED_OPERATION for a surface without an
+   knots on [0, 1]). Coons and Gordon surfaces whose curves are all
+   polynomial: in the sum of their terms' spline spaces (the highest degree,
+   each curve knot and curve parameter at the multiplicity the least smooth
+   term needs), the control grid interpolating the surface at the Greville
+   points, so exact to rounding; a rational curve among them: UNSUPPORTED
+   (qaws_surface_approximate_nurbs, qaws_convert.h, fits it). QAWS_STATUS_UNSUPPORTED_OPERATION for a surface without an
    exact NURBS form (swept, offset, trimmed, ...), INVALID_ARGUMENT for a NULL
    pointer. */
 qaws_status qaws_surface_get_nurbs_form(

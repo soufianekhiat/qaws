@@ -50,6 +50,19 @@ qaws_status qaws_curve_approximate_nurbs(
 	qaws_curve const* curve,
 	qaws_scalar tolerance);
 
+/* A NURBS surface for any surface: its exact NURBS form (qaws_surface_get_nurbs_form,
+   qaws_inspect.h) when it has one, tolerance then unused; otherwise a bicubic
+   B-spline on the same parameter ranges interpolating it at the Greville
+   points of uniform spans, the spans doubled in both directions until the fit
+   is within a quarter of the tolerance (world units, > 0) at nine probes per
+   cell (the quarter is margin for between the probes). NUMERICAL_FAILURE
+   when 512 spans a direction are not enough (a surface with a crease or a
+   jump inside), INVALID_ARGUMENT for a NULL pointer or a tolerance not > 0. */
+qaws_status qaws_surface_approximate_nurbs(
+	qaws_surface** out_surface,
+	qaws_surface const* surface,
+	qaws_scalar tolerance);
+
 /* Degree elevation */
 qaws_status qaws_curve_elevate_degree(
 	qaws_curve** out_elevated,

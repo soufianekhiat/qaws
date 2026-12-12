@@ -1549,6 +1549,139 @@ static void test_surface_nurbs_form(void)
 	}
 }
 
+static qaws_curve* bezier3(unsigned int degree, qaws_scalar const* pts)
+{
+	qaws_bezier_desc d;
+	qaws_curve* c = NULL;
+	memset(&d, 0, sizeof d);
+	d.dimension = QAWS_DIMENSION_3D, d.degree = degree, d.control_points = pts, d.control_point_count = degree + 1;
+	qaws_curve_create_bezier(&c, &d);
+	return c;
+}
+
+/* the largest distance between two surfaces on a 17 x 17 grid of [0, 1]^2 */
+static double surface_gap(qaws_surface const* a, qaws_surface const* b)
+{
+	double worst = 0;
+	unsigned int i, j;
+	for (i = 0; i <= 16; i++)
+		for (j = 0; j <= 16; j++)
+		{
+			qaws_surface_eval_result ra, rb;
+			memset(&ra, 0, sizeof ra);
+			memset(&rb, 0, sizeof rb);
+			qaws_surface_evaluate(&ra, a, (qaws_scalar)i / 16, (qaws_scalar)j / 16, QAWS_SURFACE_EVAL_POSITION);
+			qaws_surface_evaluate(&rb, b, (qaws_scalar)i / 16, (qaws_scalar)j / 16, QAWS_SURFACE_EVAL_POSITION);
+			worst = fmax(worst, fabs((double)(ra.position.x - rb.position.x)));
+			worst = fmax(worst, fabs((double)(ra.position.y - rb.position.y)));
+			worst = fmax(worst, fabs((double)(ra.position.z - rb.position.z)));
+		}
+	return worst;
+}
+
+static void test_coons_gordon_nurbs_form(void)
+{
+	qaws_surface* srf = NULL;
+	qaws_surface* fit = NULL;
+	printf("test_coons_gordon_nurbs_form\n");
+	{ /* four segments */
+		qaws_scalar c0p[6] = {0, 0, 0, 1, 0, 0}, c1p[6] = {0, 1, 1, 1, 1, 0}, d0p[6] = {0, 0, 0, 0, 1, 1}, d1p[6] = {1, 0, 0, 1, 1, 0};
+		qaws_curve *c0 = bezier3(1, c0p), *c1 = bezier3(1, c1p), *d0 = bezier3(1, d0p), *d1 = bezier3(1, d1p);
+		qaws_surface_coons_desc cd;
+		cd.c0 = c0, cd.c1 = c1, cd.d0 = d0, cd.d1 = d1;
+		TEST_ASSERT_STATUS(qaws_surface_create_coons(&srf, &cd));
+		if (srf) nurbs_form_round_trip(srf, "Coons of four segments");
+		qaws_surface_destroy(srf);
+		srf = NULL;
+		qaws_curve_destroy(c0), qaws_curve_destroy(c1), qaws_curve_destroy(d0), qaws_curve_destroy(d1);
+	}
+	{ /* a cubic B-spline with an inner knot, a quadratic and two cubic Beziers: degrees and knots merged */
+		qaws_scalar c0p[15] = {0, 0, 0, (qaws_scalar)0.2, (qaws_scalar)-0.1, (qaws_scalar)0.3, (qaws_scalar)0.5, 0, (qaws_scalar)-0.2,
+			(qaws_scalar)0.8, (qaws_scalar)0.1, (qaws_scalar)0.1, 1, 0, 0};
+		qaws_scalar knots[9] = {0, 0, 0, 0, (qaws_scalar)0.35, 1, 1, 1, 1};
+		qaws_scalar c1p[9] = {0, 1, (qaws_scalar)0.5, (qaws_scalar)0.5, (qaws_scalar)1.3, 0, 1, 1, (qaws_scalar)0.2};
+		qaws_scalar d0p[12] = {0, 0, 0, (qaws_scalar)-0.2, (qaws_scalar)0.3, (qaws_scalar)0.1, (qaws_scalar)0.1, (qaws_scalar)0.7, (qaws_scalar)0.4, 0, 1, (qaws_scalar)0.5};
+		qaws_scalar d1p[12] = {1, 0, 0, (qaws_scalar)1.2, (qaws_scalar)0.4, (qaws_scalar)-0.3, (qaws_scalar)0.9, (qaws_scalar)0.6, (qaws_scalar)0.3, 1, 1, (qaws_scalar)0.2};
+		qaws_bspline_desc bd;
+		qaws_curve *c0 = NULL, *c1 = bezier3(2, c1p), *d0 = bezier3(3, d0p), *d1 = bezier3(3, d1p);
+		qaws_surface_coons_desc cd;
+		memset(&bd, 0, sizeof bd);
+		bd.dimension = QAWS_DIMENSION_3D, bd.degree = 3, bd.control_points = c0p, bd.control_point_count = 5, bd.knots = knots, bd.knot_count = 9;
+		TEST_ASSERT_STATUS(qaws_curve_create_bspline(&c0, &bd));
+		cd.c0 = c0, cd.c1 = c1, cd.d0 = d0, cd.d1 = d1;
+		TEST_ASSERT_STATUS(qaws_surface_create_coons(&srf, &cd));
+		if (srf)
+		{
+			nurbs_form_round_trip(srf, "Coons of a B-spline and Beziers");
+			TEST_ASSERT_STATUS(qaws_surface_approximate_nurbs(&fit, srf, (qaws_scalar)1e-3));
+			TEST_ASSERT(fit && surface_gap(fit, srf) <= TOLERANCE, "approximate: the exact form when there is one");
+			qaws_surface_destroy(fit);
+			fit = NULL;
+		}
+		qaws_surface_destroy(srf);
+		srf = NULL;
+		qaws_curve_destroy(c0), qaws_curve_destroy(c1), qaws_curve_destroy(d0), qaws_curve_destroy(d1);
+	}
+	{ /* a rational edge: no exact form, approximated within the tolerance */
+		qaws_scalar c0p[9] = {0, 0, 0, (qaws_scalar)0.5, (qaws_scalar)-0.5, 0, 1, 0, 0}, w[3] = {1, (qaws_scalar)0.4, 1};
+		qaws_scalar knots[6] = {0, 0, 0, 1, 1, 1};
+		qaws_scalar c1p[6] = {0, 1, 0, 1, 1, 0}, d0p[6] = {0, 0, 0, 0, 1, 0}, d1p[6] = {1, 0, 0, 1, 1, 0};
+		qaws_nurbs_desc nd;
+		qaws_curve *c0 = NULL, *c1 = bezier3(1, c1p), *d0 = bezier3(1, d0p), *d1 = bezier3(1, d1p);
+		qaws_surface_coons_desc cd;
+		qaws_surface_nurbs_form form;
+		double gap;
+		memset(&nd, 0, sizeof nd);
+		nd.dimension = QAWS_DIMENSION_3D, nd.degree = 2, nd.control_points = c0p, nd.control_point_count = 3;
+		nd.knots = knots, nd.knot_count = 6, nd.weights = w, nd.weight_count = 3;
+		TEST_ASSERT_STATUS(qaws_curve_create_nurbs(&c0, &nd));
+		cd.c0 = c0, cd.c1 = c1, cd.d0 = d0, cd.d1 = d1;
+		TEST_ASSERT_STATUS(qaws_surface_create_coons(&srf, &cd));
+		if (srf)
+		{
+			memset(&form, 0, sizeof form);
+			TEST_ASSERT(qaws_surface_get_nurbs_form(&form, srf) == QAWS_STATUS_UNSUPPORTED_OPERATION, "Coons of a rational edge: no exact form");
+			TEST_ASSERT_STATUS(qaws_surface_approximate_nurbs(&fit, srf, (qaws_scalar)1e-3));
+			gap = fit ? surface_gap(fit, srf) : 1;
+			memset(&form, 0, sizeof form);
+			if (fit)
+				qaws_surface_get_nurbs_form(&form, fit);
+			printf("  Coons of a rational edge, approximated: %u x %u points, within %.3g (tolerance 1e-3)\n", form.u_point_count,
+				form.v_point_count, gap);
+			TEST_ASSERT(gap <= 1e-3, "approximate: within the tolerance");
+			TEST_ASSERT(qaws_surface_approximate_nurbs(&fit, srf, 0) == QAWS_STATUS_INVALID_ARGUMENT, "approximate: tolerance 0 refused");
+			qaws_surface_destroy(fit);
+			fit = NULL;
+		}
+		qaws_surface_destroy(srf);
+		srf = NULL;
+		qaws_curve_destroy(c0), qaws_curve_destroy(c1), qaws_curve_destroy(d0), qaws_curve_destroy(d1);
+	}
+	{ /* Gordon: three u-curves (quadratics) at v 0, 0.4, 1, three v-curves (segments) at u 0, 0.5, 1, on
+	     (u, v, u (1 - u) v) */
+		qaws_scalar vp[3] = {0, (qaws_scalar)0.4, 1}, up[3] = {0, (qaws_scalar)0.5, 1};
+		qaws_curve* uc[3];
+		qaws_curve* vc[3];
+		qaws_surface_gordon_desc gd;
+		unsigned int i;
+		for (i = 0; i < 3; i++)
+		{
+			qaws_scalar v = vp[i], u = up[i];
+			qaws_scalar q[9] = {0, v, 0, (qaws_scalar)0.5, v, v / 2, 1, v, 0};
+			qaws_scalar l[6] = {u, 0, 0, u, 1, u * (1 - u)};
+			uc[i] = bezier3(2, q);
+			vc[i] = bezier3(1, l);
+		}
+		gd.u_curves = (qaws_curve const* const*)uc, gd.u_curve_count = 3, gd.v_params = vp;
+		gd.v_curves = (qaws_curve const* const*)vc, gd.v_curve_count = 3, gd.u_params = up;
+		TEST_ASSERT_STATUS(qaws_surface_create_gordon(&srf, &gd));
+		if (srf) nurbs_form_round_trip(srf, "Gordon of quadratics and segments");
+		qaws_surface_destroy(srf);
+		srf = NULL;
+		for (i = 0; i < 3; i++) qaws_curve_destroy(uc[i]), qaws_curve_destroy(vc[i]);
+	}
+}
+
 int test_17_inspection_main(void)
 {
 	g_pass = 0; g_fail = 0;
@@ -1566,6 +1699,7 @@ int test_17_inspection_main(void)
 	test_bounds_exact();
 	test_surface_nurbs_form();
 	test_curve_nurbs_form();
+	test_coons_gordon_nurbs_form();
 
 	printf("17_inspection: %d passed, %d failed\n", g_pass, g_fail);
 	return g_fail > 0 ? 1 : 0;

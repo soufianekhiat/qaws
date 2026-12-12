@@ -8,7 +8,7 @@ inspection, and now the geometry built on them, from 2D regions and their
 Booleans to regions on curved surfaces, certified predicates and derivatives.
 
 2.0.0 is the first release since 1.0.0. Everything
-1.0.0 offered is still there. The API grows from 135 functions to 701, and it
+1.0.0 offered is still there. The API grows from 135 functions to 702, and it
 breaks source and binary compatibility in two ways, both mechanical:
 arguments follow one order everywhere, and the library holds both precisions.
 The full list is in [CHANGELOG.md](CHANGELOG.md).
