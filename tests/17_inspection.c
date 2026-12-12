@@ -557,6 +557,42 @@ static void test_inflection_points(void)
 		qaws_curve_destroy(curve);
 	}
 
+	/* 6. A point-symmetric cubic, its one inflection at t = 0.5, on a sample: found once, in 2D and in 3D (in a plane,
+	   and that plane tilted); a 3D S-curve's off the samples found; a space cubic (not planar) has none */
+	{
+		qaws_vec3 const p3[4] = { { 0, 0, 0 }, { 1, 1, 0 }, { 2, -1, 0 }, { 3, 0, 0 } };
+		qaws_vec3 const tilt[4] = { { 0, 0, 0 }, { 1, 1, 1 }, { 2, -1, -1 }, { 3, 0, 0 } };
+		qaws_vec3 const s3[4] = { { 0, 0, 0 }, { 1, 2, 2 }, { 3, -1, -1 }, { 4, 0, 0 } };
+		qaws_vec3 const twisted[4] = { { 0, 0, 0 }, { 1, 0, 0 }, { 1, 1, 0 }, { 1, 1, 1 } };
+		qaws_vec2 const p2[4] = { { 0, 0 }, { 1, 1 }, { 2, -1 }, { 3, 0 } };
+		qaws_vec3 const* const c3[4] = { p3, tilt, s3, twisted };
+		unsigned int const want[5] = { 1, 1, 1, 0, 1 };
+		double const at[5] = { 0.5, 0.5, (234 - sqrt(234.0 * 234 - 4 * 18 * 126)) / 36, 0, 0.5 };
+		unsigned int k;
+		for (k = 0; k < 5; k++)
+		{
+			qaws_bezier_desc desc;
+			qaws_curve* curve = NULL;
+			qaws_scalar params[8];
+			unsigned int count = 99;
+			char msg[160];
+			desc.dimension = k < 4 ? QAWS_DIMENSION_3D : QAWS_DIMENSION_2D;
+			desc.degree = 3;
+			desc.control_points = k < 4 ? (void const*)c3[k] : (void const*)p2;
+			desc.control_point_count = 4;
+			TEST_ASSERT_STATUS(qaws_curve_create_bezier(&curve, &desc));
+			TEST_ASSERT_STATUS(qaws_curve_find_inflection_points(params, &count, curve, 8));
+			sprintf(msg, "cubic %u: %u inflection(s), want %u", k, count, want[k]);
+			TEST_ASSERT(count == want[k], msg);
+			if (count == 1 && want[k] == 1)
+			{
+				sprintf(msg, "cubic %u: the inflection at %.9f, want %.9f", k, (double)params[0], at[k]);
+				TEST_ASSERT(fabs((double)params[0] - at[k]) < (sizeof(qaws_scalar) < sizeof(double) ? 1e-4 : 1e-9), msg);
+			}
+			qaws_curve_destroy(curve);
+		}
+	}
+
 	/* 5. Null args */
 	{
 		qaws_status s;

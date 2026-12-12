@@ -1323,211 +1323,104 @@ qaws_status qaws_curve_compute_frenet_frame_3d(
 /*  Inflection point detection                                         */
 /* ------------------------------------------------------------------ */
 
+/* d1 x d2 at t (2D: along z) */
+static qaws_status ip_cross(qaws_vec3* c, qaws_curve const* curve, qaws_scalar t)
+{
+	qaws_status st;
+	if (curve->dimension == QAWS_DIMENSION_2D)
+	{
+		qaws_eval_result_2d r;
+		st = qaws_curve_evaluate_2d(&r, curve, t, QAWS_EVAL_FLAG_D1 | QAWS_EVAL_FLAG_D2);
+		c->x = c->y = (qaws_scalar)0.0;
+		c->z = r.d1.x * r.d2.y - r.d1.y * r.d2.x;
+	}
+	else
+	{
+		qaws_eval_result_3d r;
+		st = qaws_curve_evaluate_3d(&r, curve, t, QAWS_EVAL_FLAG_D1 | QAWS_EVAL_FLAG_D2);
+		c->x = r.d1.y * r.d2.z - r.d1.z * r.d2.y;
+		c->y = r.d1.z * r.d2.x - r.d1.x * r.d2.z;
+		c->z = r.d1.x * r.d2.y - r.d1.y * r.d2.x;
+	}
+	return st;
+}
+
+static double ip_dot(qaws_vec3 const* a, qaws_vec3 const* b)
+{
+	return (double)a->x * b->x + (double)a->y * b->y + (double)a->z * b->z;
+}
+
 qaws_status qaws_curve_find_inflection_points(
 	qaws_scalar *out_parameters,
 	unsigned int *out_count,
 	qaws_curve const *curve,
 	unsigned int parameter_capacity)
 {
-	unsigned int span_count;
-	unsigned int samples_per_span;
-	unsigned int total_samples;
-	unsigned int found;
-	unsigned int i;
-	qaws_scalar range_min;
-	qaws_scalar range_max;
-	qaws_scalar prev_val;
-	qaws_scalar prev_t;
+	unsigned int total_samples, found = 0, i, have_prev = 0;
+	qaws_scalar range_min, range_max, prev_t = 0, last = 0;
+	qaws_vec3 prev_c = { 0, 0, 0 };
 
 	if (!curve || !out_parameters || !out_count)
 		return QAWS_STATUS_INVALID_ARGUMENT;
+	if (curve->dimension != QAWS_DIMENSION_2D && curve->dimension != QAWS_DIMENSION_3D)
+		return QAWS_STATUS_INVALID_DIMENSION;
 
 	*out_count = 0;
-	found = 0;
-
-	span_count = curve->span_count;
-	if (span_count == 0)
-		span_count = 1;
-	samples_per_span = 32;
-	total_samples = span_count * samples_per_span;
-
+	total_samples = (curve->span_count ? curve->span_count : 1) * 32;
 	range_min = curve->parameter_range.min_value;
 	range_max = curve->parameter_range.max_value;
 
-	if (curve->dimension == QAWS_DIMENSION_2D)
+	/* d1 x d2 sampled: an inflection where it turns over between two samples (2D: the signed curvature changes sign).
+	   A sample where it is exactly 0 brackets nothing itself: the bracket runs from the last sample where it is not, so
+	   a root on a sample is found once. */
+	for (i = 0; i <= total_samples; ++i)
 	{
-		qaws_eval_result_2d result;
-		qaws_status status;
-		qaws_scalar t;
-		qaws_scalar val;
-
-		/* Evaluate first sample */
-		status = qaws_curve_evaluate_2d(
-			&result, curve,
-			range_min, QAWS_EVAL_FLAG_D1 | QAWS_EVAL_FLAG_D2);
-		if (status != QAWS_STATUS_OK)
-			return status;
-
-		prev_val = result.d1.x * result.d2.y - result.d1.y * result.d2.x;
-		prev_t = range_min;
-
-		for (i = 1; i <= total_samples; ++i)
+		qaws_scalar const t = i == total_samples ? range_max
+			: range_min + (qaws_scalar)i * (range_max - range_min) / (qaws_scalar)total_samples;
+		qaws_vec3 c;
+		qaws_status st = ip_cross(&c, curve, t);
+		if (st != QAWS_STATUS_OK)
+			return st;
+		if (ip_dot(&c, &c) == 0.0)
+			continue;
+		if (have_prev && ip_dot(&c, &prev_c) < 0.0)
 		{
-			t = range_min + (qaws_scalar)i * (range_max - range_min)
-				/ (qaws_scalar)total_samples;
-
-			status = qaws_curve_evaluate_2d(
-				&result, curve,
-				t, QAWS_EVAL_FLAG_D1 | QAWS_EVAL_FLAG_D2);
-			if (status != QAWS_STATUS_OK)
-				return status;
-
-			val = result.d1.x * result.d2.y - result.d1.y * result.d2.x;
-
-			/* Sign change detected - bisect */
-			if ((prev_val > (qaws_scalar)0.0 && val < (qaws_scalar)0.0) ||
-				(prev_val < (qaws_scalar)0.0 && val > (qaws_scalar)0.0))
+			/* bisection on d1 x d2 . (its value at the bracket's start): positive at lo, negative at hi */
+			qaws_scalar lo = prev_t, hi = t, mid;
+			qaws_vec3 cm;
+			unsigned int iter;
+			for (iter = 0; iter < 64 && hi - lo > (qaws_scalar)1.0e-12 * (range_max - range_min); ++iter)
 			{
-				qaws_scalar lo = prev_t;
-				qaws_scalar hi = t;
-				qaws_scalar lo_val = prev_val;
-				qaws_scalar mid;
-				qaws_scalar mid_val;
-				unsigned int iter;
-
-				for (iter = 0; iter < 32; ++iter)
-				{
-					mid = (lo + hi) * (qaws_scalar)0.5;
-					if ((hi - lo) < (qaws_scalar)1.0e-12)
-						break;
-
-					status = qaws_curve_evaluate_2d(
-						&result, curve,
-						mid, QAWS_EVAL_FLAG_D1 | QAWS_EVAL_FLAG_D2);
-					if (status != QAWS_STATUS_OK)
-						return status;
-
-					mid_val = result.d1.x * result.d2.y
-						- result.d1.y * result.d2.x;
-
-					if ((lo_val > (qaws_scalar)0.0 && mid_val > (qaws_scalar)0.0) ||
-						(lo_val < (qaws_scalar)0.0 && mid_val < (qaws_scalar)0.0))
-					{
-						lo = mid;
-						lo_val = mid_val;
-					}
-					else
-					{
-						hi = mid;
-					}
-				}
-
 				mid = (lo + hi) * (qaws_scalar)0.5;
+				if (mid <= lo || mid >= hi)
+					break;
+				st = ip_cross(&cm, curve, mid);
+				if (st != QAWS_STATUS_OK)
+					return st;
+				if (ip_dot(&cm, &prev_c) > 0.0)
+					lo = mid;
+				else
+					hi = mid;
+			}
+			mid = (lo + hi) * (qaws_scalar)0.5;
+			st = ip_cross(&cm, curve, mid);
+			if (st != QAWS_STATUS_OK)
+				return st;
+			/* 3D: d1 x d2 vanishes there (a planar inflection), not only swings round (a twist past a near miss).
+			   Each inflection once: roots closer than the bisection's width merged */
+			if ((curve->dimension == QAWS_DIMENSION_2D
+					|| sqrt(ip_dot(&cm, &cm)) <= (sizeof(qaws_scalar) < sizeof(double) ? 1.0e-3 : 1.0e-6) * fmax(sqrt(ip_dot(&c, &c)), sqrt(ip_dot(&prev_c, &prev_c))))
+				&& !(found && mid - last <= (qaws_scalar)1.0e-9 * (range_max - range_min)))
+			{
 				if (found < parameter_capacity)
 					out_parameters[found] = mid;
 				++found;
+				last = mid;
 			}
-
-			prev_val = val;
-			prev_t = t;
 		}
-	}
-	else if (curve->dimension == QAWS_DIMENSION_3D)
-	{
-		qaws_eval_result_3d result;
-		qaws_status status;
-		qaws_scalar t;
-		qaws_scalar cx, cy, cz;
-		qaws_scalar val;
-		qaws_scalar prev_mag;
-
-		/* Evaluate first sample */
-		status = qaws_curve_evaluate_3d(
-			&result, curve,
-			range_min, QAWS_EVAL_FLAG_D1 | QAWS_EVAL_FLAG_D2);
-		if (status != QAWS_STATUS_OK)
-			return status;
-
-		cx = result.d1.y * result.d2.z - result.d1.z * result.d2.y;
-		cy = result.d1.z * result.d2.x - result.d1.x * result.d2.z;
-		cz = result.d1.x * result.d2.y - result.d1.y * result.d2.x;
-		prev_mag = (qaws_scalar)sqrt((double)(cx * cx + cy * cy + cz * cz));
-		prev_t = range_min;
-
-		for (i = 1; i <= total_samples; ++i)
-		{
-			t = range_min + (qaws_scalar)i * (range_max - range_min)
-				/ (qaws_scalar)total_samples;
-
-			status = qaws_curve_evaluate_3d(
-				&result, curve,
-				t, QAWS_EVAL_FLAG_D1 | QAWS_EVAL_FLAG_D2);
-			if (status != QAWS_STATUS_OK)
-				return status;
-
-			cx = result.d1.y * result.d2.z - result.d1.z * result.d2.y;
-			cy = result.d1.z * result.d2.x - result.d1.x * result.d2.z;
-			cz = result.d1.x * result.d2.y - result.d1.y * result.d2.x;
-			val = (qaws_scalar)sqrt((double)(cx * cx + cy * cy + cz * cz));
-
-			/*
-			 * For 3D, detect when magnitude approaches zero.
-			 * If one side is above tolerance and the other is below,
-			 * or if both bracket a minimum near zero, bisect.
-			 */
-			if ((prev_mag > (qaws_scalar)1.0e-12 && val < (qaws_scalar)1.0e-12) ||
-				(prev_mag < (qaws_scalar)1.0e-12 && val > (qaws_scalar)1.0e-12))
-			{
-				qaws_scalar lo = prev_t;
-				qaws_scalar hi = t;
-				qaws_scalar mid;
-				qaws_scalar mid_mag;
-				unsigned int iter;
-
-				for (iter = 0; iter < 32; ++iter)
-				{
-					mid = (lo + hi) * (qaws_scalar)0.5;
-					if ((hi - lo) < (qaws_scalar)1.0e-12)
-						break;
-
-					status = qaws_curve_evaluate_3d(
-						&result, curve,
-						mid, QAWS_EVAL_FLAG_D1 | QAWS_EVAL_FLAG_D2);
-					if (status != QAWS_STATUS_OK)
-						return status;
-
-					cx = result.d1.y * result.d2.z - result.d1.z * result.d2.y;
-					cy = result.d1.z * result.d2.x - result.d1.x * result.d2.z;
-					cz = result.d1.x * result.d2.y - result.d1.y * result.d2.x;
-					mid_mag = (qaws_scalar)sqrt(
-						(double)(cx * cx + cy * cy + cz * cz));
-
-					if (mid_mag < (qaws_scalar)1.0e-12)
-					{
-						/* Found the zero region */
-						break;
-					}
-
-					/* Bisect toward the side with smaller magnitude */
-					if (prev_mag < val)
-						hi = mid;
-					else
-						lo = mid;
-				}
-
-				mid = (lo + hi) * (qaws_scalar)0.5;
-				if (found < parameter_capacity)
-					out_parameters[found] = mid;
-				++found;
-			}
-
-			prev_mag = val;
-			prev_t = t;
-		}
-	}
-	else
-	{
-		return QAWS_STATUS_INVALID_DIMENSION;
+		prev_c = c;
+		prev_t = t;
+		have_prev = 1;
 	}
 
 	*out_count = found;

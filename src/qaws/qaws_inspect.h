@@ -149,8 +149,8 @@ qaws_status qaws_curve_compute_rotation_minimizing_frames_3d(
 	qaws_vec3 const* initial_normal,
 	unsigned int count);
 
-/* Inflection point detection: the parameters of the curve's inflections (2D: the signed curvature changes sign; 3D:
-   |d1 x d2| dips toward 0), in order. *out_count the number found; QAWS_STATUS_BUFFER_TOO_SMALL when that passes
+/* Inflection point detection: the parameters of the curve's inflections, each once, in order (2D: the signed curvature
+   changes sign; 3D: d1 x d2 vanishes and turns over, as at a planar inflection). *out_count the number found; QAWS_STATUS_BUFFER_TOO_SMALL when that passes
    parameter_capacity (the first parameter_capacity written). */
 qaws_status qaws_curve_find_inflection_points(
 	qaws_scalar* out_parameters,
