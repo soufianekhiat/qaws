@@ -3900,6 +3900,51 @@ static int sh_aim(sh_circ* k, qaws_vec3 x, double* th, double* L, unsigned int* 
 	return 1;
 }
 
+/* which of the corner's two edges the ray at th leaves its face by (0: u = cu, 1: v = cv; -1 neither), its end and length */
+static int sh_corner_side(sh_circ* k, unsigned int face, double cu, double cv, double th, double* uv, double* len)
+{
+	unsigned int f, lp;
+	if (sh_hit(k, th, &f, uv, len, &lp) != QAWS_STATUS_OUT_OF_RANGE || lp != SH_NONE || f != face)
+		return -1;
+	return fabs(uv[0] - cu) <= fabs(uv[1] - cv) ? 0 : 1;
+}
+
+/* the geodesic from k's centre to p1 on a corner of its face's open domain, where the aim's end cannot step past
+   the target: by halving the angle between rays leaving by one edge and by the other (near th); 0 when found */
+static int sh_aim_corner(sh_circ* k, qaws_shell_point p1, qaws_vec3 x1, double tol, double* th, double* L)
+{
+	qaws_internal_sg_ctx const* c = &k->a->c[p1.face];
+	double cu = p1.uv.x, cv = p1.uv.y, lo = 0, hi = 0, d, uv[2], len = 0;
+	int slo = -1, shi = -1;
+	unsigned int it;
+	if (SH_TRIMMED(k->a, p1.face) || c->pu > 0 || c->pv > 0 || (cu != c->u0 && cu != c->u1) || (cv != c->v0 && cv != c->v1)
+		|| !(*L > 0))
+		return 1;
+	k->r = 2 * *L;
+	for (d = 1e-9; d < 1 && (slo < 0 || shi < 0 || slo == shi); d *= 2)
+	{
+		lo = *th - d; hi = *th + d;
+		slo = sh_corner_side(k, p1.face, cu, cv, lo, uv, &len);
+		shi = sh_corner_side(k, p1.face, cu, cv, hi, uv, &len);
+	}
+	if (slo < 0 || shi < 0 || slo == shi)
+		return 1;
+	for (it = 0; it < 100; it++)
+	{
+		double m = 0.5 * (lo + hi);
+		int sm = sh_corner_side(k, p1.face, cu, cv, m, uv, &len);
+		qaws_vec3 e;
+		if (sm < 0)
+			return 1;
+		e = sh_pos3(k->a, p1.face, uv);
+		*th = m; *L = len;
+		if (sqrt((e.x - x1.x) * (e.x - x1.x) + (e.y - x1.y) * (e.y - x1.y) + (e.z - x1.z) * (e.z - x1.z)) <= 0.1 * tol || !(lo < m && m < hi))
+			return 0;
+		if (sm == slo) lo = m; else hi = m;
+	}
+	return 0;
+}
+
 /* the ray from k's centre grazing the hole's loop on one side (sg +1 or -1
    from th0, which runs into it): its angle and the length to where it
    touches the rim, its face and (u, v) there (bisection between running into
@@ -4696,6 +4741,8 @@ static qaws_status sh_shortest(qaws_shell_curve** out_curve, qaws_shell_atlas co
 		}
 		else
 			blocked = SH_NONE - 1;
+		if (blocked == SH_NONE - 1 && !sh_aim_corner(&k0, p1, x1, tol, &th0, &L))
+			blocked = SH_NONE;
 	}
 	if (qaws_pg_stage(pg, 2, 0))
 	{
@@ -4705,8 +4752,46 @@ static qaws_status sh_shortest(qaws_shell_curve** out_curve, qaws_shell_atlas co
 	if (blocked == SH_NONE)
 	{
 		/* nothing in the way: the geodesic itself */
+		double run;
+		unsigned int hf, lp;
 		k0.r = L;
 		st = sh_ray_runs(&k0, th0, tol, 0, sc);
+		/* p1 on the domain's edge: the ray's own trace (fitted at tol) may leave just short of it; the ray cut back
+		   until it stays on, then a step straight in (u, v) onto p1.
+		   shortcut: the length then good to about 1e-4 (relative), not tol; trace the ray at the aim's accuracy if a caller needs more */
+		if (st == QAWS_STATUS_OUT_OF_RANGE)
+		{
+			qaws_status sh = sh_hit(&k0, th0, &hf, uv, &run, &lp);
+			double cut;
+			if (sh == QAWS_STATUS_OK)
+				run = L;
+			if ((sh == QAWS_STATUS_OK || (sh == QAWS_STATUS_OUT_OF_RANGE && lp == SH_NONE)) && L - run <= tol)
+				for (cut = tol; cut < 1e-3 * L && st == QAWS_STATUS_OUT_OF_RANGE; cut *= 2)
+				{
+					k0.r = run - cut;
+					st = sh_ray_runs(&k0, th0, tol, 0, sc);
+				}
+			if (st == QAWS_STATUS_OK && sc->n && sc->face[sc->n - 1] == p1.face)
+			{
+				double e0[2], e1[2];
+				qaws_vec2 pts[2];
+				qaws_bezier_desc bd;
+				qaws_curve* cv = NULL;
+				qaws_surface_curve* sfc = NULL;
+				sh_run_ends(sc->c[sc->n - 1], e0, e1);
+				pts[0].x = (qaws_scalar)e1[0]; pts[0].y = (qaws_scalar)e1[1]; pts[1] = p1.uv;
+				memset(&bd, 0, sizeof bd);
+				bd.dimension = QAWS_DIMENSION_2D, bd.degree = 1, bd.control_points = pts, bd.control_point_count = 2;
+				if (pts[0].x != pts[1].x || pts[0].y != pts[1].y)
+				{
+					if ((st = qaws_curve_create_bezier(&cv, &bd)) == QAWS_STATUS_OK
+						&& (st = qaws_surface_curve_create_uv(&sfc, a->s[p1.face], cv)) != QAWS_STATUS_OK)
+						qaws_curve_destroy(cv);
+					if (st == QAWS_STATUS_OK)
+						st = sh_curve_push(sc, p1.face, sfc, cv);
+				}
+			}
+		}
 	}
 	else if (blocked == SH_NONE - 1)
 		st = QAWS_STATUS_NUMERICAL_FAILURE;

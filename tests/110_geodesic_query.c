@@ -12,6 +12,7 @@
  *     against the unrolled segments'
  *   - shortest paths round a disk on a plate and on a cylinder against the
  *     taut string (unrolled)
+ *   - shortest paths ending on a patch's domain corners, flat and saddle
  */
 
 #include "test_common.h"
@@ -323,6 +324,45 @@ static void test_torus_shortest(void)
 	qaws_curve_destroy(prof);
 }
 
+static void test_corner_shortest(void)
+{
+	/* ends on the domain's corners (part of the surface): the flat patch 2 by 1 corner to corner sqrt(5),
+	   from inside to a corner 0.9 sqrt(5); the saddle (corner (1,1) raised 0.8) both diagonals, each
+	   between its chord (sqrt(5.64), sqrt(5)) and the length of the straight line in (u, v) (2.41439, 2.28289) */
+	static double const z[2] = { 0, 0.8 }, ends[3][4] = { { 0, 0, 1, 1 }, { 0, 1, 1, 0 }, { 0.1, 0.1, 1, 1 } };
+	unsigned int i, j, bad = 0;
+	double flat[3] = { 0, 0, 0 }, sad[2] = { 0, 0 }, tl = GQ_F32 ? 1e-3 : 1e-5;
+	char msg[240];
+	for (i = 0; i < 2; i++)
+	{
+		qaws_surface_bilinear_desc bd;
+		qaws_surface* s = NULL;
+		memset(&bd, 0, sizeof(bd));
+		bd.p10.x = 2; bd.p01.y = 1; bd.p11.x = 2; bd.p11.y = 1; bd.p11.z = (qaws_scalar)z[i];
+		qaws_surface_create_bilinear(&s, &bd);
+		for (j = 0; j < 3; j++)
+		{
+			qaws_surface_curve* c = NULL;
+			qaws_scalar L = 0;
+			if (qaws_surface_curve_create_shortest_path(&c, s, NULL, gq_uv(ends[j][0], ends[j][1]), gq_uv(ends[j][2], ends[j][3]),
+				(qaws_scalar)1e-7, NULL) != QAWS_STATUS_OK)
+			{
+				bad++;
+				continue;
+			}
+			qaws_surface_curve_get_length(&L, c);
+			if (i == 0) flat[j] = (double)L;
+			else if (j < 2) sad[j] = (double)L;
+			qaws_surface_curve_destroy(c);
+		}
+		qaws_surface_destroy(s);
+	}
+	sprintf(msg, "corners: %u failed; flat %.9f %.9f (sqrt 5), %.9f (0.9 sqrt 5); saddle %.6f %.6f", bad, flat[0], flat[1], flat[2], sad[0], sad[1]);
+	TEST_ASSERT(bad == 0 && fabs(flat[0] - sqrt(5.0)) <= tl && fabs(flat[1] - sqrt(5.0)) <= tl
+		&& fabs(flat[2] - 0.9 * sqrt(5.0)) <= tl && sad[0] > sqrt(5.64) && sad[0] < 2.41439 && sad[1] > sqrt(5.0)
+		&& sad[1] < 2.28289, msg);
+}
+
 int test_110_geodesic_query_main(void)
 {
 	g_pass = 0;
@@ -332,6 +372,7 @@ int test_110_geodesic_query_main(void)
 	test_cylinder();
 	test_shortest_round();
 	test_torus_shortest();
+	test_corner_shortest();
 	test_progress();
 	printf("  Results: %d passed, %d failed\n", g_pass, g_fail);
 	return g_fail;
