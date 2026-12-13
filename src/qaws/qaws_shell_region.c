@@ -4758,7 +4758,7 @@ static qaws_status sh_shortest(qaws_shell_curve** out_curve, qaws_shell_atlas co
 		st = sh_ray_runs(&k0, th0, tol, 0, sc);
 		/* p1 on the domain's edge: the ray's own trace (fitted at tol) may leave just short of it; the ray cut back
 		   until it stays on, then a step straight in (u, v) onto p1.
-		   shortcut: the length then good to about 1e-4 (relative), not tol; trace the ray at the aim's accuracy if a caller needs more */
+		   shortcut: the step up to about 1e-5 long (f64), the length then not to tol; trace the ray at the aim's accuracy if a caller needs more */
 		if (st == QAWS_STATUS_OUT_OF_RANGE)
 		{
 			qaws_status sh = sh_hit(&k0, th0, &hf, uv, &run, &lp);
