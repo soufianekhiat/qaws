@@ -1291,6 +1291,98 @@ static void test_roof(void)
 	}
 }
 
+/* a lot's loops' signed areas summed (outer positive, holes negative) */
+static double skt_lot_area(qaws_lots const* L, unsigned int lot)
+{
+	double a = 0;
+	unsigned int i, j, at = 0;
+	for (i = 0; i < L->loop_count; at += L->loop_sizes[i++])
+		if (L->loop_lots[i] == lot)
+			for (j = 0; j < L->loop_sizes[i]; j++)
+			{
+				qaws_scalar const *p = L->positions + 2 * (at + j), *q = L->positions + 2 * (at + (j + 1) % L->loop_sizes[i]);
+				a += 0.5 * ((double)p[0] * q[1] - (double)q[0] * p[1]);
+			}
+	return a;
+}
+
+/* lots: an 8 x 4 rectangle down to min area 4: 8 lots of 4; a square with a hole, irregular: the lots tile it (areas sum
+   to 60), each at least min_area; one cut: 2 lots; an arc refused */
+static void test_lots(void)
+{
+	qaws_scalar rect[] = { 0, 0, 8, 0, 8, 4, 0, 4 }, sq[] = { 0, 0, 8, 0, 8, 8, 0, 8 }, hole[] = { 3, 3, 3, 5, 5, 5, 5, 3 };
+	qaws_curve* c[2] = { NULL, NULL };
+	qaws_curve const* cc[2];
+	qaws_path_2d p[2];
+	qaws_lots_desc d;
+	qaws_lots* L = NULL;
+	unsigned int i, pass;
+	char msg[240];
+	qaws_curve_create_polyline_2d(&c[0], rect, 4, 1);
+	cc[0] = c[0];
+	p[0].curves = &cc[0], p[0].curve_count = 1, p[0].closed = 1;
+	memset(&d, 0, sizeof d);
+	d.paths = p, d.path_count = 1, d.fill_rule = QAWS_FILL_NON_ZERO, d.min_area = 4;
+	if (qaws_lots_create(&L, &d) == QAWS_STATUS_OK)
+	{
+		double lo = 1e300, hi = -1e300;
+		for (i = 0; i < L->lot_count; i++)
+			lo = fmin(lo, skt_lot_area(L, i)), hi = fmax(hi, skt_lot_area(L, i));
+		sprintf(msg, "lots of an 8 x 4 rectangle, min area 4: %u lots, areas %.9f to %.9f", L->lot_count, lo, hi);
+		printf("  %s\n", msg);
+		TEST_ASSERT(L->lot_count == 8 && fabs(lo - 4) < 1e-9 && fabs(hi - 4) < 1e-9, msg);
+		qaws_lots_destroy(L);
+		L = NULL;
+	}
+	else
+		TEST_ASSERT(0, "lots of a rectangle");
+	d.min_area = 0, d.max_iterations = 1;
+	TEST_ASSERT(qaws_lots_create(&L, &d) == QAWS_STATUS_OK && L->lot_count == 2, "one cut: 2 lots");
+	qaws_lots_destroy(L);
+	L = NULL;
+	qaws_curve_destroy(c[0]);
+	qaws_curve_create_polyline_2d(&c[0], sq, 4, 1);
+	qaws_curve_create_polyline_2d(&c[1], hole, 4, 1);
+	for (i = 0; i < 2; i++)
+		cc[i] = c[i], p[i].curves = &cc[i], p[i].curve_count = 1, p[i].closed = 1;
+	for (pass = 0; pass < 2; pass++)
+	{
+		memset(&d, 0, sizeof d);
+		d.paths = p, d.path_count = 2, d.fill_rule = QAWS_FILL_NON_ZERO, d.min_area = 3;
+		d.irregularity = 1, d.seed = 7, d.longest_edge = (int)pass;
+		if (qaws_lots_create(&L, &d) == QAWS_STATUS_OK)
+		{
+			double sum = 0, lo = 1e300;
+			for (i = 0; i < L->lot_count; i++)
+				sum += skt_lot_area(L, i), lo = fmin(lo, skt_lot_area(L, i));
+			sprintf(msg, "lots of a holed square, irregular%s: %u lots, area sum %.9f (60), smallest %.6f (>= 3)", pass ? ", longest edge" : "",
+				L->lot_count, sum, lo);
+			printf("  %s\n", msg);
+			TEST_ASSERT(L->lot_count >= 8 && fabs(sum - 60) < 1e-6 && lo >= 3 - 1e-9, msg);
+			qaws_lots_destroy(L);
+			L = NULL;
+		}
+		else
+			TEST_ASSERT(0, "lots of a holed square");
+	}
+	for (i = 0; i < 2; i++)
+		qaws_curve_destroy(c[i]);
+	{
+		qaws_arc_segment seg;
+		qaws_arc_desc ad;
+		memset(&seg, 0, sizeof seg);
+		seg.radius = 1, seg.angle_start = 0, seg.angle_end = (qaws_scalar)6.283185307179586;
+		memset(&ad, 0, sizeof ad);
+		ad.dimension = QAWS_DIMENSION_2D, ad.segments = &seg, ad.segment_count = 1;
+		qaws_curve_create_arc(&c[0], &ad);
+		cc[0] = c[0];
+		memset(&d, 0, sizeof d);
+		d.paths = p, d.path_count = 1, d.fill_rule = QAWS_FILL_NON_ZERO, d.min_area = 1;
+		TEST_ASSERT(qaws_lots_create(&L, &d) == QAWS_STATUS_UNSUPPORTED_OPERATION, "lots of a circle refused");
+		qaws_curve_destroy(c[0]);
+	}
+}
+
 int test_99_skeleton_main(void)
 {
 	g_pass = 0;
@@ -1304,6 +1396,7 @@ int test_99_skeleton_main(void)
 	test_freeform();
 	test_random_curved();
 	test_roof();
+	test_lots();
 	printf("  Results: %d passed, %d failed\n", g_pass, g_fail);
 	return g_fail;
 }

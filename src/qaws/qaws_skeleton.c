@@ -4335,3 +4335,363 @@ done:
 	qaws_skeleton_destroy(sk);
 	return st;
 }
+
+
+/* ------------------------------------------------------------------------ */
+/*  Lots                                                                     */
+/* ------------------------------------------------------------------------ */
+
+typedef struct sk_lot_part
+{
+	qaws_clip_result* r;            /* (owned by the results list) */
+	unsigned int outer, depth;
+} sk_lot_part;
+
+typedef struct sk_lot_run
+{
+	qaws_clip_result** res;
+	unsigned int nres, capres;
+	sk_lot_part* parts;
+	unsigned int nparts, capparts;
+	double* xy;                     /* scratch corners */
+	unsigned int capxy;
+} sk_lot_run;
+
+/* a path's corners (lines only) into run->xy; 0 when a curve is not a line or on allocation failure */
+static int sk_lot_corners(sk_lot_run* run, unsigned int* out_n, qaws_path_2d const* path)
+{
+	unsigned int ci, n = 0;
+	for (ci = 0; ci < path->curve_count; ci++)
+	{
+		qaws_curve const* c = path->curves[ci];
+		qaws_scalar buf[2 * 64], *cp = buf;
+		unsigned int m = 0, j;
+		if (!sk_is_line(c))
+			return 0;
+		if (qaws_curve_get_control_points(buf, &m, c, 64) == QAWS_STATUS_BUFFER_TOO_SMALL)
+		{
+			cp = (qaws_scalar*)qaws_internal_malloc(qaws_internal_mul3(sizeof(qaws_scalar), 2, m));
+			if (!cp)
+				return 0;
+			qaws_curve_get_control_points(cp, &m, c, m);
+		}
+		if (!sk_roof_grow((void**)&run->xy, &run->capxy, 2 * ((size_t)n + m), sizeof(double)))
+		{
+			if (cp != buf)
+				qaws_internal_free(cp);
+			return 0;
+		}
+		for (j = 0; j + 1 < m; j++)
+			run->xy[2 * n] = (double)cp[2 * j], run->xy[2 * n + 1] = (double)cp[2 * j + 1], n++;
+		if (cp != buf)
+			qaws_internal_free(cp);
+	}
+	*out_n = n;
+	return 1;
+}
+
+/* the part's paths (its outer and the holes right in it) into out (capacity cap), their count */
+static unsigned int sk_lot_paths(qaws_path_2d* out, unsigned int cap, sk_lot_part const* p)
+{
+	unsigned int i, n = 0, np = qaws_clip_result_get_path_count(p->r);
+	for (i = 0; i < np && n < cap; i++)
+		if (i == p->outer || qaws_clip_result_get_parent(p->r, i) == p->outer)
+			qaws_clip_result_get_path(&out[n++], p->r, i);
+	return n;
+}
+
+static double sk_lot_area(qaws_path_2d const* paths, unsigned int n)
+{
+	qaws_scalar a = 0;
+	qaws_region_compute_area_2d(&a, paths, n);
+	return fabs((double)a);
+}
+
+static int sk_lot_cmp(void const* a, void const* b)
+{
+	double const *p = (double const*)a, *q = (double const*)b;
+	return p[0] < q[0] ? -1 : p[0] > q[0] ? 1 : p[1] < q[1] ? -1 : p[1] > q[1];
+}
+
+/* the long axis (unit) of the corners xy[0..n): the minimal-area rectangle's long side over the convex hull's edges,
+   or the longest edge of the loop */
+static void sk_lot_axis(double* u, double* xy, unsigned int n, int longest)
+{
+	unsigned int i, j, h = 0, k0;
+	double best = HUGE_VAL;
+	u[0] = 1, u[1] = 0;
+	if (longest)
+	{
+		for (i = 0; i < n; i++)
+		{
+			double dx = xy[2 * ((i + 1) % n)] - xy[2 * i], dy = xy[2 * ((i + 1) % n) + 1] - xy[2 * i + 1], l = hypot(dx, dy);
+			if (-l < best && l > 0)
+				best = -l, u[0] = dx / l, u[1] = dy / l;
+		}
+		return;
+	}
+	/* Andrew's monotone chain, in place (the hull's corners first) */
+	qsort(xy, n, 2 * sizeof(double), sk_lot_cmp);
+	{
+		double* H = (double*)qaws_internal_malloc(sizeof(double) * 2 * (2 * (size_t)n + 1));
+		if (!H)
+			return;
+		for (k0 = 0; k0 < 2; k0++)
+		{
+			unsigned int lo = h;
+			for (i = 0; i < n; i++)
+			{
+				double const* p = xy + 2 * (k0 ? n - 1 - i : i);
+				while (h >= lo + 2 && (H[2 * h - 4] - H[2 * h - 2]) * (p[1] - H[2 * h - 1]) - (H[2 * h - 3] - H[2 * h - 1]) * (p[0] - H[2 * h - 2]) <= 0)
+					h--;
+				H[2 * h] = p[0], H[2 * h + 1] = p[1], h++;
+			}
+			h--;
+		}
+		for (i = 0; i < h; i++)
+		{
+			double dx = H[2 * ((i + 1) % h)] - H[2 * i], dy = H[2 * ((i + 1) % h) + 1] - H[2 * i + 1], l = hypot(dx, dy);
+			double e[2], a0 = HUGE_VAL, a1 = -HUGE_VAL, b0 = HUGE_VAL, b1 = -HUGE_VAL;
+			if (l == 0)
+				continue;
+			e[0] = dx / l, e[1] = dy / l;
+			/* shortcut: every hull edge against every hull corner (quadratic), rotating calipers if parts grow large */
+			for (j = 0; j < h; j++)
+			{
+				double s = H[2 * j] * e[0] + H[2 * j + 1] * e[1], t = -H[2 * j] * e[1] + H[2 * j + 1] * e[0];
+				a0 = fmin(a0, s), a1 = fmax(a1, s), b0 = fmin(b0, t), b1 = fmax(b1, t);
+			}
+			if ((a1 - a0) * (b1 - b0) < best)
+			{
+				best = (a1 - a0) * (b1 - b0);
+				if (a1 - a0 >= b1 - b0)
+					u[0] = e[0], u[1] = e[1];
+				else
+					u[0] = -e[1], u[1] = e[0];
+			}
+		}
+		qaws_internal_free(H);
+	}
+}
+
+/* the region's parts kept by one side of the line through c across u (side +1: (p - c) . u >= 0), as a new result */
+static qaws_status sk_lot_half(qaws_clip_result** out, qaws_path_2d const* paths, unsigned int n, double const* c, double const* u,
+	double big, int side)
+{
+	double v[2] = { -u[1], u[0] }, a[2];
+	qaws_scalar box[8];
+	qaws_curve* cv = NULL;
+	qaws_curve const* cc;
+	qaws_path_2d clip;
+	qaws_status st;
+	unsigned int k;
+	/* c - big v, c - big v + side big u, c + big v + side big u, c + big v: counter-clockwise for side +1, reversed for -1 */
+	for (k = 0; k < 4; k++)
+	{
+		double sv = k == 0 || k == 1 ? -big : big, su = k == 1 || k == 2 ? side * big : 0;
+		a[0] = c[0] + sv * v[0] + su * u[0], a[1] = c[1] + sv * v[1] + su * u[1];
+		box[2 * (side > 0 ? k : 3 - k)] = (qaws_scalar)a[0], box[2 * (side > 0 ? k : 3 - k) + 1] = (qaws_scalar)a[1];
+	}
+	if ((st = qaws_curve_create_polyline_2d(&cv, box, 4, 1)) != QAWS_STATUS_OK)
+		return st;
+	cc = cv;
+	clip.curves = &cc, clip.curve_count = 1, clip.closed = 1;
+	st = qaws_clip_boolean(out, paths, &clip, n, 1, QAWS_CLIP_INTERSECTION, QAWS_FILL_NON_ZERO);
+	qaws_curve_destroy(cv);
+	return st;
+}
+
+static int sk_lot_push_result(sk_lot_run* run, qaws_clip_result* r)
+{
+	if (!sk_roof_grow((void**)&run->res, &run->capres, (size_t)run->nres + 1, sizeof *run->res))
+	{
+		qaws_clip_result_destroy(r);
+		return 0;
+	}
+	run->res[run->nres++] = r;
+	return 1;
+}
+
+/* the outer paths of r as parts at depth d; their count in *out_added; 0 on allocation failure */
+static int sk_lot_push_parts(sk_lot_run* run, qaws_clip_result* r, unsigned int d, unsigned int* out_added)
+{
+	unsigned int i, np = qaws_clip_result_get_path_count(r);
+	*out_added = 0;
+	for (i = 0; i < np; i++)
+		if (!qaws_clip_result_is_hole(r, i))
+		{
+			if (!sk_roof_grow((void**)&run->parts, &run->capparts, (size_t)run->nparts + 1, sizeof *run->parts))
+				return 0;
+			run->parts[run->nparts].r = r, run->parts[run->nparts].outer = i, run->parts[run->nparts].depth = d;
+			run->nparts++, (*out_added)++;
+		}
+	return 1;
+}
+
+void qaws_lots_destroy(qaws_lots* lots)
+{
+	if (!lots)
+		return;
+	qaws_internal_free(lots->positions);
+	qaws_internal_free(lots->loop_sizes);
+	qaws_internal_free(lots->loop_lots);
+	qaws_internal_free(lots);
+}
+
+qaws_status qaws_lots_create(qaws_lots** out_lots, qaws_lots_desc const* desc)
+{
+	sk_lot_run run;
+	qaws_clip_result* region = NULL;
+	qaws_lots* L = NULL;
+	qaws_path_2d* pv = NULL;
+	unsigned int cappv = 0, i, maxit, rnd, capp = 0, capl = 0, nc = 0;
+	double minA, big;
+	qaws_status st;
+	if (out_lots)
+		*out_lots = NULL;
+	if (!out_lots || !desc || (desc->path_count && !desc->paths) || !(desc->min_area >= 0) || !(desc->irregularity >= 0 && desc->irregularity <= 1)
+		|| (desc->min_area == 0 && desc->max_iterations == 0))
+		return QAWS_STATUS_INVALID_ARGUMENT;
+	memset(&run, 0, sizeof run);
+	maxit = desc->max_iterations ? desc->max_iterations : 32;
+	minA = (double)desc->min_area;
+	rnd = desc->seed * 2654435761u + 12345u;
+	if ((st = qaws_clip_boolean(&region, desc->paths, NULL, desc->path_count, 0, QAWS_CLIP_UNION, desc->fill_rule)) != QAWS_STATUS_OK)
+		return st;
+	st = QAWS_STATUS_ALLOCATION_FAILURE;
+	if (!sk_lot_push_result(&run, region))
+		goto done;
+	{
+		qaws_vec2 lo = { 0, 0 }, hi = { 0, 0 };
+		unsigned int np = qaws_clip_result_get_path_count(region), added;
+		double ext = 0;
+		for (i = 0; i < np; i++)
+		{
+			qaws_path_2d path;
+			unsigned int n;
+			qaws_clip_result_get_path(&path, region, i);
+			if (!sk_lot_corners(&run, &n, &path))
+			{
+				st = QAWS_STATUS_UNSUPPORTED_OPERATION;
+				goto done;
+			}
+			if (qaws_path_compute_bounds_2d(&lo, &hi, &path) == QAWS_STATUS_OK)
+				ext = fmax(ext, hypot((double)hi.x - lo.x, (double)hi.y - lo.y) + hypot((double)lo.x, (double)lo.y));
+		}
+		big = 4 * (ext > 0 ? ext : 1);
+		if (!sk_lot_push_parts(&run, region, 0, &added))
+			goto done;
+	}
+	if (!(L = (qaws_lots*)qaws_internal_zalloc(1, sizeof(qaws_lots))))
+		goto done;
+	/* depth first: a part is cut, its pieces pushed, or it is a lot */
+	while (run.nparts)
+	{
+		sk_lot_part p = run.parts[--run.nparts];
+		unsigned int n = 0, k, nl = 0, holes = 0, cut = 0;
+		{
+			unsigned int np = qaws_clip_result_get_path_count(p.r);
+			for (k = 0; k < np; k++)
+				holes += qaws_clip_result_get_parent(p.r, k) == p.outer;
+		}
+		if (!sk_roof_grow((void**)&pv, &cappv, (size_t)holes + 1, sizeof *pv))
+			goto done;
+		n = sk_lot_paths(pv, holes + 1, &p);
+		if (p.depth < maxit && sk_lot_area(pv, n) >= 2 * minA)
+		{
+			unsigned int m;
+			double u[2], c[2], s0 = HUGE_VAL, s1 = -HUGE_VAL, t;
+			qaws_clip_result *ra = NULL, *rb = NULL;
+			if (!sk_lot_corners(&run, &m, &pv[0]))
+				goto done;
+			sk_lot_axis(u, run.xy, m, desc->longest_edge);   /* (sorts the corners) */
+			if (!sk_lot_corners(&run, &m, &pv[0]))
+				goto done;
+			for (k = 0; k < m; k++)
+			{
+				double s = run.xy[2 * k] * u[0] + run.xy[2 * k + 1] * u[1];
+				s0 = fmin(s0, s), s1 = fmax(s1, s);
+			}
+			rnd = rnd * 1664525u + 1013904223u;
+			t = 0.5 + 0.5 * (double)desc->irregularity * ((double)(rnd >> 8) / 16777216.0 - 0.5);
+			c[0] = (s0 + t * (s1 - s0)) * u[0], c[1] = (s0 + t * (s1 - s0)) * u[1];
+			if ((st = sk_lot_half(&ra, pv, n, c, u, big, -1)) != QAWS_STATUS_OK || (st = sk_lot_half(&rb, pv, n, c, u, big, 1)) != QAWS_STATUS_OK)
+			{
+				qaws_clip_result_destroy(ra);
+				goto done;
+			}
+			st = QAWS_STATUS_ALLOCATION_FAILURE;
+			if (!sk_lot_push_result(&run, ra))
+			{
+				qaws_clip_result_destroy(rb);
+				goto done;
+			}
+			if (!sk_lot_push_result(&run, rb))
+				goto done;
+			/* the cut kept when every piece is at least min_area */
+			cut = 1;
+			{
+				qaws_clip_result* both[2];
+				unsigned int h;
+				both[0] = ra, both[1] = rb;
+				for (h = 0; h < 2 && cut; h++)
+				{
+					unsigned int np = qaws_clip_result_get_path_count(both[h]);
+					for (k = 0; k < np && cut; k++)
+						if (!qaws_clip_result_is_hole(both[h], k))
+						{
+							sk_lot_part q;
+							qaws_path_2d* qv;
+							unsigned int nq = 0, j;
+							q.r = both[h], q.outer = k, q.depth = 0;
+							for (j = 0; j < np; j++)
+								nq += j == k || qaws_clip_result_get_parent(both[h], j) == k;
+							if (!(qv = (qaws_path_2d*)qaws_internal_malloc(sizeof(qaws_path_2d) * nq)))
+								goto done;
+							nq = sk_lot_paths(qv, nq, &q);
+							cut = sk_lot_area(qv, nq) >= minA;
+							qaws_internal_free(qv);
+						}
+					cut = cut && np > 0;
+				}
+			}
+			if (cut)
+			{
+				unsigned int added;
+				if (!sk_lot_push_parts(&run, ra, p.depth + 1, &added) || !sk_lot_push_parts(&run, rb, p.depth + 1, &added))
+					goto done;
+				continue;
+			}
+		}
+		/* a lot: its loops */
+		for (k = 0; k < n; k++)
+		{
+			unsigned int m;
+			if (!sk_lot_corners(&run, &m, &pv[k])
+				|| !sk_roof_grow((void**)&L->positions, &capp, 2 * ((size_t)nc + m), sizeof(qaws_scalar))
+				|| !sk_roof_grow((void**)&L->loop_sizes, &capl, (size_t)L->loop_count + 1, sizeof(unsigned int)))
+				goto done;
+			{
+				unsigned int* ll = (unsigned int*)qaws_internal_realloc(L->loop_lots, qaws_internal_mul2(sizeof(unsigned int), capl));
+				if (!ll)
+					goto done;
+				L->loop_lots = ll;
+			}
+			for (i = 0; i < 2 * m; i++)
+				L->positions[2 * (size_t)nc + i] = (qaws_scalar)run.xy[i];
+			nc += m;
+			L->loop_lots[L->loop_count] = L->lot_count;
+			L->loop_sizes[L->loop_count++] = m;
+			nl++;
+		}
+		L->lot_count += nl > 0;
+	}
+	*out_lots = L, L = NULL;
+	st = QAWS_STATUS_OK;
+done:
+	qaws_lots_destroy(L);
+	for (i = 0; i < run.nres; i++)
+		qaws_clip_result_destroy(run.res[i]);
+	qaws_internal_free(run.res), qaws_internal_free(run.parts), qaws_internal_free(run.xy), qaws_internal_free(pv);
+	return st;
+}

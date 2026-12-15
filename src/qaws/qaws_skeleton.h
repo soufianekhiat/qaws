@@ -207,4 +207,41 @@ typedef struct qaws_roof
 qaws_status qaws_roof_create(qaws_roof** out_roof, qaws_roof_desc const* desc);
 void qaws_roof_destroy(qaws_roof* roof);
 
+/*
+ * Lots (Houdini Labs Lot Subdivision, its oriented bounding box and longest
+ * edge modes): the region cut in two again and again, each part across its
+ * long axis, until a part is under twice min_area or max_iterations cuts
+ * deep. The axis is the long side of the part's minimal-area bounding
+ * rectangle (or with longest_edge its longest outer edge); the cut sits at
+ * the middle of the part's extent along it, moved by irregularity (0 to 1:
+ * up to a quarter of the extent either way, from seed). A cut that leaves a
+ * piece under min_area is not made (that part is a lot), so every lot is at
+ * least min_area unless the region's part was smaller. A cut that splits a
+ * concave part in more than two gives each piece as a part. Lines only
+ * (UNSUPPORTED_OPERATION for a region with arcs or free-form curves).
+ */
+typedef struct qaws_lots_desc
+{
+	qaws_path_2d const* paths;      /* closed paths of lines */
+	unsigned int path_count;
+	qaws_fill_rule fill_rule;
+	qaws_scalar min_area;           /* > 0, or 0 with max_iterations > 0 */
+	unsigned int max_iterations;    /* cuts deep; 0 = 32 */
+	qaws_scalar irregularity;       /* 0 to 1 */
+	unsigned int seed;
+	int longest_edge;               /* 1: the axis along the longest edge, else the minimal bounding rectangle */
+} qaws_lots_desc;
+
+typedef struct qaws_lots
+{
+	qaws_scalar* positions;         /* 2 per corner, loop after loop */
+	unsigned int* loop_sizes;
+	unsigned int* loop_lots;        /* per loop its lot: its outer loop (counter-clockwise) first, then its holes (clockwise) */
+	unsigned int loop_count;
+	unsigned int lot_count;
+} qaws_lots;
+
+qaws_status qaws_lots_create(qaws_lots** out_lots, qaws_lots_desc const* desc);
+void qaws_lots_destroy(qaws_lots* lots);
+
 #endif /* QAWS_SKELETON_H */
