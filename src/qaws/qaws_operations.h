@@ -225,4 +225,50 @@ qaws_status qaws_curve_blend(qaws_curve** out_curve, qaws_curve_blend_desc const
 qaws_status qaws_curve_tween(qaws_curve** out_curve, qaws_curve const* curve_a, qaws_curve const* curve_b, qaws_scalar factor,
 	unsigned int sample_count);
 
+/*
+ * Blend surface (Grasshopper BlendSrf, Rhino BlendSrf): a surface from an
+ * edge of surface a to an edge of surface b, G0 to G2 at each by
+ * continuity. Across, each station is the blend curve of
+ * qaws_curve_blend between the surfaces' cross derivatives there (one speed
+ * per side, the mean distance between the edges over the mean cross speed,
+ * times bulge), a Bezier of degree continuity_a + continuity_b + 1; along,
+ * station_count stations (0 = 32) fitted by a cubic B-spline of half as
+ * many control points (shortcut: the continuity holds at the stations and
+ * within that fit between them, add a tolerance-driven refinement if
+ * blends between busy edges need it). The edges run in their surfaces'
+ * parameter direction; reverse_b runs b's backwards. The result's u runs
+ * along the edges, v from a (0) to b (1).
+ */
+#define QAWS_SURFACE_EDGE_U_MIN 0u
+#define QAWS_SURFACE_EDGE_U_MAX 1u
+#define QAWS_SURFACE_EDGE_V_MIN 2u
+#define QAWS_SURFACE_EDGE_V_MAX 3u
+
+typedef struct qaws_surface_blend_desc
+{
+	qaws_surface const* surface_a;
+	unsigned int edge_a;            /* QAWS_SURFACE_EDGE_* */
+	unsigned int continuity_a;      /* 0 to 2 */
+	qaws_scalar bulge_a;            /* 0 = 1 */
+	qaws_surface const* surface_b;
+	unsigned int edge_b;
+	unsigned int continuity_b;
+	qaws_scalar bulge_b;
+	int reverse_b;
+	unsigned int station_count;     /* 0 = 32, 8 to 1024 */
+} qaws_surface_blend_desc;
+
+qaws_status qaws_surface_blend(qaws_surface** out_surface, qaws_surface_blend_desc const* desc);
+
+/*
+ * Surface from a grid of points (Grasshopper Surface From Points): the
+ * B-spline surface of degrees u_degree, v_degree fitted by least squares
+ * (control counts 0: as many as points, the surface then through every
+ * point), at chord-length parameters averaged over the grid's lines, its
+ * corners and border points' ends exact. points: u_count * v_count, row
+ * major, v fastest.
+ */
+qaws_status qaws_surface_fit_grid(qaws_surface** out_surface, qaws_vec3 const* points, unsigned int u_count, unsigned int v_count,
+	unsigned int u_degree, unsigned int v_degree, unsigned int u_control_count, unsigned int v_control_count);
+
 #endif /* QAWS_OPERATIONS_H */

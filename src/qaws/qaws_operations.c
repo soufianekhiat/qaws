@@ -15,6 +15,7 @@
 #include "qaws_arc.h"
 #include "qaws_surface.h"
 #include "qaws_export.h"
+#include "qaws_surface_bspline.h"
 #include "qaws_platform.h"
 #include "internal/qaws_internal_types.h"
 #include "internal/qaws_internal_basis.h"
@@ -4055,36 +4056,14 @@ static int op_derivs(double D[4][3], qaws_curve const* c, qaws_scalar t, unsigne
 	return 1;
 }
 
-qaws_status qaws_curve_blend(qaws_curve** out_curve, qaws_curve_blend_desc const* desc)
+/* The blend Bezier's control points (degree ka + kb + 1) whose derivatives are sa^j A[j] at 0 (j <= ka) and sb^j B[j]
+   at 1 (j <= kb): P_j from B^(j)(0) = n!/(n-j)! sum_i (-1)^(j-i) C(j,i) P_i, P_(n-j) from
+   B^(j)(1) = n!/(n-j)! sum_i (-1)^i C(j,i) P_(n-i). */
+static void op_blend_cps(double P[8][3], double const A[4][3], double const B[4][3], unsigned int ka, unsigned int kb, double sa, double sb)
 {
 	static double const binom[4][4] = { { 1, 0, 0, 0 }, { 1, 1, 0, 0 }, { 1, 2, 1, 0 }, { 1, 3, 3, 1 } };
-	double A[4][3], B[4][3], P[8][3], dist, sa, sb, la, lb, fa = 1, fb = 1;
-	qaws_scalar cp[8 * 3];
-	qaws_bezier_desc bd;
-	unsigned int d, n, ka, kb, j, i, c;
-	qaws_range ra, rb;
-	if (out_curve)
-		*out_curve = NULL;
-	if (!out_curve || !desc || !desc->curve_a || !desc->curve_b || desc->continuity_a > 3 || desc->continuity_b > 3
-		|| !(desc->bulge_a >= 0) || !(desc->bulge_b >= 0))
-		return QAWS_STATUS_INVALID_ARGUMENT;
-	if (qaws_curve_get_dimension(desc->curve_a) != qaws_curve_get_dimension(desc->curve_b))
-		return QAWS_STATUS_INVALID_DIMENSION;
-	d = qaws_curve_get_dimension(desc->curve_a) == QAWS_DIMENSION_2D ? 2 : 3;
-	ka = desc->continuity_a, kb = desc->continuity_b, n = ka + kb + 1;
-	ra = qaws_curve_get_parameter_range(desc->curve_a), rb = qaws_curve_get_parameter_range(desc->curve_b);
-	if (!op_derivs(A, desc->curve_a, desc->end_a ? ra.max_value : ra.min_value, ka > 0 ? ka : 1, d)
-		|| !op_derivs(B, desc->curve_b, desc->end_b ? rb.max_value : rb.min_value, kb > 0 ? kb : 1, d))
-		return ka == 3 || kb == 3 ? QAWS_STATUS_UNSUPPORTED_OPERATION : QAWS_STATUS_NUMERICAL_FAILURE;
-	dist = sqrt((B[0][0] - A[0][0]) * (B[0][0] - A[0][0]) + (B[0][1] - A[0][1]) * (B[0][1] - A[0][1]) + (B[0][2] - A[0][2]) * (B[0][2] - A[0][2]));
-	la = sqrt(A[1][0] * A[1][0] + A[1][1] * A[1][1] + A[1][2] * A[1][2]);
-	lb = sqrt(B[1][0] * B[1][0] + B[1][1] * B[1][1] + B[1][2] * B[1][2]);
-	if (!(dist > 0) || (ka && !(la > 0)) || (kb && !(lb > 0)))
-		return QAWS_STATUS_DEGENERATE_CURVE;
-	/* the speeds: at a, going on past the curve's end (or back past its start); at b, coming into its start (or its end) */
-	sa = (desc->bulge_a > 0 ? (double)desc->bulge_a : 1) * dist / (la > 0 ? la : 1) * (desc->end_a ? 1 : -1);
-	sb = (desc->bulge_b > 0 ? (double)desc->bulge_b : 1) * dist / (lb > 0 ? lb : 1) * (desc->end_b ? -1 : 1);
-	/* P_j from B^(j)(0) = n!/(n-j)! sum_i (-1)^(j-i) C(j,i) P_i, P_(n-j) from B^(j)(1) = n!/(n-j)! sum_i (-1)^i C(j,i) P_(n-i) */
+	double fa = 1, fb = 1;
+	unsigned int n = ka + kb + 1, i, j, c;
 	for (j = 0; j <= ka; j++)
 	{
 		double ff = 1;
@@ -4113,6 +4092,37 @@ qaws_status qaws_curve_blend(qaws_curve** out_curve, qaws_curve_blend_desc const
 		}
 		fb *= sb;
 	}
+}
+
+qaws_status qaws_curve_blend(qaws_curve** out_curve, qaws_curve_blend_desc const* desc)
+{
+	double A[4][3], B[4][3], P[8][3], dist, sa, sb, la, lb;
+	qaws_scalar cp[8 * 3];
+	qaws_bezier_desc bd;
+	unsigned int d, n, ka, kb, j, c;
+	qaws_range ra, rb;
+	if (out_curve)
+		*out_curve = NULL;
+	if (!out_curve || !desc || !desc->curve_a || !desc->curve_b || desc->continuity_a > 3 || desc->continuity_b > 3
+		|| !(desc->bulge_a >= 0) || !(desc->bulge_b >= 0))
+		return QAWS_STATUS_INVALID_ARGUMENT;
+	if (qaws_curve_get_dimension(desc->curve_a) != qaws_curve_get_dimension(desc->curve_b))
+		return QAWS_STATUS_INVALID_DIMENSION;
+	d = qaws_curve_get_dimension(desc->curve_a) == QAWS_DIMENSION_2D ? 2 : 3;
+	ka = desc->continuity_a, kb = desc->continuity_b, n = ka + kb + 1;
+	ra = qaws_curve_get_parameter_range(desc->curve_a), rb = qaws_curve_get_parameter_range(desc->curve_b);
+	if (!op_derivs(A, desc->curve_a, desc->end_a ? ra.max_value : ra.min_value, ka > 0 ? ka : 1, d)
+		|| !op_derivs(B, desc->curve_b, desc->end_b ? rb.max_value : rb.min_value, kb > 0 ? kb : 1, d))
+		return ka == 3 || kb == 3 ? QAWS_STATUS_UNSUPPORTED_OPERATION : QAWS_STATUS_NUMERICAL_FAILURE;
+	dist = sqrt((B[0][0] - A[0][0]) * (B[0][0] - A[0][0]) + (B[0][1] - A[0][1]) * (B[0][1] - A[0][1]) + (B[0][2] - A[0][2]) * (B[0][2] - A[0][2]));
+	la = sqrt(A[1][0] * A[1][0] + A[1][1] * A[1][1] + A[1][2] * A[1][2]);
+	lb = sqrt(B[1][0] * B[1][0] + B[1][1] * B[1][1] + B[1][2] * B[1][2]);
+	if (!(dist > 0) || (ka && !(la > 0)) || (kb && !(lb > 0)))
+		return QAWS_STATUS_DEGENERATE_CURVE;
+	/* the speeds: at a, going on past the curve's end (or back past its start); at b, coming into its start (or its end) */
+	sa = (desc->bulge_a > 0 ? (double)desc->bulge_a : 1) * dist / (la > 0 ? la : 1) * (desc->end_a ? 1 : -1);
+	sb = (desc->bulge_b > 0 ? (double)desc->bulge_b : 1) * dist / (lb > 0 ? lb : 1) * (desc->end_b ? -1 : 1);
+	op_blend_cps(P, A, B, ka, kb, sa, sb);
 	for (j = 0; j <= n; j++)
 		for (c = 0; c < d; c++)
 			cp[d * j + c] = (qaws_scalar)P[j][c];
@@ -4192,5 +4202,227 @@ qaws_status qaws_curve_tween(qaws_curve** out_curve, qaws_curve const* curve_a, 
 		st = qaws_curve_fit_bspline(out_curve, &fd);
 	}
 	qaws_internal_free(xa), qaws_internal_free(xb), qaws_internal_free(q);
+	return st;
+}
+
+
+/* ------------------------------------------------------------------------ */
+/*  Blend surface, grid fit                                                  */
+/* ------------------------------------------------------------------------ */
+
+/* the surface's edge as stations: per station the point and the derivatives across the edge up to k, signed by dir
+   (+1 going on past the edge, -1 going into the surface); 0 on failure */
+static int op_edge_derivs(double D[4][3], qaws_surface const* S, unsigned int edge, double w, unsigned int k, int dir)
+{
+	qaws_range ru = qaws_surface_get_u_range(S), rv = qaws_surface_get_v_range(S);
+	int across_u = edge <= QAWS_SURFACE_EDGE_U_MAX, at_max = edge == QAWS_SURFACE_EDGE_U_MAX || edge == QAWS_SURFACE_EDGE_V_MAX;
+	double u, v, sg = (at_max ? 1 : -1) * dir;
+	unsigned int f = QAWS_SURFACE_EVAL_POSITION | QAWS_SURFACE_EVAL_DU | QAWS_SURFACE_EVAL_DV | (k >= 2 ? (across_u ? QAWS_SURFACE_EVAL_DUU : QAWS_SURFACE_EVAL_DVV) : 0);
+	qaws_surface_eval_result e;
+	qaws_vec3 const* v3[3];
+	unsigned int j;
+	u = across_u ? (double)(at_max ? ru.max_value : ru.min_value) : (double)ru.min_value + w * ((double)ru.max_value - ru.min_value);
+	v = across_u ? (double)rv.min_value + w * ((double)rv.max_value - rv.min_value) : (double)(at_max ? rv.max_value : rv.min_value);
+	if (qaws_surface_evaluate(&e, S, (qaws_scalar)u, (qaws_scalar)v, f) != QAWS_STATUS_OK || (e.valid_flags & f) != f)
+		return 0;
+	v3[0] = &e.position, v3[1] = across_u ? &e.du : &e.dv, v3[2] = across_u ? &e.duu : &e.dvv;
+	for (j = 0; j <= k && j < 3; j++)
+	{
+		double m = j == 1 ? sg : 1;   /* (sg^2 = 1) */
+		D[j][0] = m * (double)v3[j]->x, D[j][1] = m * (double)v3[j]->y, D[j][2] = m * (double)v3[j]->z;
+	}
+	return 1;
+}
+
+/* rows: count curves of m points each (3 scalars a point), all fitted at the same parameters with n control points of
+   degree p; their control points into ctrl (count * n points) and the shared knots into knots (n + p + 1) */
+static qaws_status op_fit_rows(qaws_scalar* ctrl, qaws_scalar* knots, qaws_scalar const* rows, unsigned int count, unsigned int m,
+	qaws_scalar const* params, unsigned int n, unsigned int p)
+{
+	unsigned int r;
+	for (r = 0; r < count; r++)
+	{
+		qaws_bspline_fit_desc fd;
+		qaws_curve* c = NULL;
+		unsigned int got = 0, kc = 0;
+		qaws_status st;
+		memset(&fd, 0, sizeof fd);
+		fd.dimension = QAWS_DIMENSION_3D, fd.data_points = rows + (size_t)3 * m * r, fd.data_point_count = m;
+		fd.degree = p, fd.control_point_count = n, fd.parameters = params;
+		if ((st = qaws_curve_fit_bspline(&c, &fd)) != QAWS_STATUS_OK)
+			return st;
+		st = qaws_curve_get_control_points(ctrl + (size_t)3 * n * r, &got, c, n);
+		if (st == QAWS_STATUS_OK && r == 0)
+			st = qaws_bspline_get_knots(knots, &kc, c, n + p + 1);
+		qaws_curve_destroy(c);
+		if (st != QAWS_STATUS_OK)
+			return st;
+	}
+	return QAWS_STATUS_OK;
+}
+
+qaws_status qaws_surface_blend(qaws_surface** out_surface, qaws_surface_blend_desc const* desc)
+{
+	unsigned int ns, nc, ka, kb, n, i, j, c;
+	double (*A)[4][3] = NULL, (*B)[4][3] = NULL, la = 0, lb = 0, dist = 0, sa, sb;
+	qaws_scalar *rows = NULL, *ctrl = NULL, *params = NULL, knots[64 + 8];
+	qaws_status st;
+	if (out_surface)
+		*out_surface = NULL;
+	if (!out_surface || !desc || !desc->surface_a || !desc->surface_b || desc->edge_a > 3 || desc->edge_b > 3 || desc->continuity_a > 2
+		|| desc->continuity_b > 2 || !(desc->bulge_a >= 0) || !(desc->bulge_b >= 0) || desc->station_count > 1024)
+		return QAWS_STATUS_INVALID_ARGUMENT;
+	ka = desc->continuity_a, kb = desc->continuity_b, n = ka + kb + 1;
+	ns = desc->station_count ? desc->station_count : 32;
+	if (ns < 8)
+		ns = 8;
+	nc = ns / 2 < 64 ? ns / 2 : 64;
+	st = QAWS_STATUS_ALLOCATION_FAILURE;
+	A = (double(*)[4][3])qaws_internal_malloc(sizeof *A * ns);
+	B = (double(*)[4][3])qaws_internal_malloc(sizeof *B * ns);
+	rows = (qaws_scalar*)qaws_internal_malloc(sizeof(qaws_scalar) * 3 * (size_t)ns * (n + 1));
+	ctrl = (qaws_scalar*)qaws_internal_malloc(sizeof(qaws_scalar) * 3 * (size_t)nc * (n + 1));
+	params = (qaws_scalar*)qaws_internal_malloc(sizeof(qaws_scalar) * ns);
+	if (!A || !B || !rows || !ctrl || !params)
+		goto done;
+	st = QAWS_STATUS_NUMERICAL_FAILURE;
+	for (i = 0; i < ns; i++)
+	{
+		double w = (double)i / (ns - 1);
+		params[i] = (qaws_scalar)w;
+		if (!op_edge_derivs(A[i], desc->surface_a, desc->edge_a, w, ka > 0 ? ka : 1, 1)
+			|| !op_edge_derivs(B[i], desc->surface_b, desc->edge_b, desc->reverse_b ? 1 - w : w, kb > 0 ? kb : 1, -1))
+			goto done;
+		la += sqrt(A[i][1][0] * A[i][1][0] + A[i][1][1] * A[i][1][1] + A[i][1][2] * A[i][1][2]);
+		lb += sqrt(B[i][1][0] * B[i][1][0] + B[i][1][1] * B[i][1][1] + B[i][1][2] * B[i][1][2]);
+		dist += sqrt((B[i][0][0] - A[i][0][0]) * (B[i][0][0] - A[i][0][0]) + (B[i][0][1] - A[i][0][1]) * (B[i][0][1] - A[i][0][1])
+			+ (B[i][0][2] - A[i][0][2]) * (B[i][0][2] - A[i][0][2]));
+	}
+	if (!(dist > 0) || (ka && !(la > 0)) || (kb && !(lb > 0)))
+	{
+		st = QAWS_STATUS_DEGENERATE_CURVE;
+		goto done;
+	}
+	/* one speed per side (the mean distance over the mean cross speed): the joint is then a linear reparameterization
+	   across, so C^k there and G^k */
+	sa = (desc->bulge_a > 0 ? (double)desc->bulge_a : 1) * dist / (la > 0 ? la : dist);
+	sb = (desc->bulge_b > 0 ? (double)desc->bulge_b : 1) * dist / (lb > 0 ? lb : dist);
+	/* rows of the fit: one per control point across (v), the stations along (u) */
+	for (i = 0; i < ns; i++)
+	{
+		double P[8][3];
+		op_blend_cps(P, (double const(*)[3])A[i], (double const(*)[3])B[i], ka, kb, sa, sb);
+		for (j = 0; j <= n; j++)
+			for (c = 0; c < 3; c++)
+				rows[(size_t)3 * (ns * j + i) + c] = (qaws_scalar)P[j][c];
+	}
+	if ((st = op_fit_rows(ctrl, knots, rows, n + 1, ns, params, nc, 3)) == QAWS_STATUS_OK)
+	{
+		qaws_vec3* grid = (qaws_vec3*)qaws_internal_malloc(sizeof(qaws_vec3) * (size_t)nc * (n + 1));
+		qaws_surface_bspline_desc sd;
+		if (!grid)
+		{
+			st = QAWS_STATUS_ALLOCATION_FAILURE;
+			goto done;
+		}
+		/* control grid row i (u) holds P[i][0..n] (v) */
+		for (i = 0; i < nc; i++)
+			for (j = 0; j <= n; j++)
+			{
+				qaws_scalar const* q = ctrl + (size_t)3 * (nc * j + i);
+				grid[(size_t)(n + 1) * i + j].x = q[0], grid[(size_t)(n + 1) * i + j].y = q[1], grid[(size_t)(n + 1) * i + j].z = q[2];
+			}
+		memset(&sd, 0, sizeof sd);
+		sd.u_degree = 3, sd.v_degree = n, sd.control_points = grid, sd.u_point_count = nc, sd.v_point_count = n + 1;
+		sd.u_knots = knots, sd.u_knot_count = nc + 4;
+		st = qaws_surface_create_bspline(out_surface, &sd);
+		qaws_internal_free(grid);
+	}
+done:
+	qaws_internal_free(A), qaws_internal_free(B), qaws_internal_free(rows), qaws_internal_free(ctrl), qaws_internal_free(params);
+	return st;
+}
+
+/* parameters for count lines of m points (stride apart, step between a line's points): chord lengths averaged over the lines */
+static void op_grid_params(qaws_scalar* t, qaws_vec3 const* pts, unsigned int lines, unsigned int m, size_t line_step, size_t point_step)
+{
+	unsigned int l, i;
+	double* acc = (double*)qaws_internal_zalloc(m, sizeof(double));
+	if (acc)
+		for (l = 0; l < lines; l++)
+		{
+			double tot = 0, run = 0;
+			for (i = 1; i < m; i++)
+			{
+				qaws_vec3 const *a = pts + l * line_step + (i - 1) * point_step, *b = a + point_step;
+				tot += sqrt(((double)b->x - a->x) * ((double)b->x - a->x) + ((double)b->y - a->y) * ((double)b->y - a->y) + ((double)b->z - a->z) * ((double)b->z - a->z));
+			}
+			for (i = 1; i < m && tot > 0; i++)
+			{
+				qaws_vec3 const *a = pts + l * line_step + (i - 1) * point_step, *b = a + point_step;
+				run += sqrt(((double)b->x - a->x) * ((double)b->x - a->x) + ((double)b->y - a->y) * ((double)b->y - a->y) + ((double)b->z - a->z) * ((double)b->z - a->z));
+				acc[i] += run / tot;
+			}
+		}
+	for (i = 0; i < m; i++)
+		t[i] = (qaws_scalar)(i == 0 ? 0 : i + 1 == m ? 1 : acc && acc[m - 1] > 0 ? acc[i] / acc[m - 1] : (double)i / (m - 1));
+	qaws_internal_free(acc);
+}
+
+qaws_status qaws_surface_fit_grid(qaws_surface** out_surface, qaws_vec3 const* points, unsigned int u_count, unsigned int v_count,
+	unsigned int u_degree, unsigned int v_degree, unsigned int u_control_count, unsigned int v_control_count)
+{
+	unsigned int nu, nv, i, j;
+	qaws_scalar *tu = NULL, *tv = NULL, *rows = NULL, *c1 = NULL, *cols = NULL, *c2 = NULL, *ku = NULL, *kv = NULL;
+	qaws_vec3* grid = NULL;
+	qaws_status st;
+	if (out_surface)
+		*out_surface = NULL;
+	if (!out_surface || !points || u_degree < 1 || v_degree < 1)
+		return QAWS_STATUS_INVALID_ARGUMENT;
+	nu = u_control_count ? u_control_count : u_count, nv = v_control_count ? v_control_count : v_count;
+	if (u_count < u_degree + 1 || v_count < v_degree + 1 || nu <= u_degree || nv <= v_degree || nu > u_count || nv > v_count)
+		return QAWS_STATUS_INVALID_CONTROL_POINT_COUNT;
+	st = QAWS_STATUS_ALLOCATION_FAILURE;
+	tu = (qaws_scalar*)qaws_internal_malloc(sizeof(qaws_scalar) * u_count);
+	tv = (qaws_scalar*)qaws_internal_malloc(sizeof(qaws_scalar) * v_count);
+	rows = (qaws_scalar*)qaws_internal_malloc(sizeof(qaws_scalar) * 3 * (size_t)u_count * v_count);
+	c1 = (qaws_scalar*)qaws_internal_malloc(sizeof(qaws_scalar) * 3 * (size_t)u_count * nv);
+	cols = (qaws_scalar*)qaws_internal_malloc(sizeof(qaws_scalar) * 3 * (size_t)u_count * nv);
+	c2 = (qaws_scalar*)qaws_internal_malloc(sizeof(qaws_scalar) * 3 * (size_t)nu * nv);
+	ku = (qaws_scalar*)qaws_internal_malloc(sizeof(qaws_scalar) * ((size_t)nu + u_degree + 1));
+	kv = (qaws_scalar*)qaws_internal_malloc(sizeof(qaws_scalar) * ((size_t)nv + v_degree + 1));
+	grid = (qaws_vec3*)qaws_internal_malloc(sizeof(qaws_vec3) * (size_t)nu * nv);
+	if (!tu || !tv || !rows || !c1 || !cols || !c2 || !ku || !kv || !grid)
+		goto done;
+	/* points row-major, v fastest: rows along v at each u */
+	op_grid_params(tu, points, v_count, u_count, 1, v_count);
+	op_grid_params(tv, points, u_count, v_count, v_count, 1);
+	for (i = 0; i < u_count * v_count; i++)
+		rows[3 * (size_t)i] = points[i].x, rows[3 * (size_t)i + 1] = points[i].y, rows[3 * (size_t)i + 2] = points[i].z;
+	/* the tensor least squares in two passes: every row along v, then every column of those control points along u */
+	if ((st = op_fit_rows(c1, kv, rows, u_count, v_count, tv, nv, v_degree)) != QAWS_STATUS_OK)
+		goto done;
+	for (j = 0; j < nv; j++)
+		for (i = 0; i < u_count; i++)
+			memcpy(cols + (size_t)3 * (u_count * j + i), c1 + (size_t)3 * (nv * i + j), 3 * sizeof(qaws_scalar));
+	if ((st = op_fit_rows(c2, ku, cols, nv, u_count, tu, nu, u_degree)) != QAWS_STATUS_OK)
+		goto done;
+	for (i = 0; i < nu; i++)
+		for (j = 0; j < nv; j++)
+		{
+			qaws_scalar const* q = c2 + (size_t)3 * (nu * j + i);
+			grid[(size_t)nv * i + j].x = q[0], grid[(size_t)nv * i + j].y = q[1], grid[(size_t)nv * i + j].z = q[2];
+		}
+	{
+		qaws_surface_bspline_desc sd;
+		memset(&sd, 0, sizeof sd);
+		sd.u_degree = u_degree, sd.v_degree = v_degree, sd.control_points = grid, sd.u_point_count = nu, sd.v_point_count = nv;
+		sd.u_knots = ku, sd.u_knot_count = nu + u_degree + 1, sd.v_knots = kv, sd.v_knot_count = nv + v_degree + 1;
+		st = qaws_surface_create_bspline(out_surface, &sd);
+	}
+done:
+	qaws_internal_free(tu), qaws_internal_free(tv), qaws_internal_free(rows), qaws_internal_free(c1), qaws_internal_free(cols);
+	qaws_internal_free(c2), qaws_internal_free(ku), qaws_internal_free(kv), qaws_internal_free(grid);
 	return st;
 }

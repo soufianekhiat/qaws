@@ -455,6 +455,124 @@ static void test_surface_swept(void)
 	qaws_curve_destroy(profile);
 }
 
+/* a bicubic Bezier patch over [x0, x0 + 3] x [0, 3], heights z(i, j) */
+static qaws_surface* sbt_patch(double x0, double const* z)
+{
+	qaws_vec3 cp[16];
+	qaws_surface_bezier_desc d;
+	qaws_surface* s = NULL;
+	unsigned int i, j;
+	for (i = 0; i < 4; i++)
+		for (j = 0; j < 4; j++)
+			cp[4 * i + j].x = (qaws_scalar)(x0 + i), cp[4 * i + j].y = (qaws_scalar)j, cp[4 * i + j].z = (qaws_scalar)z[4 * i + j];
+	memset(&d, 0, sizeof d);
+	d.u_degree = 3, d.v_degree = 3, d.control_points = cp, d.u_point_count = 4, d.v_point_count = 4;
+	qaws_surface_create_bezier(&s, &d);
+	return s;
+}
+
+static double sbt_len(qaws_vec3 a)
+{
+	return sqrt((double)a.x * a.x + (double)a.y * a.y + (double)a.z * a.z);
+}
+
+/* blend surfaces between two bicubic patches (a's u max edge to b's u min edge): at stations along the edge the blend's
+   position, cross derivative and second cross derivative are the patch's own times s^j (the edges' functions are
+   cubics, so the fit along is exact); the grid fit reproduces a plane and goes through a grid's points */
+static void test_surface_blend_fit(void)
+{
+	double const tol = sizeof(qaws_scalar) == 4 ? 2e-3 : 1e-8;
+	double za[16] = { 0, 0.2, 0.1, 0, 0.3, 0.5, 0.4, 0.2, 0.6, 0.9, 0.8, 0.5, 1.0, 1.2, 1.1, 0.9 };
+	double zb[16] = { -1, -0.8, -0.9, -1.2, -0.7, -0.4, -0.5, -0.9, -0.6, -0.2, -0.3, -0.7, -0.6, -0.1, -0.2, -0.6 };
+	qaws_surface *a = sbt_patch(0, za), *b = sbt_patch(6, zb), *bl = NULL, *g = NULL;
+	qaws_surface_blend_desc d;
+	unsigned int k, i, j;
+	char msg[200];
+	printf("test_surface_blend_fit\n");
+	for (k = 0; k <= 2; k++)
+	{
+		double miss = 0;
+		memset(&d, 0, sizeof d);
+		d.surface_a = a, d.edge_a = QAWS_SURFACE_EDGE_U_MAX, d.continuity_a = k;
+		d.surface_b = b, d.edge_b = QAWS_SURFACE_EDGE_U_MIN, d.continuity_b = k;
+		TEST_ASSERT(qaws_surface_blend(&bl, &d) == QAWS_STATUS_OK, "blend surface created");
+		if (!bl)
+			continue;
+		for (i = 0; i <= 10; i++)
+		{
+			double w = i / 10.0, sa, sb;
+			qaws_surface_eval_result e0, e1, fa, fb;
+			unsigned int f = QAWS_SURFACE_EVAL_POSITION | QAWS_SURFACE_EVAL_DU | QAWS_SURFACE_EVAL_DV | QAWS_SURFACE_EVAL_DUU | QAWS_SURFACE_EVAL_DVV;
+			qaws_surface_evaluate(&e0, bl, (qaws_scalar)w, 0, f);
+			qaws_surface_evaluate(&e1, bl, (qaws_scalar)w, 1, f);
+			qaws_surface_evaluate(&fa, a, 1, (qaws_scalar)w, f);
+			qaws_surface_evaluate(&fb, b, 0, (qaws_scalar)w, f);
+			miss = fmax(miss, fmax(sbt_len((qaws_vec3){ e0.position.x - fa.position.x, e0.position.y - fa.position.y, e0.position.z - fa.position.z }),
+				sbt_len((qaws_vec3){ e1.position.x - fb.position.x, e1.position.y - fb.position.y, e1.position.z - fb.position.z })));
+			if (k >= 1)
+			{
+				sa = sbt_len(e0.dv) / sbt_len(fa.du), sb = sbt_len(e1.dv) / sbt_len(fb.du);
+				miss = fmax(miss, sbt_len((qaws_vec3){ (qaws_scalar)(e0.dv.x - sa * fa.du.x), (qaws_scalar)(e0.dv.y - sa * fa.du.y), (qaws_scalar)(e0.dv.z - sa * fa.du.z) }));
+				miss = fmax(miss, sbt_len((qaws_vec3){ (qaws_scalar)(e1.dv.x - sb * fb.du.x), (qaws_scalar)(e1.dv.y - sb * fb.du.y), (qaws_scalar)(e1.dv.z - sb * fb.du.z) }));
+				if (k >= 2)
+				{
+					miss = fmax(miss, sbt_len((qaws_vec3){ (qaws_scalar)(e0.dvv.x - sa * sa * fa.duu.x), (qaws_scalar)(e0.dvv.y - sa * sa * fa.duu.y), (qaws_scalar)(e0.dvv.z - sa * sa * fa.duu.z) }) / (1 + sbt_len(e0.dvv)));
+					miss = fmax(miss, sbt_len((qaws_vec3){ (qaws_scalar)(e1.dvv.x - sb * sb * fb.duu.x), (qaws_scalar)(e1.dvv.y - sb * sb * fb.duu.y), (qaws_scalar)(e1.dvv.z - sb * sb * fb.duu.z) }) / (1 + sbt_len(e1.dvv)));
+				}
+			}
+		}
+		sprintf(msg, "blend surface G%u: v degree %u, miss %.2e", k, qaws_surface_get_v_degree(bl), miss);
+		printf("  %s\n", msg);
+		TEST_ASSERT(qaws_surface_get_v_degree(bl) == 2 * k + 1 && miss < tol, msg);
+		qaws_surface_destroy(bl);
+		bl = NULL;
+	}
+	/* grid fit: a tilted plane on a uniform 7 x 6 grid with 5 x 4 control points is reproduced */
+	{
+		qaws_vec3 pts[42];
+		double miss = 0;
+		for (i = 0; i < 7; i++)
+			for (j = 0; j < 6; j++)
+				pts[6 * i + j].x = (qaws_scalar)i, pts[6 * i + j].y = (qaws_scalar)j, pts[6 * i + j].z = (qaws_scalar)(0.5 * i - 0.25 * j);
+		TEST_ASSERT(qaws_surface_fit_grid(&g, pts, 7, 6, 3, 3, 5, 4) == QAWS_STATUS_OK, "grid fit created");
+		if (g)
+		{
+			for (i = 0; i <= 8; i++)
+				for (j = 0; j <= 8; j++)
+				{
+					qaws_surface_eval_result e;
+					double u = i / 8.0, v = j / 8.0;
+					qaws_surface_evaluate(&e, g, (qaws_scalar)u, (qaws_scalar)v, QAWS_SURFACE_EVAL_POSITION);
+					miss = fmax(miss, sbt_len((qaws_vec3){ (qaws_scalar)(e.position.x - 6 * u), (qaws_scalar)(e.position.y - 5 * v), (qaws_scalar)(e.position.z - (3 * u - 1.25 * v)) }));
+				}
+			sprintf(msg, "grid fit of a plane, 5 x 4 control points: miss %.2e", miss);
+			printf("  %s\n", msg);
+			TEST_ASSERT(miss < tol, msg);
+			qaws_surface_destroy(g);
+			g = NULL;
+		}
+		/* a bumpy grid interpolated: through every point at its parameters (uniform rows here: x, y uniform, z by row) */
+		for (i = 0; i < 7; i++)
+			for (j = 0; j < 6; j++)
+				pts[6 * i + j].z = (qaws_scalar)(0.3 * sin(1.3 * i) * cos(0.9 * j));
+		TEST_ASSERT(qaws_surface_fit_grid(&g, pts, 7, 6, 3, 3, 0, 0) == QAWS_STATUS_OK, "grid interpolation created");
+		if (g)
+		{
+			qaws_surface_eval_result e;
+			qaws_surface_evaluate(&e, g, 0, 0, QAWS_SURFACE_EVAL_POSITION);
+			miss = sbt_len((qaws_vec3){ e.position.x - pts[0].x, e.position.y - pts[0].y, e.position.z - pts[0].z });
+			qaws_surface_evaluate(&e, g, 1, 1, QAWS_SURFACE_EVAL_POSITION);
+			miss = fmax(miss, sbt_len((qaws_vec3){ e.position.x - pts[41].x, e.position.y - pts[41].y, e.position.z - pts[41].z }));
+			sprintf(msg, "grid interpolation: %u x %u control points, corners miss %.2e", 7u, 6u, miss);
+			printf("  %s\n", msg);
+			TEST_ASSERT(miss < tol, msg);
+			qaws_surface_destroy(g);
+		}
+	}
+	qaws_surface_destroy(a);
+	qaws_surface_destroy(b);
+}
+
 int test_22_surfaces_main(void)
 {
 	g_pass = 0;
@@ -466,6 +584,7 @@ int test_22_surfaces_main(void)
 	test_surface_error_handling();
 	test_surface_ruled();
 	test_surface_swept();
+	test_surface_blend_fit();
 
 	printf("22_surfaces: %d passed, %d failed\n", g_pass, g_fail);
 	return g_fail > 0 ? 1 : 0;
