@@ -714,6 +714,122 @@ cleanup_merge:
 /* ------------------------------------------------------------------ */
 /*  Main                                                               */
 /* ------------------------------------------------------------------ */
+/* ------------------------------------------------------------------ */
+/*  Test: blend and tween curves                                       */
+/* ------------------------------------------------------------------ */
+static qaws_curve* bt_bezier(qaws_scalar const* pts, unsigned int degree)
+{
+	qaws_bezier_desc bd;
+	qaws_curve* c = NULL;
+	memset(&bd, 0, sizeof bd);
+	bd.dimension = QAWS_DIMENSION_2D;
+	bd.degree = degree;
+	bd.control_points = pts;
+	bd.control_point_count = degree + 1;
+	qaws_curve_create_bezier(&c, &bd);
+	return c;
+}
+
+/* the largest relative miss of the blend's derivatives at its end u (0 or 1) against sign^j s^j C^(j)(t), j <= k */
+static double bt_miss(qaws_curve const* blend, qaws_scalar u, qaws_curve const* c, qaws_scalar t, unsigned int k, double sign)
+{
+	qaws_eval_result_2d e, f;
+	qaws_vec2 const *be[4], *ce[4];
+	double s, w = 1, miss = 0;
+	unsigned int j;
+	qaws_curve_evaluate_2d(&e, blend, u, QAWS_EVAL_FLAG_POSITION | QAWS_EVAL_FLAG_D1 | QAWS_EVAL_FLAG_D2 | QAWS_EVAL_FLAG_D3);
+	qaws_curve_evaluate_2d(&f, c, t, QAWS_EVAL_FLAG_POSITION | QAWS_EVAL_FLAG_D1 | QAWS_EVAL_FLAG_D2 | QAWS_EVAL_FLAG_D3);
+	be[0] = &e.position, be[1] = &e.d1, be[2] = &e.d2, be[3] = &e.d3;
+	ce[0] = &f.position, ce[1] = &f.d1, ce[2] = &f.d2, ce[3] = &f.d3;
+	s = sign * sqrt((double)e.d1.x * e.d1.x + (double)e.d1.y * e.d1.y) / sqrt((double)f.d1.x * f.d1.x + (double)f.d1.y * f.d1.y);
+	for (j = 0; j <= k; j++, w *= s)
+	{
+		double dx = (double)be[j]->x - w * ce[j]->x, dy = (double)be[j]->y - w * ce[j]->y;
+		double sc = 1 + sqrt((double)be[j]->x * be[j]->x + (double)be[j]->y * be[j]->y);
+		miss = fmax(miss, sqrt(dx * dx + dy * dy) / sc);
+	}
+	return miss;
+}
+
+static void test_blend_tween(void)
+{
+	double const bt_tol = sizeof(qaws_scalar) == 4 ? 1e-4 : 1e-9;
+	qaws_scalar pa[] = { 0, 0, 1, 1, 2, -1, 3, 0 }, pb[] = { 5, 2, 6, 3, 7, 1, 8, 2 }, pc[] = { 0, 3, 1, 4, 2, 4, 3, 3 };
+	qaws_curve *a = bt_bezier(pa, 3), *b = bt_bezier(pb, 3), *c3 = bt_bezier(pc, 3), *blend = NULL, *tw = NULL;
+	qaws_curve_blend_desc d;
+	unsigned int k;
+	char msg[200];
+	printf("test_blend_tween\n");
+	for (k = 0; k <= 3; k++)
+	{
+		double m0, m1;
+		memset(&d, 0, sizeof d);
+		d.curve_a = a, d.end_a = 1, d.continuity_a = k;
+		d.curve_b = b, d.end_b = 0, d.continuity_b = k, d.bulge_b = (qaws_scalar)1.5;
+		TEST_ASSERT_STATUS(qaws_curve_blend(&blend, &d));
+		if (!blend)
+			continue;
+		m0 = bt_miss(blend, 0, a, 1, k, 1);
+		m1 = bt_miss(blend, 1, b, 0, k, 1);
+		sprintf(msg, "blend G%u: degree %u, derivative misses %.2e, %.2e", k, qaws_curve_get_degree(blend), m0, m1);
+		printf("  %s\n", msg);
+		TEST_ASSERT(qaws_curve_get_degree(blend) == 2 * k + 1 && m0 < bt_tol && m1 < bt_tol, msg);
+		qaws_curve_destroy(blend);
+		blend = NULL;
+	}
+	/* from a's start (going back along a) to b's end (coming back along b), G2 and G1 */
+	memset(&d, 0, sizeof d);
+	d.curve_a = a, d.end_a = 0, d.continuity_a = 2, d.curve_b = b, d.end_b = 1, d.continuity_b = 1;
+	TEST_ASSERT_STATUS(qaws_curve_blend(&blend, &d));
+	if (blend)
+	{
+		double m0 = bt_miss(blend, 0, a, 0, 2, -1), m1 = bt_miss(blend, 1, b, 1, 1, -1);
+		sprintf(msg, "blend start to end, G2 / G1: degree %u, misses %.2e, %.2e", qaws_curve_get_degree(blend), m0, m1);
+		printf("  %s\n", msg);
+		TEST_ASSERT(qaws_curve_get_degree(blend) == 4 && m0 < bt_tol && m1 < bt_tol, msg);
+		qaws_curve_destroy(blend);
+	}
+	/* tween: two cubics by their control points; a cubic and a line by arc length */
+	TEST_ASSERT_STATUS(qaws_curve_tween(&tw, a, c3, (qaws_scalar)0.25, 0));
+	if (tw)
+	{
+		qaws_scalar cp[8];
+		unsigned int n = 0, i;
+		double miss = 0;
+		qaws_curve_get_control_points(cp, &n, tw, 4);
+		for (i = 0; i < 8; i++)
+			miss = fmax(miss, fabs((double)cp[i] - (0.75 * pa[i] + 0.25 * pc[i])));
+		sprintf(msg, "tween of two cubics at 0.25: %u control points, miss %.2e", n, miss);
+		printf("  %s\n", msg);
+		TEST_ASSERT(n == 4 && miss < 1e-6, msg);
+		qaws_curve_destroy(tw);
+		tw = NULL;
+	}
+	{
+		qaws_scalar pl[] = { 0, 2, 3, 2 };
+		qaws_curve* line = bt_bezier(pl, 1);
+		TEST_ASSERT_STATUS(qaws_curve_tween(&tw, a, line, (qaws_scalar)0.5, 0));
+		if (tw)
+		{
+			qaws_range r = qaws_curve_get_parameter_range(tw);
+			qaws_eval_result_2d e0, e1;
+			double miss;
+			qaws_curve_evaluate_2d(&e0, tw, r.min_value, QAWS_EVAL_FLAG_POSITION);
+			qaws_curve_evaluate_2d(&e1, tw, r.max_value, QAWS_EVAL_FLAG_POSITION);
+			miss = fmax(hypot((double)e0.position.x - 0, (double)e0.position.y - 1), hypot((double)e1.position.x - 3, (double)e1.position.y - 1));
+			sprintf(msg, "tween of a cubic and a line at 0.5: ends (%.6f, %.6f), (%.6f, %.6f), miss %.2e", (double)e0.position.x, (double)e0.position.y,
+				(double)e1.position.x, (double)e1.position.y, miss);
+			printf("  %s\n", msg);
+			TEST_ASSERT(miss < 1e-4, msg);
+			qaws_curve_destroy(tw);
+		}
+		qaws_curve_destroy(line);
+	}
+	qaws_curve_destroy(a);
+	qaws_curve_destroy(b);
+	qaws_curve_destroy(c3);
+}
+
 int test_42_curve_operations_main(void)
 {
 	g_pass = 0;
@@ -724,6 +840,7 @@ int test_42_curve_operations_main(void)
 	test_curve_merge();
 	test_fillet_2d();
 	test_chamfer_2d();
+	test_blend_tween();
 
 	/* Visual output */
 	visual_obj_3d_offset();

@@ -184,4 +184,45 @@ qaws_status qaws_curve_chamfer_2d(
 	qaws_curve const* curve,
 	qaws_scalar distance);
 
+/*
+ * Blend curve (Grasshopper Blend Curve, Rhino BlendCrv): a Bezier from an
+ * end of curve a to an end of curve b, G0 to G3 at each by continuity (0
+ * position, 1 tangent, 2 curvature, 3 curvature's rate). Its degree is
+ * continuity_a + continuity_b + 1. At each end its derivatives up to the
+ * continuity are the curve's own under the linear reparameterization by a
+ * speed s, (+-s)^j C^(j) (the sign going on along the curve away from the
+ * join), so the joint is C^k in that reparameterization and G^k exactly.
+ * s makes the blend's speed there bulge * the distance between the ends
+ * (bulge 0 = 1). end_a, end_b: 1 the curve's end, 0 its start. The curves
+ * of one dimension; DEGENERATE_CURVE where a curve stops (zero first
+ * derivative) or the ends coincide; UNSUPPORTED_OPERATION when a curve
+ * gives no third derivative and G3 is asked.
+ */
+typedef struct qaws_curve_blend_desc
+{
+	qaws_curve const* curve_a;
+	int end_a;
+	unsigned int continuity_a;      /* 0 to 3 */
+	qaws_scalar bulge_a;
+	qaws_curve const* curve_b;
+	int end_b;
+	unsigned int continuity_b;
+	qaws_scalar bulge_b;
+} qaws_curve_blend_desc;
+
+qaws_status qaws_curve_blend(qaws_curve** out_curve, qaws_curve_blend_desc const* desc);
+
+/*
+ * Tween curve (Grasshopper Tween Curve, Rhino TweenCurves): the curve
+ * (1 - factor) a + factor b. Two non-rational Beziers of one degree are
+ * matched by parameter, exactly (their control points mixed). Any other
+ * pair is matched by arc length: sample_count points each (0 = 64) at equal
+ * lengths, mixed, and a cubic B-spline of sample_count / 2 control points
+ * fitted to them (shortcut: a fixed count, not refined to a tolerance; add
+ * one if tweens of long wiggly curves come out too smooth). Curves of one
+ * dimension; factor outside [0, 1] extrapolates.
+ */
+qaws_status qaws_curve_tween(qaws_curve** out_curve, qaws_curve const* curve_a, qaws_curve const* curve_b, qaws_scalar factor,
+	unsigned int sample_count);
+
 #endif /* QAWS_OPERATIONS_H */

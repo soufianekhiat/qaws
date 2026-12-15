@@ -14,6 +14,7 @@
 #include "qaws_composite.h"
 #include "qaws_arc.h"
 #include "qaws_surface.h"
+#include "qaws_export.h"
 #include "qaws_platform.h"
 #include "internal/qaws_internal_types.h"
 #include "internal/qaws_internal_basis.h"
@@ -4019,4 +4020,177 @@ cleanup_chamfer:
 	qaws_internal_free(j_angle); qaws_internal_free(j_corner);
 	qaws_internal_free(j_tan_out); qaws_internal_free(j_tan_in); qaws_internal_free(j_d_out); qaws_internal_free(j_d_in); qaws_internal_free(j_active);
 	return status;
+}
+
+
+/* ------------------------------------------------------------------------ */
+/*  Blend and tween curves                                                   */
+/* ------------------------------------------------------------------------ */
+
+/* position and derivatives up to k at t, d components each, into D[j][0..d); 0 when one asked is missing */
+static int op_derivs(double D[4][3], qaws_curve const* c, qaws_scalar t, unsigned int k, unsigned int d)
+{
+	unsigned int f = QAWS_EVAL_FLAG_POSITION | (k >= 1 ? QAWS_EVAL_FLAG_D1 : 0) | (k >= 2 ? QAWS_EVAL_FLAG_D2 : 0) | (k >= 3 ? QAWS_EVAL_FLAG_D3 : 0);
+	unsigned int i;
+	if (d == 2)
+	{
+		qaws_eval_result_2d e;
+		qaws_vec2 const* v[4];
+		if (qaws_curve_evaluate_2d(&e, c, t, f) != QAWS_STATUS_OK || (e.valid_flags & f) != f)
+			return 0;
+		v[0] = &e.position, v[1] = &e.d1, v[2] = &e.d2, v[3] = &e.d3;
+		for (i = 0; i <= k; i++)
+			D[i][0] = (double)v[i]->x, D[i][1] = (double)v[i]->y, D[i][2] = 0;
+	}
+	else
+	{
+		qaws_eval_result_3d e;
+		qaws_vec3 const* v[4];
+		if (qaws_curve_evaluate_3d(&e, c, t, f) != QAWS_STATUS_OK || (e.valid_flags & f) != f)
+			return 0;
+		v[0] = &e.position, v[1] = &e.d1, v[2] = &e.d2, v[3] = &e.d3;
+		for (i = 0; i <= k; i++)
+			D[i][0] = (double)v[i]->x, D[i][1] = (double)v[i]->y, D[i][2] = (double)v[i]->z;
+	}
+	return 1;
+}
+
+qaws_status qaws_curve_blend(qaws_curve** out_curve, qaws_curve_blend_desc const* desc)
+{
+	static double const binom[4][4] = { { 1, 0, 0, 0 }, { 1, 1, 0, 0 }, { 1, 2, 1, 0 }, { 1, 3, 3, 1 } };
+	double A[4][3], B[4][3], P[8][3], dist, sa, sb, la, lb, fa = 1, fb = 1;
+	qaws_scalar cp[8 * 3];
+	qaws_bezier_desc bd;
+	unsigned int d, n, ka, kb, j, i, c;
+	qaws_range ra, rb;
+	if (out_curve)
+		*out_curve = NULL;
+	if (!out_curve || !desc || !desc->curve_a || !desc->curve_b || desc->continuity_a > 3 || desc->continuity_b > 3
+		|| !(desc->bulge_a >= 0) || !(desc->bulge_b >= 0))
+		return QAWS_STATUS_INVALID_ARGUMENT;
+	if (qaws_curve_get_dimension(desc->curve_a) != qaws_curve_get_dimension(desc->curve_b))
+		return QAWS_STATUS_INVALID_DIMENSION;
+	d = qaws_curve_get_dimension(desc->curve_a) == QAWS_DIMENSION_2D ? 2 : 3;
+	ka = desc->continuity_a, kb = desc->continuity_b, n = ka + kb + 1;
+	ra = qaws_curve_get_parameter_range(desc->curve_a), rb = qaws_curve_get_parameter_range(desc->curve_b);
+	if (!op_derivs(A, desc->curve_a, desc->end_a ? ra.max_value : ra.min_value, ka > 0 ? ka : 1, d)
+		|| !op_derivs(B, desc->curve_b, desc->end_b ? rb.max_value : rb.min_value, kb > 0 ? kb : 1, d))
+		return ka == 3 || kb == 3 ? QAWS_STATUS_UNSUPPORTED_OPERATION : QAWS_STATUS_NUMERICAL_FAILURE;
+	dist = sqrt((B[0][0] - A[0][0]) * (B[0][0] - A[0][0]) + (B[0][1] - A[0][1]) * (B[0][1] - A[0][1]) + (B[0][2] - A[0][2]) * (B[0][2] - A[0][2]));
+	la = sqrt(A[1][0] * A[1][0] + A[1][1] * A[1][1] + A[1][2] * A[1][2]);
+	lb = sqrt(B[1][0] * B[1][0] + B[1][1] * B[1][1] + B[1][2] * B[1][2]);
+	if (!(dist > 0) || (ka && !(la > 0)) || (kb && !(lb > 0)))
+		return QAWS_STATUS_DEGENERATE_CURVE;
+	/* the speeds: at a, going on past the curve's end (or back past its start); at b, coming into its start (or its end) */
+	sa = (desc->bulge_a > 0 ? (double)desc->bulge_a : 1) * dist / (la > 0 ? la : 1) * (desc->end_a ? 1 : -1);
+	sb = (desc->bulge_b > 0 ? (double)desc->bulge_b : 1) * dist / (lb > 0 ? lb : 1) * (desc->end_b ? -1 : 1);
+	/* P_j from B^(j)(0) = n!/(n-j)! sum_i (-1)^(j-i) C(j,i) P_i, P_(n-j) from B^(j)(1) = n!/(n-j)! sum_i (-1)^i C(j,i) P_(n-i) */
+	for (j = 0; j <= ka; j++)
+	{
+		double ff = 1;
+		for (i = 0; i < j; i++)
+			ff *= (double)(n - i);
+		for (c = 0; c < 3; c++)
+		{
+			double v = fa * A[j][c] / ff;
+			for (i = 0; i < j; i++)
+				v -= ((j - i) & 1 ? -1 : 1) * binom[j][i] * P[i][c];
+			P[j][c] = v;
+		}
+		fa *= sa;
+	}
+	for (j = 0; j <= kb; j++)
+	{
+		double ff = 1;
+		for (i = 0; i < j; i++)
+			ff *= (double)(n - i);
+		for (c = 0; c < 3; c++)
+		{
+			double v = fb * B[j][c] / ff;
+			for (i = 0; i < j; i++)
+				v -= (i & 1 ? -1 : 1) * binom[j][i] * P[n - i][c];
+			P[n - j][c] = (j & 1 ? -1 : 1) * v;
+		}
+		fb *= sb;
+	}
+	for (j = 0; j <= n; j++)
+		for (c = 0; c < d; c++)
+			cp[d * j + c] = (qaws_scalar)P[j][c];
+	memset(&bd, 0, sizeof bd);
+	bd.dimension = d == 2 ? QAWS_DIMENSION_2D : QAWS_DIMENSION_3D;
+	bd.degree = n, bd.control_points = cp, bd.control_point_count = n + 1;
+	return qaws_curve_create_bezier(out_curve, &bd);
+}
+
+/* m points at equal arc length along c into xy (d per point) */
+static qaws_status op_samples(double* xy, qaws_curve const* c, unsigned int m, unsigned int d)
+{
+	qaws_range r = qaws_curve_get_parameter_range(c);
+	qaws_scalar len = 0;
+	unsigned int i;
+	qaws_status st = qaws_curve_compute_arc_length(&len, c, r.min_value, r.max_value);
+	if (st != QAWS_STATUS_OK)
+		return st;
+	for (i = 0; i < m; i++)
+	{
+		qaws_scalar t = i + 1 == m ? r.max_value : r.min_value;
+		double D[4][3];
+		if (i > 0 && i + 1 < m && qaws_curve_compute_parameter_at_arc_length(&t, c, r.min_value, (qaws_scalar)((double)len * i / (m - 1))) != QAWS_STATUS_OK)
+			return QAWS_STATUS_NUMERICAL_FAILURE;
+		if (!op_derivs(D, c, t, 0, d))
+			return QAWS_STATUS_NUMERICAL_FAILURE;
+		memcpy(xy + (size_t)d * i, D[0], d * sizeof(double));
+	}
+	return QAWS_STATUS_OK;
+}
+
+qaws_status qaws_curve_tween(qaws_curve** out_curve, qaws_curve const* curve_a, qaws_curve const* curve_b, qaws_scalar factor,
+	unsigned int sample_count)
+{
+	unsigned int d, m, i;
+	double f = (double)factor, *xa = NULL, *xb = NULL;
+	qaws_scalar* q = NULL;
+	qaws_status st;
+	if (out_curve)
+		*out_curve = NULL;
+	if (!out_curve || !curve_a || !curve_b || !(factor == factor))
+		return QAWS_STATUS_INVALID_ARGUMENT;
+	if (qaws_curve_get_dimension(curve_a) != qaws_curve_get_dimension(curve_b))
+		return QAWS_STATUS_INVALID_DIMENSION;
+	d = qaws_curve_get_dimension(curve_a) == QAWS_DIMENSION_2D ? 2 : 3;
+	if (qaws_curve_get_kind(curve_a) == QAWS_CURVE_KIND_BEZIER && qaws_curve_get_kind(curve_b) == QAWS_CURVE_KIND_BEZIER
+		&& qaws_curve_get_degree(curve_a) == qaws_curve_get_degree(curve_b) && qaws_curve_get_degree(curve_a) <= 64)
+	{
+		qaws_scalar pa[65 * 3], pb[65 * 3];
+		unsigned int na = 0, nb = 0;
+		qaws_bezier_desc bd;
+		if (qaws_curve_get_control_points(pa, &na, curve_a, 65) != QAWS_STATUS_OK || qaws_curve_get_control_points(pb, &nb, curve_b, 65) != QAWS_STATUS_OK
+			|| na != nb)
+			return QAWS_STATUS_INTERNAL_ERROR;
+		for (i = 0; i < d * na; i++)
+			pa[i] = (qaws_scalar)((1 - f) * (double)pa[i] + f * (double)pb[i]);
+		memset(&bd, 0, sizeof bd);
+		bd.dimension = d == 2 ? QAWS_DIMENSION_2D : QAWS_DIMENSION_3D;
+		bd.degree = na - 1, bd.control_points = pa, bd.control_point_count = na;
+		return qaws_curve_create_bezier(out_curve, &bd);
+	}
+	m = sample_count ? sample_count : 64;
+	if (m < 8)
+		m = 8;
+	st = QAWS_STATUS_ALLOCATION_FAILURE;
+	xa = (double*)qaws_internal_malloc(sizeof(double) * d * (size_t)m);
+	xb = (double*)qaws_internal_malloc(sizeof(double) * d * (size_t)m);
+	q = (qaws_scalar*)qaws_internal_malloc(sizeof(qaws_scalar) * d * (size_t)m);
+	if (xa && xb && q && (st = op_samples(xa, curve_a, m, d)) == QAWS_STATUS_OK && (st = op_samples(xb, curve_b, m, d)) == QAWS_STATUS_OK)
+	{
+		qaws_bspline_fit_desc fd;
+		for (i = 0; i < d * m; i++)
+			q[i] = (qaws_scalar)((1 - f) * xa[i] + f * xb[i]);
+		memset(&fd, 0, sizeof fd);
+		fd.dimension = d == 2 ? QAWS_DIMENSION_2D : QAWS_DIMENSION_3D;
+		fd.data_points = q, fd.data_point_count = m, fd.degree = 3, fd.control_point_count = m / 2;
+		st = qaws_curve_fit_bspline(out_curve, &fd);
+	}
+	qaws_internal_free(xa), qaws_internal_free(xb), qaws_internal_free(q);
+	return st;
 }
