@@ -4122,3 +4122,216 @@ qaws_status qaws_skeleton_offset(qaws_clip_result** out, qaws_skeleton const* s,
 	qaws_internal_free(curves); qaws_internal_free(lp); qaws_internal_free(cv); qaws_internal_free(paths);
 	return st;
 }
+
+
+/* ------------------------------------------------------------------------ */
+/*  Roofs                                                                    */
+/* ------------------------------------------------------------------------ */
+
+typedef struct sk_roof_build
+{
+	qaws_roof* r;
+	unsigned int vcap, fcap, icap, nn;
+	unsigned long long* cut_key;    /* per cut vertex (after 2 nn): its node pair */
+	unsigned int ncut, cutcap;
+	double slope, ht;
+} sk_roof_build;
+
+static int sk_roof_grow(void** p, unsigned int* cap, size_t need, size_t size)
+{
+	void* q;
+	unsigned int c;
+	if (need <= *cap)
+		return 1;
+	c = qaws_internal_grow(*cap, need, 64);
+	q = c ? qaws_internal_realloc(*p, qaws_internal_mul2(size, c)) : NULL;
+	if (!q)
+		return 0;
+	*p = q, *cap = c;
+	return 1;
+}
+
+/* the vertex where the face edge between nodes a and b (times ta, tb) crosses the cut: one per node pair, its point
+   from the pair in index order (both faces the same bits); NONE on failure */
+static unsigned int sk_roof_cut(sk_roof_build* b, qaws_skeleton const* sk, unsigned int a, unsigned int c)
+{
+	unsigned long long key = a < c ? (unsigned long long)a << 32 | c : (unsigned long long)c << 32 | a;
+	unsigned int i, lo = a < c ? a : c, hi = a < c ? c : a, v;
+	qaws_skeleton_node n0, n1;
+	double s;
+	/* shortcut: a linear search of the cuts made, a sorted index if roofs grow to many thousand cuts */
+	for (i = 0; i < b->ncut; i++)
+		if (b->cut_key[i] == key)
+			return 2 * b->nn + i;
+	if (!sk_roof_grow((void**)&b->cut_key, &b->cutcap, (size_t)b->ncut + 1, sizeof *b->cut_key)
+		|| !sk_roof_grow((void**)&b->r->positions, &b->vcap, 3 * ((size_t)2 * b->nn + b->ncut + 1), sizeof(qaws_scalar)))
+		return 0xFFFFFFFFu;
+	qaws_skeleton_get_node(&n0, sk, lo);
+	qaws_skeleton_get_node(&n1, sk, hi);
+	s = ((double)b->ht - (double)n0.time) / ((double)n1.time - (double)n0.time);
+	v = 2 * b->nn + b->ncut;
+	b->r->positions[3 * (size_t)v] = (qaws_scalar)((double)n0.position.x + s * ((double)n1.position.x - (double)n0.position.x));
+	b->r->positions[3 * (size_t)v + 1] = (qaws_scalar)((double)n0.position.y + s * ((double)n1.position.y - (double)n0.position.y));
+	b->r->positions[3 * (size_t)v + 2] = (qaws_scalar)(b->slope * b->ht);
+	b->cut_key[b->ncut++] = key;
+	return v;
+}
+
+static int sk_roof_face(sk_roof_build* b, unsigned int* vs, unsigned int n, unsigned int edge, int flat)
+{
+	unsigned int m = 0, i;
+	qaws_roof* r = b->r;
+	/* consecutive repeats dropped, the last when it is the first */
+	for (i = 0; i < n; i++)
+		if (!m || vs[i] != vs[m - 1])
+			vs[m++] = vs[i];
+	while (m > 1 && vs[m - 1] == vs[0])
+		m--;
+	if (m < 3)
+		return 1;
+	if (!sk_roof_grow((void**)&r->face_sizes, &b->fcap, (size_t)r->face_count + 1, sizeof(unsigned int))
+		|| !sk_roof_grow((void**)&r->face_vertices, &b->icap, (size_t)r->vertex_count + m, sizeof(unsigned int)))
+		return 0;
+	{
+		unsigned int c2 = b->fcap;   /* (face_edges and face_flat share face_sizes' capacity) */
+		unsigned int* fe = (unsigned int*)qaws_internal_realloc(r->face_edges, qaws_internal_mul2(sizeof(unsigned int), c2));
+		int* ff;
+		if (!fe)
+			return 0;
+		r->face_edges = fe;
+		ff = (int*)qaws_internal_realloc(r->face_flat, qaws_internal_mul2(sizeof(int), c2));
+		if (!ff)
+			return 0;
+		r->face_flat = ff;
+	}
+	memcpy(r->face_vertices + r->vertex_count, vs, sizeof(unsigned int) * m);
+	r->vertex_count += m;   /* (the index count while building; the vertex count set at the end) */
+	r->face_edges[r->face_count] = edge, r->face_flat[r->face_count] = flat;
+	r->face_sizes[r->face_count++] = m;
+	return 1;
+}
+
+void qaws_roof_destroy(qaws_roof* roof)
+{
+	if (!roof)
+		return;
+	qaws_internal_free(roof->positions);
+	qaws_internal_free(roof->face_vertices);
+	qaws_internal_free(roof->face_sizes);
+	qaws_internal_free(roof->face_edges);
+	qaws_internal_free(roof->face_flat);
+	qaws_internal_free(roof);
+}
+
+qaws_status qaws_roof_create(qaws_roof** out_roof, qaws_roof_desc const* desc)
+{
+	qaws_skeleton_desc sd;
+	qaws_skeleton* sk = NULL;
+	sk_roof_build b;
+	unsigned int i, k, nf, *lo = NULL, *up = NULL, *map = NULL, nidx;
+	qaws_status st;
+	if (out_roof)
+		*out_roof = NULL;
+	if (!out_roof || !desc || !(desc->slope >= 0) || !(desc->height_limit >= 0))
+		return QAWS_STATUS_INVALID_ARGUMENT;
+	memset(&sd, 0, sizeof sd);
+	sd.paths = desc->paths, sd.path_count = desc->path_count, sd.fill_rule = desc->fill_rule;
+	sd.weight_fn = desc->weight_fn, sd.weight_user = desc->weight_user, sd.tolerance = desc->tolerance;
+	if ((st = qaws_skeleton_create(&sk, &sd)) != QAWS_STATUS_OK)
+		return st;
+	memset(&b, 0, sizeof b);
+	st = QAWS_STATUS_ALLOCATION_FAILURE;
+	b.r = (qaws_roof*)qaws_internal_zalloc(1, sizeof(qaws_roof));
+	if (!b.r)
+		goto done;
+	b.nn = qaws_skeleton_get_node_count(sk);
+	b.slope = desc->slope > 0 ? (double)desc->slope : 1.0;
+	b.ht = desc->height_limit > 0 ? (double)desc->height_limit / b.slope : HUGE_VAL;
+	nf = qaws_skeleton_get_face_count(sk);
+	/* the nodes (lifted) and their copies on the flat top */
+	if (!sk_roof_grow((void**)&b.r->positions, &b.vcap, 3 * (2 * (size_t)b.nn + 1), sizeof(qaws_scalar)))
+		goto done;
+	for (i = 0; i < b.nn; i++)
+	{
+		qaws_skeleton_node nd;
+		qaws_skeleton_get_node(&nd, sk, i);
+		b.r->positions[3 * (size_t)i] = b.r->positions[3 * ((size_t)b.nn + i)] = nd.position.x;
+		b.r->positions[3 * (size_t)i + 1] = b.r->positions[3 * ((size_t)b.nn + i) + 1] = nd.position.y;
+		b.r->positions[3 * (size_t)i + 2] = (qaws_scalar)(b.slope * (double)nd.time);
+		b.r->positions[3 * ((size_t)b.nn + i) + 2] = (qaws_scalar)(b.slope * fmin((double)nd.time, b.ht));
+	}
+	for (i = 0; i < nf; i++)
+	{
+		qaws_skeleton_face f;
+		unsigned int nl = 0, nu = 0;
+		qaws_skeleton_get_face(&f, sk, i);
+		if (f.circle || !f.edge || qaws_curve_get_kind(f.edge) == QAWS_CURVE_KIND_ARC)
+		{
+			st = QAWS_STATUS_UNSUPPORTED_OPERATION;
+			goto done;
+		}
+		qaws_internal_free(lo), qaws_internal_free(up);
+		lo = (unsigned int*)qaws_internal_malloc(sizeof(unsigned int) * (2 * (size_t)f.node_count + 1));
+		up = (unsigned int*)qaws_internal_malloc(sizeof(unsigned int) * (2 * (size_t)f.node_count + 1));
+		if (!lo || !up)
+			goto done;
+		/* Sutherland-Hodgman against time <= ht (lower, sloped) and >= ht (upper, flat) */
+		for (k = 0; k < f.node_count; k++)
+		{
+			unsigned int a = f.nodes[k], c = f.nodes[(k + 1) % f.node_count];
+			qaws_skeleton_node na, nc;
+			double ta, tc;
+			qaws_skeleton_get_node(&na, sk, a);
+			qaws_skeleton_get_node(&nc, sk, c);
+			ta = (double)na.time, tc = (double)nc.time;
+			if (ta <= b.ht)
+				lo[nl++] = a;
+			if (ta >= b.ht)
+				up[nu++] = ta == b.ht ? a : b.nn + a;
+			if ((ta < b.ht && tc > b.ht) || (ta > b.ht && tc < b.ht))
+			{
+				unsigned int v = sk_roof_cut(&b, sk, a, c);
+				if (v == 0xFFFFFFFFu)
+					goto done;
+				lo[nl++] = v, up[nu++] = v;
+			}
+		}
+		if (!sk_roof_face(&b, lo, nl, i, 0) || !sk_roof_face(&b, up, nu, i, 1))
+			goto done;
+	}
+	/* the vertices the faces use, in order of first use */
+	nidx = b.r->vertex_count;
+	map = (unsigned int*)qaws_internal_malloc(sizeof(unsigned int) * (2 * (size_t)b.nn + b.ncut + 1));
+	if (!map)
+		goto done;
+	for (i = 0; i < 2 * b.nn + b.ncut; i++)
+		map[i] = 0xFFFFFFFFu;
+	b.r->vertex_count = 0;
+	for (i = 0; i < nidx; i++)
+	{
+		unsigned int v = b.r->face_vertices[i];
+		if (map[v] == 0xFFFFFFFFu)
+		{
+			map[v] = b.r->vertex_count;
+			b.r->vertex_count++;
+		}
+		b.r->face_vertices[i] = map[v];
+	}
+	{
+		qaws_scalar* np = (qaws_scalar*)qaws_internal_malloc(qaws_internal_mul3(sizeof(qaws_scalar), 3, (size_t)b.r->vertex_count + 1));
+		if (!np)
+			goto done;
+		for (i = 0; i < 2 * b.nn + b.ncut; i++)
+			if (map[i] != 0xFFFFFFFFu)
+				memcpy(np + 3 * (size_t)map[i], b.r->positions + 3 * (size_t)i, 3 * sizeof(qaws_scalar));
+		qaws_internal_free(b.r->positions);
+		b.r->positions = np;
+	}
+	*out_roof = b.r, b.r = NULL;
+	st = QAWS_STATUS_OK;
+done:
+	qaws_roof_destroy(b.r);
+	qaws_internal_free(b.cut_key), qaws_internal_free(lo), qaws_internal_free(up), qaws_internal_free(map);
+	qaws_skeleton_destroy(sk);
+	return st;
+}

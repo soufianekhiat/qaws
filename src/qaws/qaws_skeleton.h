@@ -167,4 +167,44 @@ qaws_scalar qaws_skeleton_get_max_time(qaws_skeleton const* skeleton);
 qaws_status qaws_skeleton_offset(qaws_clip_result** out_result, qaws_skeleton const* skeleton, qaws_scalar time,
 	qaws_progress const* progress);
 
+/*
+ * Roofs (hip roofs over a footprint, Blender's and Houdini's roof tools,
+ * PolyExpand2D's sloped surface): the region's straight skeleton lifted,
+ * each point at height slope * the time the boundary sweeps it, so every
+ * edge's face is a roof plane rising at slope / its weight. height_limit > 0
+ * cuts the roof there: each face's part below kept sloped, its part above
+ * laid flat at the limit (the flat top as one piece per face, coplanar).
+ * The faces are planar polygons, counter-clockwise seen from above; lines
+ * only (UNSUPPORTED_OPERATION for a region with arcs or free-form curves).
+ * shortcut: no gables (an edge of weight 0 stays a wall, the skeleton
+ * needs weights > 0), add the zero-weight event if gables are wanted;
+ * a face the cut leaves in two pieces comes out as one polygon joined
+ * along the cut.
+ */
+typedef struct qaws_roof_desc
+{
+	qaws_path_2d const* paths;      /* closed paths, lines (polylines, degree 1 curves) */
+	unsigned int path_count;
+	qaws_fill_rule fill_rule;
+	qaws_skeleton_weight_fn weight_fn;   /* optional: NULL = every weight 1 */
+	void* weight_user;
+	qaws_scalar slope;              /* rise per run for weight 1; 0 = 1 (45 degrees) */
+	qaws_scalar height_limit;       /* 0 = none */
+	qaws_scalar tolerance;          /* the skeleton's (0 = its default) */
+} qaws_roof_desc;
+
+typedef struct qaws_roof
+{
+	qaws_scalar* positions;         /* 3 per vertex (x, y, height) */
+	unsigned int vertex_count;
+	unsigned int* face_vertices;    /* each face's vertices in turn */
+	unsigned int* face_sizes;
+	unsigned int* face_edges;       /* per face the skeleton face (input edge) it comes from */
+	int* face_flat;                 /* per face 1 on the flat top */
+	unsigned int face_count;
+} qaws_roof;
+
+qaws_status qaws_roof_create(qaws_roof** out_roof, qaws_roof_desc const* desc);
+void qaws_roof_destroy(qaws_roof* roof);
+
 #endif /* QAWS_SKELETON_H */

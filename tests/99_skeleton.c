@@ -1205,6 +1205,92 @@ static void test_random_curved(void)
 	if (g_verbose_skt) printf("    %s\n", msg);
 }
 
+/* a polygon face's area in 3D (Newell) and how far its corners are off its plane */
+static void skt_roof_face_area(double* area, double* off, qaws_scalar const* x, unsigned int const* f, unsigned int n)
+{
+	double nv[3] = { 0, 0, 0 }, l, d0;
+	unsigned int i;
+	for (i = 0; i < n; i++)
+	{
+		qaws_scalar const *p = x + 3 * f[i], *q = x + 3 * f[(i + 1) % n];
+		nv[0] += ((double)p[1] - q[1]) * ((double)p[2] + q[2]);
+		nv[1] += ((double)p[2] - q[2]) * ((double)p[0] + q[0]);
+		nv[2] += ((double)p[0] - q[0]) * ((double)p[1] + q[1]);
+	}
+	l = sqrt(nv[0] * nv[0] + nv[1] * nv[1] + nv[2] * nv[2]);
+	*area = 0.5 * l;
+	d0 = (nv[0] * x[3 * f[0]] + nv[1] * x[3 * f[0] + 1] + nv[2] * x[3 * f[0] + 2]) / l;
+	for (i = 0, *off = 0; i < n; i++)
+		*off = fmax(*off, fabs((nv[0] * x[3 * f[i]] + nv[1] * x[3 * f[i] + 1] + nv[2] * x[3 * f[i] + 2]) / l - d0));
+}
+
+/* roofs: a 4 x 2 rectangle's hip roof (4 planar faces, top 1, area 8 sqrt 2); cut at 0.5: a flat top of area 3 at 0.5,
+   the slopes' area 5 sqrt 2; an arc refused */
+static void test_roof(void)
+{
+	qaws_scalar rect[] = { 0, 0, 4, 0, 4, 2, 0, 2 };
+	qaws_curve* c = NULL;
+	qaws_curve const* c0;
+	qaws_path_2d p;
+	qaws_roof_desc d;
+	qaws_roof* r = NULL;
+	qaws_status st;
+	unsigned int pass, i, at;
+	char msg[240];
+	qaws_curve_create_polyline_2d(&c, rect, 4, 1);
+	c0 = c;
+	p.curves = &c0, p.curve_count = 1, p.closed = 1;
+	for (pass = 0; pass < 2; pass++)
+	{
+		double sloped = 0, flat = 0, off = 0, top = 0, a, o;
+		unsigned int nflat = 0;
+		memset(&d, 0, sizeof d);
+		d.paths = &p, d.path_count = 1, d.fill_rule = QAWS_FILL_NON_ZERO;
+		d.height_limit = pass ? (qaws_scalar)0.5 : 0;
+		st = qaws_roof_create(&r, &d);
+		if (st != QAWS_STATUS_OK)
+		{
+			TEST_ASSERT(0, "roof created");
+			continue;
+		}
+		for (i = 0, at = 0; i < r->face_count; at += r->face_sizes[i++])
+		{
+			skt_roof_face_area(&a, &o, r->positions, r->face_vertices + at, r->face_sizes[i]);
+			off = fmax(off, o);
+			if (r->face_flat[i])
+				flat += a, nflat++;
+			else
+				sloped += a;
+		}
+		for (i = 0; i < r->vertex_count; i++)
+			top = fmax(top, (double)r->positions[3 * i + 2]);
+		sprintf(msg, "roof over a 4 x 2 rectangle%s: %u faces (%u flat), top %.9f, sloped area %.9f, flat %.9f, off plane %.1e", pass ? " cut at 0.5" : "",
+			r->face_count, nflat, top, sloped, flat, off);
+		printf("  %s\n", msg);
+		if (!pass)
+			TEST_ASSERT(r->face_count == 4 && nflat == 0 && fabs(top - 1) < 1e-5 && fabs(sloped - 8 * sqrt(2.0)) < 1e-4 && off < 1e-5, msg);
+		else
+			TEST_ASSERT(r->face_count == 8 && nflat == 4 && fabs(top - 0.5) < 1e-5 && fabs(sloped - 5 * sqrt(2.0)) < 1e-4 && fabs(flat - 3) < 1e-4 && off < 1e-5, msg);
+		qaws_roof_destroy(r);
+		r = NULL;
+	}
+	qaws_curve_destroy(c);
+	{
+		qaws_arc_segment seg;
+		qaws_arc_desc ad;
+		memset(&seg, 0, sizeof seg);
+		seg.radius = 1, seg.angle_start = 0, seg.angle_end = (qaws_scalar)6.283185307179586;
+		memset(&ad, 0, sizeof ad);
+		ad.dimension = QAWS_DIMENSION_2D, ad.segments = &seg, ad.segment_count = 1;
+		qaws_curve_create_arc(&c, &ad);
+		c0 = c;
+		memset(&d, 0, sizeof d);
+		d.paths = &p, d.path_count = 1, d.fill_rule = QAWS_FILL_NON_ZERO;
+		TEST_ASSERT(qaws_roof_create(&r, &d) == QAWS_STATUS_UNSUPPORTED_OPERATION, "roof over a circle refused");
+		qaws_curve_destroy(c);
+	}
+}
+
 int test_99_skeleton_main(void)
 {
 	g_pass = 0;
@@ -1217,6 +1303,7 @@ int test_99_skeleton_main(void)
 	test_curved();
 	test_freeform();
 	test_random_curved();
+	test_roof();
 	printf("  Results: %d passed, %d failed\n", g_pass, g_fail);
 	return g_fail;
 }
