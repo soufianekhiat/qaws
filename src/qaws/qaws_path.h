@@ -156,6 +156,29 @@ qaws_status qaws_region_locate_points_2d(
 	unsigned int point_count,
 	qaws_batch_executor const* executor);
 
+/* The isovist of a point (Grasshopper's IsoVist): the part of a region seen
+   from a point inside it, a star-shaped polygon. Its corners, counter-clockwise
+   from the direction -x (angle -pi), are the walls' ends in sight and where a
+   ray past an end meets the wall behind it, each the exact meet of that ray
+   with the line of the wall's chord; the walls are the paths flattened within
+   `flatness` (0: 1e-4 of the paths' extent). out_count is the corner count;
+   BUFFER_TOO_SMALL (out_count set, points up to capacity written) when
+   capacity is short. INVALID_ARGUMENT for a point not inside the region by
+   the fill rule (on a boundary included) or walls that do not close round it.
+   shortcut: every wall tried per ray (quadratic in the walls), a grid of the
+   walls if large regions show up. */
+qaws_status qaws_region_compute_visibility_2d(qaws_vec2* out_points, unsigned int* out_count, unsigned int capacity, qaws_path_2d const* paths,
+	unsigned int path_count, qaws_fill_rule fill_rule, qaws_vec2 point, qaws_scalar flatness);
+
+/* Rays from an origin against the paths as walls (Grasshopper's IsoVist Ray):
+   per direction (nonzero; not unit needed) the distance to the nearest wall
+   (the paths flattened within `flatness`, 0: 1e-4 of their extent) and the
+   hit point; none within max_distance (0: no limit) gives max_distance (or
+   infinity and the origin as hit when 0). out_hits or out_distances may be
+   NULL, not both. */
+qaws_status qaws_region_cast_rays_2d(qaws_vec2* out_hits, qaws_scalar* out_distances, qaws_path_2d const* paths, unsigned int path_count,
+	qaws_vec2 origin, qaws_vec2 const* directions, unsigned int count, qaws_scalar max_distance, qaws_scalar flatness);
+
 /* ------------------------------------------------------------------------ */
 /*  Polylines (Clipper2's path utilities on point arrays)                   */
 /* ------------------------------------------------------------------------ */

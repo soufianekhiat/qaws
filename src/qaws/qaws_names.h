@@ -860,6 +860,8 @@
 #define qaws_region_destroy_2d QAWS_SFX(qaws_region_destroy_2d)
 #define qaws_region_locate_point_2d QAWS_SFX(qaws_region_locate_point_2d)
 #define qaws_region_locate_points_2d QAWS_SFX(qaws_region_locate_points_2d)
+#define qaws_region_compute_visibility_2d QAWS_SFX(qaws_region_compute_visibility_2d)
+#define qaws_region_cast_rays_2d QAWS_SFX(qaws_region_cast_rays_2d)
 #define qaws_region_sampler QAWS_SFX(qaws_region_sampler)
 #define qaws_region_sampler_area_left QAWS_SFX(qaws_region_sampler_area_left)
 #define qaws_region_sampler_contains QAWS_SFX(qaws_region_sampler_contains)

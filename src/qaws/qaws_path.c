@@ -1066,6 +1066,190 @@ qaws_status qaws_region_locate_point_2d(qaws_point_location* out_location, qaws_
 	return QAWS_STATUS_OK;
 }
 
+/* ------------------------------------------------------------------------ */
+/*  Visibility (isovists)                                                    */
+/* ------------------------------------------------------------------------ */
+
+/* the walls: every path's flattening (flatness 0: 1e-4 of the paths' extent) */
+static qaws_status pt_walls(pt_segs* q, qaws_path_2d const* paths, unsigned int path_count, qaws_scalar flatness)
+{
+	double lo[2] = { 1e300, 1e300 }, hi[2] = { -1e300, -1e300 }, ext;
+	unsigned int i;
+	memset(q, 0, sizeof *q);
+	for (i = 0; i < path_count; i++)
+	{
+		qaws_vec2 a, b;
+		if (!pt_check_path(&paths[i]))
+			return QAWS_STATUS_INVALID_ARGUMENT;
+		if (paths[i].curve_count && qaws_path_compute_bounds_2d(&a, &b, &paths[i]) == QAWS_STATUS_OK)
+		{
+			lo[0] = fmin(lo[0], (double)a.x), lo[1] = fmin(lo[1], (double)a.y);
+			hi[0] = fmax(hi[0], (double)b.x), hi[1] = fmax(hi[1], (double)b.y);
+		}
+	}
+	ext = hi[0] >= lo[0] ? hypot(hi[0] - lo[0], hi[1] - lo[1]) : 1.0;
+	if (!(ext > 0))
+		ext = 1.0;
+	if (!(flatness >= 0))
+		return QAWS_STATUS_INVALID_ARGUMENT;
+	return pt_flatten(paths, path_count, flatness > 0 ? (double)flatness : 1e-4 * ext, q);
+}
+
+/* the nearest wall a ray from o along d meets past o: its index (none: 0xFFFFFFFF) and distance (in d's lengths) */
+static unsigned int pt_ray_hit(pt_segs const* q, double const* o, double const* d, double* out_t)
+{
+	unsigned int i, best = 0xFFFFFFFFu;
+	double bt = HUGE_VAL;
+	for (i = 0; i < q->n; i++)
+	{
+		double const *a = q->s[i].p0, *b = q->s[i].p1;
+		double e[2] = { b[0] - a[0], b[1] - a[1] }, w[2] = { a[0] - o[0], a[1] - o[1] };
+		double den = d[0] * e[1] - d[1] * e[0], t, u;
+		if (den == 0)
+			continue;
+		t = (w[0] * e[1] - w[1] * e[0]) / den;
+		u = (w[0] * d[1] - w[1] * d[0]) / den;
+		if (t > 0 && u >= 0 && u <= 1 && t < bt)
+			bt = t, best = i;
+	}
+	*out_t = bt;
+	return best;
+}
+
+typedef struct pt_dir
+{
+	double a, x, y;   /* angle, direction (not unit) */
+} pt_dir;
+
+static int pt_cmp_dir(void const* p, void const* q)
+{
+	double a = ((pt_dir const*)p)->a, b = ((pt_dir const*)q)->a;
+	return a < b ? -1 : a > b;
+}
+
+qaws_status qaws_region_compute_visibility_2d(qaws_vec2* out_points, unsigned int* out_count, unsigned int capacity, qaws_path_2d const* paths,
+	unsigned int path_count, qaws_fill_rule fill_rule, qaws_vec2 point, qaws_scalar flatness)
+{
+	qaws_region_2d* reg = NULL;
+	pt_segs q;
+	pt_dir* dir = NULL;
+	unsigned int* gap = NULL;
+	unsigned int i, m = 0, nout = 0;
+	double o[2], first[2] = { 0, 0 }, last[2] = { 0, 0 };
+	qaws_status st;
+	memset(&q, 0, sizeof q);
+	if (!out_count || (!out_points && capacity) || (!paths && path_count))
+		return QAWS_STATUS_INVALID_ARGUMENT;
+	*out_count = 0;
+	o[0] = (double)point.x, o[1] = (double)point.y;
+	if ((st = qaws_region_create_2d(&reg, paths, path_count, fill_rule, 0)) != QAWS_STATUS_OK)
+		return st;
+	if (pt_locate(reg, point) != QAWS_POINT_INSIDE)
+	{
+		qaws_region_destroy_2d(reg);
+		return QAWS_STATUS_INVALID_ARGUMENT;
+	}
+	qaws_region_destroy_2d(reg);
+	if ((st = pt_walls(&q, paths, path_count, flatness)) != QAWS_STATUS_OK)
+		goto done;
+	st = QAWS_STATUS_ALLOCATION_FAILURE;
+	/* every wall end's direction from the point, sorted by angle, one per direction */
+	dir = (pt_dir*)qaws_internal_malloc(qaws_internal_mul2(2 * sizeof(pt_dir), (size_t)q.n + 1));
+	gap = (unsigned int*)qaws_internal_malloc(qaws_internal_mul2(2 * sizeof(unsigned int), (size_t)q.n + 1));
+	if (!dir || !gap)
+		goto done;
+	for (i = 0; i < 2 * q.n; i++)
+	{
+		double const* p = i & 1 ? q.s[i / 2].p1 : q.s[i / 2].p0;
+		dir[i].x = p[0] - o[0], dir[i].y = p[1] - o[1], dir[i].a = atan2(dir[i].y, dir[i].x);
+	}
+	qsort(dir, 2 * (size_t)q.n, sizeof *dir, pt_cmp_dir);
+	for (i = 0; i < 2 * q.n; i++)
+		if (!m || !(dir[i].x * dir[m - 1].y - dir[i].y * dir[m - 1].x == 0 && dir[i].x * dir[m - 1].x + dir[i].y * dir[m - 1].y > 0))
+			dir[m++] = dir[i];
+	if (m < 2 || (dir[m - 1].x * dir[0].y - dir[m - 1].y * dir[0].x == 0 && dir[m - 1].x * dir[0].x + dir[m - 1].y * dir[0].y > 0 && --m < 2))
+	{
+		st = QAWS_STATUS_INVALID_ARGUMENT;
+		goto done;
+	}
+	/* per gap between two neighbouring directions the wall seen along its middle (no wall end on that ray) */
+	for (i = 0; i < m; i++)
+	{
+		double a0 = dir[i].a, a1 = i + 1 < m ? dir[i + 1].a : dir[0].a + 6.283185307179586, d[2], t;
+		d[0] = cos(0.5 * (a0 + a1)), d[1] = sin(0.5 * (a0 + a1));
+		gap[i] = pt_ray_hit(&q, o, d, &t);
+		if (gap[i] == 0xFFFFFFFFu)
+		{
+			st = QAWS_STATUS_INVALID_ARGUMENT;   /* (a way out: the walls do not close round the point) */
+			goto done;
+		}
+	}
+	/* per direction where it meets the line of the wall before and of the wall after (one point when they agree; the
+	   last dropped when it is the first) */
+	for (i = 0; i < m; i++)
+	{
+		unsigned int k, wl[2] = { gap[i ? i - 1 : m - 1], gap[i] };
+		for (k = 0; k < 2; k++)
+		{
+			double const *a = q.s[wl[k]].p0, *b = q.s[wl[k]].p1;
+			double e[2] = { b[0] - a[0], b[1] - a[1] }, w[2] = { a[0] - o[0], a[1] - o[1] }, den = dir[i].x * e[1] - dir[i].y * e[0], t, px, py;
+			t = den != 0 ? (w[0] * e[1] - w[1] * e[0]) / den : 1;   /* (a wall along the ray: its end there) */
+			px = o[0] + t * dir[i].x, py = o[1] + t * dir[i].y;
+			if (nout && px == last[0] && py == last[1])
+				continue;
+			if (!nout)
+				first[0] = px, first[1] = py;
+			last[0] = px, last[1] = py;
+			if (nout < capacity)
+				out_points[nout].x = (qaws_scalar)px, out_points[nout].y = (qaws_scalar)py;
+			nout++;
+		}
+	}
+	if (nout > 1 && last[0] == first[0] && last[1] == first[1])
+		nout--;
+	*out_count = nout;
+	st = nout > capacity ? QAWS_STATUS_BUFFER_TOO_SMALL : QAWS_STATUS_OK;
+done:
+	qaws_internal_free(q.s);
+	qaws_internal_free(dir);
+	qaws_internal_free(gap);
+	return st;
+}
+
+qaws_status qaws_region_cast_rays_2d(qaws_vec2* out_hits, qaws_scalar* out_distances, qaws_path_2d const* paths, unsigned int path_count,
+	qaws_vec2 origin, qaws_vec2 const* directions, unsigned int count, qaws_scalar max_distance, qaws_scalar flatness)
+{
+	pt_segs q;
+	unsigned int i;
+	double o[2];
+	qaws_status st;
+	if ((!out_hits && !out_distances) || (!directions && count) || (!paths && path_count) || !(max_distance >= 0))
+		return QAWS_STATUS_INVALID_ARGUMENT;
+	for (i = 0; i < count; i++)
+		if (!(directions[i].x != 0 || directions[i].y != 0) || !(directions[i].x - directions[i].x == 0 && directions[i].y - directions[i].y == 0))
+			return QAWS_STATUS_INVALID_ARGUMENT;
+	if ((st = pt_walls(&q, paths, path_count, flatness)) != QAWS_STATUS_OK)
+	{
+		qaws_internal_free(q.s);
+		return st;
+	}
+	o[0] = (double)origin.x, o[1] = (double)origin.y;
+	for (i = 0; i < count; i++)
+	{
+		double l = hypot((double)directions[i].x, (double)directions[i].y), d[2], t;
+		d[0] = (double)directions[i].x / l, d[1] = (double)directions[i].y / l;
+		pt_ray_hit(&q, o, d, &t);
+		if (max_distance > 0 && !(t <= (double)max_distance))
+			t = (double)max_distance;
+		if (out_distances)
+			out_distances[i] = (qaws_scalar)t;
+		if (out_hits)
+			out_hits[i].x = (qaws_scalar)(o[0] + (t < HUGE_VAL ? t * d[0] : 0)), out_hits[i].y = (qaws_scalar)(o[1] + (t < HUGE_VAL ? t * d[1] : 0));
+	}
+	qaws_internal_free(q.s);
+	return QAWS_STATUS_OK;
+}
+
 qaws_status qaws_path_compute_winding_2d(int* out_winding, qaws_path_2d const* path, qaws_vec2 point)
 {
 	qaws_point_location loc;

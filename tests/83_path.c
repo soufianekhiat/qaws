@@ -10,6 +10,8 @@
  *   - transforms: arcs under similarities stay arcs, under a shear become
  *     NURBS, every point mapped
  *   - polylines: duplicates, collinear points and spikes, SimplifyPath, RDP
+ *   - visibility: an L (exact area), a room with a pillar (against sampling),
+ *     rays, refusals
  */
 
 #include "test_common.h"
@@ -358,6 +360,108 @@ static void test_polylines(void)
 	}
 }
 
+/* shoelace area of a polygon of qaws_vec2 */
+static double ptt_poly_area(qaws_vec2 const* p, unsigned int n)
+{
+	double a = 0;
+	unsigned int i;
+	for (i = 0; i < n; i++)
+		a += 0.5 * ((double)p[i].x * p[(i + 1) % n].y - (double)p[(i + 1) % n].x * p[i].y);
+	return a;
+}
+
+/* a point seen from another inside a polygon set: the segment between crosses no edge */
+static int ptt_sees(qaws_scalar const* const* polys, unsigned int const* counts, unsigned int np, double ax, double ay, double bx, double by)
+{
+	unsigned int k, i;
+	for (k = 0; k < np; k++)
+		for (i = 0; i < counts[k]; i++)
+		{
+			double cx = polys[k][2 * i], cy = polys[k][2 * i + 1], dx = polys[k][2 * ((i + 1) % counts[k])], dy = polys[k][2 * ((i + 1) % counts[k]) + 1];
+			double d1 = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax), d2 = (bx - ax) * (dy - ay) - (by - ay) * (dx - ax);
+			double d3 = (dx - cx) * (ay - cy) - (dy - cy) * (ax - cx), d4 = (dx - cx) * (by - cy) - (dy - cy) * (bx - cx);
+			if (((d1 > 0) != (d2 > 0)) && ((d3 > 0) != (d4 > 0)))
+				return 0;
+		}
+	return 1;
+}
+
+static void test_visibility(void)
+{
+	char msg[240];
+	qaws_vec2 out[64], pt;
+	unsigned int n = 0;
+	qaws_status st;
+	{
+		/* an L: from (3, 1) the corner (2, 2) hides the upper arm's part where x + y > 4: 10 of 12 seen */
+		qaws_scalar L[] = { 0, 0, 4, 0, 4, 2, 2, 2, 2, 4, 0, 4 };
+		qaws_curve* c = NULL;
+		qaws_curve const* c0;
+		qaws_path_2d p;
+		qaws_vec2 dirs[4] = { { -1, 0 }, { 0, 1 }, { -1, 1 }, { 1, 0 } }, hits[4];
+		qaws_scalar dist[4];
+		double area;
+		qaws_curve_create_polyline_2d(&c, L, 6, 1);
+		c0 = c;
+		p = ptt_one(&c0, 1);
+		pt.x = 3, pt.y = 1;
+		st = qaws_region_compute_visibility_2d(out, &n, 64, &p, 1, QAWS_FILL_NON_ZERO, pt, 0);
+		area = st == QAWS_STATUS_OK ? ptt_poly_area(out, n) : 0;
+		sprintf(msg, "visibility in an L from (3, 1): status %d, %u corners, area %.12f (10)", (int)st, n, area);
+		printf("  %s\n", msg);
+		TEST_ASSERT(st == QAWS_STATUS_OK && n == 6 && fabs(area - 10) < 10 * PTT_REL, msg);
+		st = qaws_region_compute_visibility_2d(out, &n, 3, &p, 1, QAWS_FILL_NON_ZERO, pt, 0);
+		TEST_ASSERT(st == QAWS_STATUS_BUFFER_TOO_SMALL && n == 6, "visibility: a short buffer reports the corner count");
+		pt.x = 5, pt.y = 1;
+		TEST_ASSERT(qaws_region_compute_visibility_2d(out, &n, 64, &p, 1, QAWS_FILL_NON_ZERO, pt, 0) == QAWS_STATUS_INVALID_ARGUMENT,
+			"visibility: a point outside refused");
+		pt.x = 3, pt.y = 1;
+		st = qaws_region_cast_rays_2d(hits, dist, &p, 1, pt, dirs, 4, 0, 0);
+		sprintf(msg, "rays from (3, 1): %.6f %.6f %.6f %.6f (3, 1, sqrt 2, 1), the third's hit (%.6f, %.6f)", (double)dist[0], (double)dist[1], (double)dist[2],
+			(double)dist[3], (double)hits[2].x, (double)hits[2].y);
+		printf("  %s\n", msg);
+		TEST_ASSERT(st == QAWS_STATUS_OK && fabs(dist[0] - 3) < PTT_REL * 10 && fabs(dist[1] - 1) < PTT_REL * 10 && fabs(dist[2] - sqrt(2.0)) < PTT_REL * 10
+			&& fabs(dist[3] - 1) < PTT_REL * 10 && fabs(hits[2].x - 2) < PTT_REL * 10 && fabs(hits[2].y - 2) < PTT_REL * 10, msg);
+		qaws_region_cast_rays_2d(NULL, dist, &p, 1, pt, dirs, 4, (qaws_scalar)0.5, 0);
+		TEST_ASSERT(dist[0] == (qaws_scalar)0.5 && dist[1] == (qaws_scalar)0.5, "rays: max_distance caps the distances");
+		qaws_curve_destroy(c);
+	}
+	{
+		/* a room with a pillar (a hole): the area against a sampling of what the point sees */
+		qaws_scalar room[] = { 0, 0, 6, 0, 6, 4, 0, 4 }, pillar[] = { 2, 1, 2, 2, 3, 2, 3, 1 };
+		qaws_scalar const* polys[2] = { room, pillar };
+		unsigned int counts[2] = { 4, 4 }, i, j, seen = 0, inside = 0;
+		qaws_curve *a = NULL, *b = NULL;
+		qaws_curve const *c0, *c1;
+		qaws_path_2d p[2];
+		double area;
+		qaws_curve_create_polyline_2d(&a, room, 4, 1);
+		qaws_curve_create_polyline_2d(&b, pillar, 4, 1);
+		c0 = a, c1 = b;
+		p[0] = ptt_one(&c0, 1), p[1] = ptt_one(&c1, 1);
+		pt.x = (qaws_scalar)0.7, pt.y = (qaws_scalar)1.3;
+		st = qaws_region_compute_visibility_2d(out, &n, 64, p, 2, QAWS_FILL_NON_ZERO, pt, 0);
+		area = st == QAWS_STATUS_OK ? ptt_poly_area(out, n) : 0;
+		for (i = 0; i < 600; i++)
+			for (j = 0; j < 400; j++)
+			{
+				double x = (i + 0.5) / 100, y = (j + 0.5) / 100;
+				if (x > 2 && x < 3 && y > 1 && y < 2)
+					continue;
+				inside++;
+				seen += ptt_sees(polys, counts, 2, (double)pt.x, (double)pt.y, x, y);
+			}
+		sprintf(msg, "visibility round a pillar: status %d, %u corners, area %.4f, sampled %.4f", (int)st, n, area, 23.0 * seen / inside);
+		printf("  %s\n", msg);
+		TEST_ASSERT(st == QAWS_STATUS_OK && fabs(area - 23.0 * seen / inside) < 0.02, msg);
+		pt.x = (qaws_scalar)2.5, pt.y = (qaws_scalar)1.5;
+		TEST_ASSERT(qaws_region_compute_visibility_2d(out, &n, 64, p, 2, QAWS_FILL_NON_ZERO, pt, 0) == QAWS_STATUS_INVALID_ARGUMENT,
+			"visibility: a point in the hole refused");
+		qaws_curve_destroy(a);
+		qaws_curve_destroy(b);
+	}
+}
+
 int test_83_path_main(void)
 {
 	g_pass = 0;
@@ -368,6 +472,7 @@ int test_83_path_main(void)
 	test_locate();
 	test_transform();
 	test_polylines();
+	test_visibility();
 	printf("  Results: %d passed, %d failed\n", g_pass, g_fail);
 	return g_fail;
 }
