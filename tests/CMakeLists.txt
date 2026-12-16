@@ -64,6 +64,7 @@ add_executable(
   84_interpolating_offset.c
   85_shatter.c
   183_stack.c
+  184_fabricate.c
   100_mean_value.c
   101_surface_geodesic.c
   102_surface_region.c

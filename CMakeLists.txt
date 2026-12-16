@@ -82,6 +82,7 @@ set(QAWS_SOURCES
   src/qaws/qaws_offset_int.c
   src/qaws/qaws_surface_intersect.c
   src/qaws/qaws_surface_silhouette.c
+  src/qaws/qaws_fabricate.c
   src/qaws/qaws_jobs.c
   src/qaws/internal/qaws_internal_mesh.c
   src/qaws/internal/qaws_internal_sparse.c

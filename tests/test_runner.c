@@ -76,6 +76,7 @@ extern int test_83_path_main(void);
 extern int test_84_interpolating_offset_main(void);
 extern int test_85_shatter_main(void);
 extern int test_183_stack_main(void);
+extern int test_184_fabricate_main(void);
 extern int test_100_mean_value_main(void);
 extern int test_101_surface_geodesic_main(void);
 extern int test_102_surface_region_main(void);
@@ -197,6 +198,7 @@ static test_suite const g_test_suites[] = {
 	{"84_interpolating_offset", test_84_interpolating_offset_main},
 	{"85_shatter", test_85_shatter_main},
 {"183_stack", test_183_stack_main},
+{"184_fabricate", test_184_fabricate_main},
 {"100_mean_value", test_100_mean_value_main},
 {"101_surface_geodesic", test_101_surface_geodesic_main},
 {"102_surface_region", test_102_surface_region_main},
