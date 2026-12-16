@@ -81,6 +81,7 @@
 #include "qaws_surface_batch_intersect.h"
 #include "qaws_surface_intersect.h"
 #include "qaws_surface_silhouette.h"
+#include "qaws_surface_divide.h"
 #include "qaws_fabricate.h"
 #include "qaws_triangulate.h"
 #include "qaws_region_sample.h"

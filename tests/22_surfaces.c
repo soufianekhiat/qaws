@@ -776,6 +776,123 @@ static void test_surface_silhouette(void)
 	qaws_curve_destroy(ca), qaws_curve_destroy(cr);
 }
 
+/* the length of the straight line of parameters from a to b, on the surface */
+static double div_length(qaws_surface const* s, qaws_surface_divide_point const* a, qaws_surface_divide_point const* b)
+{
+	qaws_surface_eval_result r, q = { 0 };
+	double l = 0;
+	int i;
+	for (i = 0; i <= 400; i++, q = r)
+	{
+		double t = i / 400.0;
+		qaws_surface_evaluate(&r, s, (qaws_scalar)(a->uv.x + t * (b->uv.x - a->uv.x)), (qaws_scalar)(a->uv.y + t * (b->uv.y - a->uv.y)), QAWS_SURFACE_EVAL_POSITION);
+		if (i)
+			l += sqrt(pow((double)r.position.x - q.position.x, 2) + pow((double)r.position.y - q.position.y, 2) + pow((double)r.position.z - q.position.z, 2));
+	}
+	return l;
+}
+
+static double div_chord(qaws_surface_divide_point const* a, qaws_surface_divide_point const* b)
+{
+	return sqrt(pow((double)a->position.x - b->position.x, 2) + pow((double)a->position.y - b->position.y, 2) + pow((double)a->position.z - b->position.z, 2));
+}
+
+static void test_surface_divide(void)
+{
+	double const eps = sizeof(qaws_scalar) == 4 ? 2e-4 : 2e-6;   /* (div_length's own 400 chords are short by 1e-6) */
+	qaws_scalar const half = (qaws_scalar)0.70710678118654752;
+	qaws_vec2 const ring[] = { { 4, 0 }, { 4, 1 }, { 3, 1 }, { 2, 1 }, { 2, 0 }, { 2, -1 }, { 3, -1 }, { 4, -1 }, { 4, 0 } };
+	qaws_scalar const weights[] = { 1, half, 1, half, 1, half, 1, half, 1 };
+	qaws_curve* cr = sil_curve(2, ring, weights, 9);
+	qaws_surface *torus = NULL, *patch = NULL;
+	qaws_surface_revolution_desc rd;
+	qaws_surface_bilinear_desc bl;
+	qaws_surface_divide_desc d;
+	static qaws_surface_divide_point p[4096];
+	qaws_range ru, rv;
+	qaws_vec2 ref;
+	qaws_scalar us[3], vs[4];
+	unsigned int nu = 0, nv = 0, i, j, k;
+	double worst;
+	int ok;
+	memset(&rd, 0, sizeof rd), rd.axis_direction.z = 1, rd.profile = cr;
+	TEST_ASSERT_STATUS(qaws_surface_create_revolution(&torus, &rd));
+	memset(&bl, 0, sizeof bl), bl.p10.x = 4, bl.p01.y = 1, bl.p11.x = 4, bl.p11.y = 3;
+	TEST_ASSERT_STATUS(qaws_surface_create_bilinear(&patch, &bl));
+	ru = qaws_surface_get_u_range(torus), rv = qaws_surface_get_v_range(torus);
+	memset(&d, 0, sizeof d), d.u_count = 8, d.v_count = 5;
+	TEST_ASSERT(qaws_surface_divide(NULL, &nu, &nv, torus, &d, 0) == QAWS_STATUS_BUFFER_TOO_SMALL && nu == 9 && nv == 6, "divide: the counts asked for");
+	TEST_ASSERT_STATUS(qaws_surface_divide(p, &nu, &nv, torus, &d, 4096));
+	for (ok = 1, i = 0; i < nu; i++)
+		for (j = 0; j < nv; j++)
+		{
+			qaws_surface_eval_result r;
+			qaws_surface_divide_point const* q = p + i * nv + j;
+			qaws_surface_evaluate(&r, torus, q->uv.x, q->uv.y, QAWS_SURFACE_EVAL_POSITION);
+			ok &= memcmp(&r.position, &q->position, sizeof r.position) == 0;
+			ok &= fabs((double)q->uv.x - (ru.min_value + (double)(ru.max_value - ru.min_value) * i / 8)) < 1e-6
+				&& fabs((double)q->uv.y - (rv.min_value + (double)(rv.max_value - rv.min_value) * j / 5)) < 1e-6;
+		}
+	TEST_ASSERT(ok && p[nu * nv - 1].uv.x == ru.max_value && p[nu * nv - 1].uv.y == rv.max_value, "divide: equal spans of the domain, to its far corner");
+	/* by lengths, from a reference inside: along the reference's two curves; by straight distances; column by column */
+	ref.x = (qaws_scalar)(ru.min_value + 0.37 * (ru.max_value - ru.min_value)), ref.y = (qaws_scalar)(rv.min_value + 0.41 * (rv.max_value - rv.min_value));
+	for (k = 1; k < 5; k += k == 2 ? 2 : 1)
+	{
+		unsigned int ri = 0, rj = 0, found = 0;
+		double least = 1e30, most = 0;
+		memset(&d, 0, sizeof d), d.mode = (qaws_surface_divide_mode)k, d.u_length = (qaws_scalar)0.9, d.v_length = (qaws_scalar)0.35, d.reference = &ref;
+		TEST_ASSERT_STATUS(qaws_surface_divide(p, &nu, &nv, torus, &d, 4096));
+		for (i = 0; i < nu * nv; i++)
+			if (p[i].uv.x == ref.x && p[i].uv.y == ref.y)
+				ri = i / nv, rj = i % nv, found++;
+		TEST_ASSERT(found == 1 && nu > 5 && nv > 5, "divide: the reference is a point of the grid");
+		for (worst = 0, i = 0; i + 1 < nu; i++)
+		{
+			qaws_surface_divide_point const *a = p + i * nv + rj, *b = a + nv;
+			worst = fmax(worst, fabs((k == QAWS_SURFACE_DIVIDE_CHORD ? div_chord(a, b) : div_length(torus, a, b)) - 0.9));
+		}
+		for (i = 0; i < nu; i++)
+			for (j = 0; j + 1 < nv; j++)
+			{
+				qaws_surface_divide_point const *a = p + i * nv + j, *b = a + 1;
+				double l = k == QAWS_SURFACE_DIVIDE_CHORD ? div_chord(a, b) : div_length(torus, a, b);
+				if (i == ri || k == QAWS_SURFACE_DIVIDE_DISTANCE)
+					worst = fmax(worst, fabs(l - 0.35));
+				least = fmin(least, l), most = fmax(most, l);
+			}
+		printf("    divide by %s: %u x %u points, spacings off by %.1e; along v %.3f to %.3f over all columns\n",
+			k == 1 ? "lengths" : k == 2 ? "chords" : "distances", nu, nv, worst, least, most);
+		TEST_ASSERT(worst < eps, "divide: the spacings asked for");
+		TEST_ASSERT(most - least < 2 * eps, "divide: a torus's columns are all the same circle");
+	}
+	/* a patch whose columns grow longer: by lengths they are cut like the reference's, by distances each on its own */
+	for (k = 1; k < 5; k += 3)
+	{
+		double least = 1e30, most = 0;
+		ref.x = ref.y = (qaws_scalar)0.5;
+		memset(&d, 0, sizeof d), d.mode = (qaws_surface_divide_mode)k, d.u_length = (qaws_scalar)0.5, d.v_length = (qaws_scalar)0.19, d.reference = &ref;
+		TEST_ASSERT_STATUS(qaws_surface_divide(p, &nu, &nv, patch, &d, 4096));
+		for (i = 0; i < nu; i++)
+			for (j = 0; j + 1 < nv; j++)
+				worst = div_length(patch, p + i * nv + j, p + i * nv + j + 1), least = fmin(least, worst), most = fmax(most, worst);
+		printf("    a widening patch by %s: %u x %u points, along v %.3f to %.3f\n", k == 1 ? "lengths" : "distances", nu, nv, least, most);
+		TEST_ASSERT(k == 1 ? most > 0.25 && least < 0.1 && nv == 11 : most - least < eps && fabs(least - 0.19) < eps && nv == 5, "divide: the spacing off the reference's curves");
+	}
+	ru = qaws_surface_get_u_range(torus), rv = qaws_surface_get_v_range(torus);
+	us[0] = (qaws_scalar)(ru.min_value + 0.3), us[1] = (qaws_scalar)(us[0] + 0.01), us[2] = ru.max_value, vs[0] = rv.min_value, vs[1] = (qaws_scalar)(rv.min_value + 0.3), vs[2] = (qaws_scalar)(vs[1] + 0.02), vs[3] = rv.max_value;
+	memset(&d, 0, sizeof d), d.mode = QAWS_SURFACE_DIVIDE_PARAMETERS, d.u_parameters = us, d.v_parameters = vs, d.u_count = 3, d.v_count = 4;
+	TEST_ASSERT_STATUS(qaws_surface_divide(p, &nu, &nv, torus, &d, 4096));
+	TEST_ASSERT(nu == 3 && nv == 4 && p[1 * 4 + 2].uv.x == us[1] && p[1 * 4 + 2].uv.y == vs[2], "divide: the parameters given");
+	vs[2] = vs[1];
+	TEST_ASSERT(qaws_surface_divide(p, &nu, &nv, torus, &d, 4096) == QAWS_STATUS_INVALID_ARGUMENT, "divide: parameters not increasing");
+	d.mode = QAWS_SURFACE_DIVIDE_LENGTH;
+	TEST_ASSERT(qaws_surface_divide(p, &nu, &nv, torus, &d, 4096) == QAWS_STATUS_INVALID_ARGUMENT, "divide: no lengths");
+	d.u_length = d.v_length = 1, ref.x = (qaws_scalar)(ru.max_value + 1), d.reference = &ref;
+	TEST_ASSERT(qaws_surface_divide(p, &nu, &nv, torus, &d, 4096) == QAWS_STATUS_INVALID_ARGUMENT, "divide: a reference out of the domain");
+	TEST_ASSERT(qaws_surface_divide(p, &nu, &nv, NULL, &d, 4096) == QAWS_STATUS_INVALID_ARGUMENT, "divide: no surface");
+	qaws_surface_destroy(torus), qaws_surface_destroy(patch), qaws_curve_destroy(cr);
+}
+
 int test_22_surfaces_main(void)
 {
 	g_pass = 0;
@@ -789,6 +906,7 @@ int test_22_surfaces_main(void)
 	test_surface_swept();
 	test_surface_blend_fit();
 	test_surface_silhouette();
+	test_surface_divide();
 
 	printf("22_surfaces: %d passed, %d failed\n", g_pass, g_fail);
 	return g_fail > 0 ? 1 : 0;
