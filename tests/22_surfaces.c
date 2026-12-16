@@ -573,6 +573,209 @@ static void test_surface_blend_fit(void)
 	qaws_surface_destroy(b);
 }
 
+/* a silhouette's lines with their length */
+typedef struct sil_lines
+{
+	unsigned int n, points, off[64];
+	unsigned char closed[64];
+	qaws_surface_silhouette_point* p;
+	double length;
+} sil_lines;
+
+static qaws_curve* sil_curve(unsigned int degree, qaws_vec2 const* p, qaws_scalar const* w, unsigned int n)
+{
+	qaws_scalar k[16];
+	qaws_nurbs_desc nd;
+	qaws_curve* c = NULL;
+	unsigned int i;
+	for (i = 0; i <= n + degree; i++)
+		k[i] = (qaws_scalar)(i <= degree ? 0 : i >= n ? (n - 1) / degree : degree == 1 ? i - 1 : (i - 1) / 2);
+	memset(&nd, 0, sizeof nd), nd.dimension = QAWS_DIMENSION_2D, nd.degree = degree, nd.control_points = p, nd.control_point_count = n, nd.knots = k, nd.knot_count = n + degree + 1;
+	nd.weights = w, nd.weight_count = n;
+	TEST_ASSERT_STATUS(qaws_curve_create_nurbs(&c, &nd));
+	return c;
+}
+
+/* how much the surface faces the viewer past the angle */
+static double sil_facing(qaws_surface const* s, double u, double v, qaws_surface_silhouette_desc const* d)
+{
+	qaws_surface_eval_result e;
+	double w[3], l;
+	qaws_surface_evaluate(&e, s, (qaws_scalar)u, (qaws_scalar)v, QAWS_SURFACE_EVAL_POSITION | QAWS_SURFACE_EVAL_NORMAL);
+	w[0] = d->perspective ? (double)d->eye.x - e.position.x : -(double)d->direction.x, w[1] = d->perspective ? (double)d->eye.y - e.position.y : -(double)d->direction.y;
+	w[2] = d->perspective ? (double)d->eye.z - e.position.z : -(double)d->direction.z, l = sqrt(w[0] * w[0] + w[1] * w[1] + w[2] * w[2]);
+	return (e.normal.x * w[0] + e.normal.y * w[1] + e.normal.z * w[2]) / l - sin((double)d->angle);
+}
+
+static sil_lines sil_take(qaws_surface const* s, qaws_surface_silhouette_desc const* d)
+{
+	qaws_surface_silhouette* o = NULL;
+	sil_lines L;
+	unsigned int i, k;
+	memset(&L, 0, sizeof L);
+	TEST_ASSERT_STATUS(qaws_surface_silhouette_create(&o, s, d));
+	qaws_surface_silhouette_get_counts(&L.n, &L.points, o);
+	L.p = (qaws_surface_silhouette_point*)malloc(sizeof *L.p * (L.points + 1));
+	TEST_ASSERT(L.n < 64, "silhouette: few lines");
+	if (L.n < 64)
+		qaws_surface_silhouette_get_lines(L.p, L.off, L.closed, o);
+	for (i = 0; i < L.n && L.n < 64; i++)
+		for (k = L.off[i]; k < L.off[i + 1]; k++)
+		{
+			unsigned int m = k + 1 < L.off[i + 1] ? k + 1 : L.closed[i] ? L.off[i] : k;
+			L.length += sqrt(pow((double)L.p[m].position.x - L.p[k].position.x, 2) + pow((double)L.p[m].position.y - L.p[k].position.y, 2) + pow((double)L.p[m].position.z - L.p[k].position.z, 2));
+		}
+	qaws_surface_silhouette_destroy(o);
+	return L;
+}
+
+static void test_surface_silhouette(void)
+{
+	double const eps = sizeof(qaws_scalar) == 4 ? 2e-5 : 1e-10, pi = 3.14159265358979323846;
+	qaws_scalar const half = (qaws_scalar)0.70710678118654752;
+	qaws_vec2 const arc[] = { { 0, -2 }, { 2, -2 }, { 2, 0 }, { 2, 2 }, { 0, 2 } }, ring[] = { { 4, 0 }, { 4, 1 }, { 3, 1 }, { 2, 1 }, { 2, 0 }, { 2, -1 }, { 3, -1 }, { 4, -1 }, { 4, 0 } };
+	qaws_scalar const weights[] = { 1, half, 1, half, 1, half, 1, half, 1 }, even[] = { 1, 1, 1, 1, 1 };
+	qaws_curve *ca = sil_curve(2, arc, weights, 5), *cr = sil_curve(2, ring, weights, 9);
+	qaws_surface *ball = NULL, *torus = NULL, *pipe = NULL, *ground = NULL, *roof = NULL, *cut[2] = { NULL, NULL };
+	qaws_surface_silhouette_desc d;
+	qaws_vec3 g[49];
+	sil_lines L;
+	double off = 0, seen, err[6] = { 0 };
+	unsigned int i, k, ok = 0, wrong = 0, tried = 0;
+	char msg[600];
+	{
+		qaws_surface_revolution_desc rd;
+		qaws_surface_extrusion_desc xd;
+		memset(&rd, 0, sizeof rd), rd.axis_direction.z = 1, rd.profile = ca;
+		TEST_ASSERT_STATUS(qaws_surface_create_revolution(&ball, &rd));
+		rd.profile = cr;
+		TEST_ASSERT_STATUS(qaws_surface_create_revolution(&torus, &rd));
+		memset(&xd, 0, sizeof xd), xd.profile = cr, xd.direction.z = 5;
+		TEST_ASSERT_STATUS(qaws_surface_create_extrusion(&pipe, &xd));
+	}
+	memset(&d, 0, sizeof d);
+	/* the ball of radius 2: a great circle aslant, through both poles, round the equator; from a point; at 30 degrees */
+	for (k = 0; k < 5; k++)
+	{
+		qaws_vec3 const dirs[5] = { { 1, 2, -1 }, { 1, 0, 0 }, { 0, 0, -1 }, { 0, 0, 0 }, { 1, 2, -1 } };
+		double w[3], h = 0, r, sum = 0;
+		memset(&d, 0, sizeof d), d.direction = dirs[k], d.tolerance = (qaws_scalar)1e-4;
+		w[0] = -(double)dirs[k].x, w[1] = -(double)dirs[k].y, w[2] = -(double)dirs[k].z;
+		if (k == 3)
+			d.perspective = 1, d.eye.x = 3, d.eye.y = 1, d.eye.z = 2, w[0] = 3, w[1] = 1, w[2] = 2, h = 4 / sqrt(14.0);
+		if (k == 4)
+			d.angle = (qaws_scalar)(pi / 6), h = 1;
+		r = sqrt(w[0] * w[0] + w[1] * w[1] + w[2] * w[2]);
+		L = sil_take(ball, &d), ok += L.n == 1 && L.closed[0];
+		for (i = 0; i < L.points; i++)
+		{
+			double t = (L.p[i].position.x * w[0] + L.p[i].position.y * w[1] + L.p[i].position.z * w[2]) / r;
+			sum = fmax(sum, fabs((k == 4 ? fabs(t) : t) - h));
+		}
+		off = fmax(off, sum), err[0] = fmax(err[0], fabs(L.length - 2 * pi * sqrt(4 - h * h))), free(L.p);
+	}
+	/* the torus (radii 3 and 1) aslant: two closed lines, on both its normal is square to the view */
+	memset(&d, 0, sizeof d), d.direction.x = 1, d.direction.y = (qaws_scalar)0.5, d.direction.z = -2, L = sil_take(torus, &d), ok += L.n == 2 && L.closed[0] && L.closed[1];
+	for (i = 0; i < L.points; i++)
+	{
+		double x = (double)L.p[i].position.x, y = (double)L.p[i].position.y, z = (double)L.p[i].position.z, h = hypot(x, y);
+		off = fmax(off, fabs((x * (1 - 3 / h) + 0.5 * y * (1 - 3 / h) - 2 * z) / sqrt(5.25))), off = fmax(off, fabs(hypot(h - 3, z) - 1));
+	}
+	free(L.p);
+	/* a straight tube: two lines its length; along itself all of it edge-on: none */
+	memset(&d, 0, sizeof d), d.direction.x = 1, d.direction.y = (qaws_scalar)0.25, d.direction.z = (qaws_scalar)0.5, L = sil_take(pipe, &d), ok += L.n == 2 && !L.closed[0] && !L.closed[1], err[1] = fabs(L.length - 10), free(L.p);
+	d.direction.x = d.direction.y = 0, d.direction.z = 1, L = sil_take(pipe, &d), ok += L.n == 0, free(L.p);
+	/* a bumpy ground seen low: between any two parameters the lines are crossed an odd number of times where one side
+	   faces the viewer and the other not */
+	for (i = 0; i < 49; i++)
+		g[i].x = (qaws_scalar)(i / 7), g[i].y = (qaws_scalar)(i % 7), g[i].z = (qaws_scalar)(1.4 * sin(2.1 * (i / 7) + 1.3 * (i % 7)) + 0.8 * cos(3.7 * (i % 7) - (double)(i / 7)));
+	{
+		qaws_surface_bspline_desc bd;
+		qaws_vec3 const rp[6] = { { -1, 0, 0 }, { -1, 2, 0 }, { 0, 0, 1 }, { 0, 2, 1 }, { 1, 0, 0 }, { 1, 2, 0 } };
+		memset(&bd, 0, sizeof bd), bd.u_degree = bd.v_degree = 3, bd.control_points = g, bd.u_point_count = bd.v_point_count = 7;
+		TEST_ASSERT_STATUS(qaws_surface_create_bspline(&ground, &bd));
+		memset(&bd, 0, sizeof bd), bd.u_degree = bd.v_degree = 1, bd.control_points = rp, bd.u_point_count = 3, bd.v_point_count = 2;
+		TEST_ASSERT_STATUS(qaws_surface_create_bspline(&roof, &bd));
+	}
+	memset(&d, 0, sizeof d), d.perspective = 1, d.eye.x = -8, d.eye.y = -5, d.eye.z = 3, d.tolerance = (qaws_scalar)1e-5, L = sil_take(ground, &d);
+	{
+		qaws_range ru = qaws_surface_get_u_range(ground), rv = qaws_surface_get_v_range(ground);
+		for (i = 0; i < L.points; i++)
+			err[2] = fmax(err[2], fabs(sil_facing(ground, (double)L.p[i].uv.x, (double)L.p[i].uv.y, &d)));
+		for (i = 0; i < 4000; i++)
+		{
+			double a[2], b[2], fa, fb;
+			unsigned int j, m, cross = 0;
+			for (k = 0; k < 2; k++)
+			{
+				qaws_range r = k ? rv : ru;
+				a[k] = r.min_value + (r.max_value - r.min_value) * fmod(0.5 + (i + 1) * (k ? 0.7548776662466927 : 0.5698402909980532), 1.0);
+				b[k] = r.min_value + (r.max_value - r.min_value) * fmod(0.5 + (i + 9) * (k ? 0.8191725133961645 : 0.6710436067037893), 1.0);
+			}
+			fa = sil_facing(ground, a[0], a[1], &d), fb = sil_facing(ground, b[0], b[1], &d);
+			if (fabs(fa) < 1e-3 || fabs(fb) < 1e-3)
+				continue;
+			for (j = 0; j < L.n; j++)
+				for (k = L.off[j]; k < L.off[j + 1]; k++)
+				{
+					qaws_vec2 p = L.p[k].uv, q;
+					double s0, s1, t0, t1;
+					m = k + 1 < L.off[j + 1] ? k + 1 : L.closed[j] ? L.off[j] : k, q = L.p[m].uv;
+					s0 = (b[0] - a[0]) * (p.y - a[1]) - (b[1] - a[1]) * (p.x - a[0]), s1 = (b[0] - a[0]) * (q.y - a[1]) - (b[1] - a[1]) * (q.x - a[0]);
+					t0 = ((double)q.x - p.x) * (a[1] - p.y) - ((double)q.y - p.y) * (a[0] - p.x), t1 = ((double)q.x - p.x) * (b[1] - p.y) - ((double)q.y - p.y) * (b[0] - p.x);
+					cross += (s0 > 0) != (s1 > 0) && (t0 > 0) != (t1 > 0);
+				}
+			tried++, wrong += (cross & 1) != (unsigned int)((fa > 0) != (fb > 0));
+		}
+	}
+	seen = L.length, i = L.n, free(L.p);
+	/* trimmed to a disc and to all but it: the two's lines add up to the whole's */
+	{
+		qaws_range r = qaws_surface_get_u_range(ground);
+		double mid = 0.5 * ((double)r.min_value + r.max_value), rad = 0.3 * ((double)r.max_value - r.min_value), sum = 0;
+		qaws_vec2 c[9], sq[5];
+		qaws_curve *disc = NULL, *frame = NULL;
+		qaws_trim_loop loops[2];
+		qaws_surface_trim_desc td;
+		for (k = 0; k < 9; k++)
+		{
+			static int const cx[] = { 1, 1, 0, -1, -1, -1, 0, 1, 1 }, cy[] = { 0, 1, 1, 1, 0, -1, -1, -1, 0 };
+			c[k].x = (qaws_scalar)(mid + rad * cx[k]), c[k].y = (qaws_scalar)(mid + rad * cy[k]);
+		}
+		for (k = 0; k < 5; k++)
+			sq[k].x = k == 1 || k == 2 ? r.max_value : r.min_value, sq[k].y = k == 2 || k == 3 ? r.max_value : r.min_value;
+		disc = sil_curve(2, c, weights, 9), frame = sil_curve(1, sq, even, 5);
+		memset(loops, 0, sizeof loops), memset(&td, 0, sizeof td), td.base = ground, td.loops = loops;
+		loops[0].curves = (qaws_curve const* const*)&disc, loops[0].curve_count = 1, loops[0].is_outer = 1, td.loop_count = 1;
+		TEST_ASSERT_STATUS(qaws_surface_create_trimmed(&cut[0], &td));
+		loops[0].curves = (qaws_curve const* const*)&frame, loops[1].curves = (qaws_curve const* const*)&disc, loops[1].curve_count = 1, td.loop_count = 2;
+		TEST_ASSERT_STATUS(qaws_surface_create_trimmed(&cut[1], &td));
+		for (k = 0; k < 2; k++)
+			L = sil_take(cut[k], &d), sum += L.length, ok += L.n > 0 && L.length < seen, free(L.p);
+		err[3] = fabs(sum - seen);
+		for (k = 0; k < 2; k++)
+			qaws_surface_destroy(cut[k]);
+		qaws_curve_destroy(disc), qaws_curve_destroy(frame);
+	}
+	/* a roof's ridge, on a grid that has no line there */
+	memset(&d, 0, sizeof d), d.direction.x = 1, d.direction.z = (qaws_scalar)-0.1, d.grid_samples = 7, L = sil_take(roof, &d), ok += L.n == 1 && !L.closed[0], err[4] = fabs(L.length - 2);
+	for (k = 0; k < L.points; k++)
+		err[4] = fmax(err[4], fabs((double)L.p[k].position.z - 1));
+	free(L.p);
+	sprintf(msg, "silhouettes: a ball's and a torus's off by %.1e, lengths %.1e; a tube's %.1e; a ground's %u lines, n . w %.1e, %u of %u pairs wrong, trimmed lengths %.1e; a ridge %.1e; %u of 11",
+		off, err[0], err[1], i, err[2], wrong, tried, err[3], err[4], ok);
+	printf("  %s\n", msg);
+	TEST_ASSERT(off < 10 * eps && err[0] < 2e-2 && err[1] < 1e2 * eps && err[2] < 1e2 * eps && i > 0 && tried > 3000 && wrong == 0 && err[3] < 1e-3 && err[4] < 1e2 * eps && ok == 11, msg);
+	{
+		qaws_surface_silhouette* o = NULL;
+		memset(&d, 0, sizeof d), k = qaws_surface_silhouette_create(&o, ball, &d) == QAWS_STATUS_INVALID_ARGUMENT;
+		d.direction.x = 1, d.angle = 2, k += qaws_surface_silhouette_create(&o, ball, &d) == QAWS_STATUS_INVALID_ARGUMENT && !o;
+		TEST_ASSERT(k == 2, "silhouette: refusals");
+	}
+	qaws_surface_destroy(ball), qaws_surface_destroy(torus), qaws_surface_destroy(pipe), qaws_surface_destroy(ground), qaws_surface_destroy(roof);
+	qaws_curve_destroy(ca), qaws_curve_destroy(cr);
+}
+
 int test_22_surfaces_main(void)
 {
 	g_pass = 0;
@@ -585,6 +788,7 @@ int test_22_surfaces_main(void)
 	test_surface_ruled();
 	test_surface_swept();
 	test_surface_blend_fit();
+	test_surface_silhouette();
 
 	printf("22_surfaces: %d passed, %d failed\n", g_pass, g_fail);
 	return g_fail > 0 ? 1 : 0;
