@@ -190,6 +190,33 @@ static void test_slits(void)
 		fb_drop(&r[0]), fb_drop(&r[1]);
 	}
 
+	/* a torus: a ring and eight discs about its axis, half of them in a call, so that all go in from outside */
+	fb_circle(&r[0], 0, 0, 1.4), fb_circle(&r[0], 0, 0, 0.6), fb_circle(&r[1], 1, 0, 0.4);
+	p[0] = fb_panel(&r[0], fb_v3(0, 0, 0), fb_v3(1, 0, 0), fb_v3(0, 1, 0), 0.05), p[0].fill_rule = QAWS_FILL_EVEN_ODD;
+	for (i = 0; i < 8; i++)
+		p[1 + i] = fb_panel(&r[1], fb_v3(0, 0, 0), fb_v3(cos((i + 0.5) * M_PI / 4), sin((i + 0.5) * M_PI / 4), 0), fb_v3(0, 0, 1), 0.05);
+	TEST_ASSERT_STATUS(qaws_panels_cut_slits(out, &rep, p, 9, NULL));
+	TEST_ASSERT(rep.joints == 8 && rep.blocked == 4, "one direction leads outward for half of them");
+	for (i = 0; i < 9; i++)
+		qaws_clip_result_destroy(out[i]);
+	{
+		qaws_clip_result* last[5];
+		qaws_path_2d ring[2];
+		double x = 0.025, half = x * sqrt(1.96 - x * x) + 1.96 * asin(x / 1.4) - 0.05;
+		memset(&d, 0, sizeof d), d.direction = fb_v3(0, 1, 0);
+		TEST_ASSERT_STATUS(qaws_panels_cut_slits(out, &rep, p, 5, &d));
+		TEST_ASSERT(rep.joints == 4 && rep.blocked == 0 && qaws_clip_result_get_path_count(out[0]) == 2, "the upper half of them");
+		for (i = 0; i < 2; i++)
+			qaws_clip_result_get_path(&ring[i], out[0], i);
+		p[4] = p[0], p[4].paths = ring, p[4].fill_rule = QAWS_FILL_NON_ZERO, d.direction.y = -1;
+		TEST_ASSERT_STATUS(qaws_panels_cut_slits(last, &rep, p + 4, 5, &d));
+		TEST_ASSERT(rep.joints == 4 && rep.blocked == 0 && rep.cut_apart == 0, "then the lower");
+		TEST_ASSERT(fabs(fb_result_area(last[0]) - (M_PI * 1.6 - 8 * half)) < TEST_BOUND(1e-6, 512), "the ring less eight slits from its middle out");
+		for (i = 0; i < 5; i++)
+			qaws_clip_result_destroy(out[i]), qaws_clip_result_destroy(last[i]);
+	}
+	fb_drop(&r[0]), fb_drop(&r[1]);
+
 	/* a ball of discs both ways: put together, no two take the same place */
 	for (i = 0; i < 10; i++)
 	{

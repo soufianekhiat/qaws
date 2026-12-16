@@ -73,6 +73,8 @@ typedef struct qaws_slit_report
  * leaves a panel and enters it again (an arm over a leg, a ring) that can fail, and the pair counts as blocked, joint
  * or not: try another direction, or cut such panels in two. With none blocked, two families of parallel panels go
  * together one by one.
+ * Panels about an axis through flat rings have no one direction that leads outward for all: cut each half of them in a
+ * call of its own, with opposite directions, the rings of the first call's results going into the second.
  * report and desc may be NULL. INVALID_ARGUMENT for a missing argument, axes that are 0 or parallel, a thickness not
  * positive, a value negative or not finite.
  */
