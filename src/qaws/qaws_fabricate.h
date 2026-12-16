@@ -48,20 +48,35 @@ typedef struct qaws_slit_desc
 	                                   against it; 0, or square to the line: z, else y, else x */
 	qaws_scalar clearance;          /* added to every slit's width */
 	qaws_scalar gap;                /* added to every two slits' depths, half each */
-	qaws_scalar min_length;         /* shorter crossings get no slit; 0: the thicker panel's thickness */
+	qaws_scalar min_length;         /* shorter crossings get no slit, and stay in each other's way; 0: all get one */
 } qaws_slit_desc;
 
+typedef struct qaws_slit_report
+{
+	unsigned int joints;            /* stretches where two panels cross */
+	unsigned int blocked;           /* pairs of panels in each other's way when slid together: see below */
+	unsigned int cut_apart;         /* panels in more pieces than before */
+} qaws_slit_report;
+
 /*
- * Slits where panels cross (Grasshopper's Region Slits; its Box Slits with the boxes' mid planes): along each stretch of two
- * panels' common line inside both, each gets a slit over half of it, open to its own border, so they slide together half
- * way. A slit is as wide as the other sheet, wider where they cross aslant ((t_other + t_own |cos a|) / sin a), and ends
- * square. out_panels: panel_count results, each panel's region less its slits (curves kept exactly where not cut), the
- * caller's to destroy, all NULL on failure; *out_joints (may be NULL) how many stretches. Parallel panels do not cross.
- * Where two panels cross in several stretches each gets its slits; whether all can slide at once is not checked.
- * desc may be NULL. INVALID_ARGUMENT for a missing argument, axes that are 0 or parallel, a thickness not positive, a
- * value negative or not finite.
+ * Slits where panels cross (Grasshopper's Region Slits; its Box Slits with the boxes' mid planes): along each stretch
+ * of two panels' common line inside both, each gets a slit over half of it, open to its own border, so they slide
+ * together half way. A slit is as wide as the other sheet, wider where they cross aslant ((t_other + t_own |cos a|) /
+ * sin a), and ends square; a stretch is where the regions reach into that width, not only their middle lines, so no two
+ * sheets are left in the same place. Two slits meet half way, or where each leaves its panel whole: past a waist or a
+ * fork beside the line; where both have one at the same place, one of them loses a limb there, which its result then
+ * has as a piece of its own. Where one stretch of a panel meets several of the other, one slit across them all does.
+ * out_panels: panel_count results, each panel's region less its slits (curves kept exactly where not cut) and less
+ * scraps so cut loose (under a hundredth of the thickness squared), the caller's to destroy, all NULL on failure.
+ * Parallel panels do not cross.
+ * The second panel slides in against direction if nothing of it is then under anything of the first. Where the line
+ * leaves a panel and enters it again (an arm over a leg, a ring) that can fail, and the pair counts as blocked, joint
+ * or not: try another direction, or cut such panels in two. With none blocked, two families of parallel panels go
+ * together one by one.
+ * report and desc may be NULL. INVALID_ARGUMENT for a missing argument, axes that are 0 or parallel, a thickness not
+ * positive, a value negative or not finite.
  */
-qaws_status qaws_panels_cut_slits(qaws_clip_result** out_panels, unsigned int* out_joints, qaws_panel const* panels, unsigned int panel_count,
+qaws_status qaws_panels_cut_slits(qaws_clip_result** out_panels, qaws_slit_report* report, qaws_panel const* panels, unsigned int panel_count,
 	qaws_slit_desc const* desc);
 
 /* ------------------------------------------------------------------------ */
@@ -87,7 +102,8 @@ typedef struct qaws_nest_desc
 	                                   at most 360 */
 	unsigned int iterations;        /* more orders tried, the best kept; 0: only the largest part first */
 	unsigned int seed;              /* for those orders */
-	qaws_scalar tolerance;          /* curves' flattening; 0: 1e-4 of the largest sheet (curved parts are kept apart by it) */
+	qaws_scalar tolerance;          /* how far outlines may be simplified, curves flattened; 0: 1e-4 of the largest sheet. Parts so
+	                                   simplified are kept apart by as much more: larger is faster, not tighter */
 	qaws_progress progress;         /* one stage, "parts": done of every order's parts */
 } qaws_nest_desc;
 

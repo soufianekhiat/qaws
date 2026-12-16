@@ -33,271 +33,7 @@ static int fb_bad(double v)
 	return !isfinite(v) || v < 0;
 }
 
-/* ---- slits ------------------------------------------------------------------------------------------------------ */
-
-typedef struct fs_panel
-{
-	double o[3], x[3], y[3], n[3], mid[2], reach;   /* its frame; the middle of its region's box and how far that goes */
-	qaws_scalar* rect;                  /* 8 a slit */
-	unsigned int count, cap;
-} fs_panel;
-
-typedef struct fs_spans
-{
-	double* s;                          /* 2 each, in order */
-	unsigned int n, cap;
-} fs_spans;
-
-static double fs_dot(double const* a, double const* b)
-{
-	return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
-}
-
-static void fs_cross(double* o, double const* a, double const* b)
-{
-	o[0] = a[1] * b[2] - a[2] * b[1], o[1] = a[2] * b[0] - a[0] * b[2], o[2] = a[0] * b[1] - a[1] * b[0];
-}
-
-static int fs_unit(double* a)
-{
-	double m = fmax(fabs(a[0]), fmax(fabs(a[1]), fabs(a[2]))), l;
-	if (!(m > 0) || !isfinite(m))
-		return 0;
-	a[0] /= m, a[1] /= m, a[2] /= m, l = sqrt(fs_dot(a, a));
-	a[0] /= l, a[1] /= l, a[2] /= l;
-	return 1;
-}
-
-static int fs_cmp(void const* a, void const* b)
-{
-	double const *p = (double const*)a, *q = (double const*)b;
-	return p[0] < q[0] ? -1 : p[0] > q[0];
-}
-
-/* the stretches of the line p + s d (d unit) inside the panel's region */
-static qaws_status fs_inside(fs_spans* S, qaws_panel const* P, fs_panel const* F, double const* p, double const* d)
-{
-	double c = (F->mid[0] - p[0]) * d[0] + (F->mid[1] - p[1]) * d[1], ends[2];
-	qaws_scalar v[4];
-	qaws_curve* line = NULL;
-	qaws_curve const* lines[1];
-	qaws_path_2d open;
-	qaws_clip_desc cd;
-	qaws_clip_result* r = NULL;
-	qaws_status st;
-	unsigned int i, k;
-	S->n = 0;
-	if (fabs((F->mid[0] - p[0]) * d[1] - (F->mid[1] - p[1]) * d[0]) > F->reach)
-		return QAWS_STATUS_OK;
-	ends[0] = c - 1.01 * F->reach, ends[1] = c + 1.01 * F->reach;
-	for (k = 0; k < 4; k++)
-		v[k] = (qaws_scalar)(p[k % 2] + ends[k / 2] * d[k % 2]);
-	if ((st = qaws_curve_create_polyline_2d(&line, v, 2, 0)) != QAWS_STATUS_OK)
-		return st;
-	lines[0] = line, open.curves = lines, open.curve_count = 1, open.closed = 0;
-	memset(&cd, 0, sizeof cd), cd.open_subjects = &open, cd.open_subject_count = 1, cd.clips = P->paths, cd.clip_count = P->path_count;
-	cd.clip_type = QAWS_CLIP_INTERSECTION, cd.fill_rule = P->fill_rule;
-	st = qaws_clip_execute(&r, &cd);
-	for (i = 0; st == QAWS_STATUS_OK && i < qaws_clip_result_get_open_path_count(r); i++)
-	{
-		qaws_path_2d o;
-		qaws_vec2 lo, hi;
-		double a, b;
-		if ((st = qaws_clip_result_get_open_path(&o, r, i)) != QAWS_STATUS_OK || (st = qaws_path_compute_bounds_2d(&lo, &hi, &o)) != QAWS_STATUS_OK)
-			break;
-		/* (a straight piece's ends from its box) */
-		k = fabs(d[1]) > fabs(d[0]);
-		a = ((k ? (double)lo.y : (double)lo.x) - p[k]) / d[k], b = ((k ? (double)hi.y : (double)hi.x) - p[k]) / d[k];
-		if (!fb_grow((void**)&S->s, &S->cap, (size_t)S->n + 1, 2 * sizeof(double)))
-			st = QAWS_STATUS_ALLOCATION_FAILURE;
-		else
-			S->s[2 * (size_t)S->n] = fmin(a, b), S->s[2 * (size_t)S->n + 1] = fmax(a, b), S->n++;
-	}
-	if (S->n)
-		qsort(S->s, S->n, 2 * sizeof(double), fs_cmp);
-	/* (pieces cut at a touch are one) */
-	for (i = k = 0; i < S->n; i++)
-		if (k && S->s[2 * (size_t)i] <= S->s[2 * (size_t)k - 1] + 1e-6 * F->reach)
-			S->s[2 * (size_t)k - 1] = fmax(S->s[2 * (size_t)k - 1], S->s[2 * (size_t)i + 1]);
-		else
-			S->s[2 * (size_t)k] = S->s[2 * (size_t)i], S->s[2 * (size_t)k + 1] = S->s[2 * (size_t)i + 1], k++;
-	S->n = k;
-	qaws_clip_result_destroy(r), qaws_curve_destroy(line);
-	return st;
-}
-
-/* a slit w wide about the line from s out to the region's border, up (way 1) or down (-1) it */
-static qaws_status fs_slit(fs_panel* F, qaws_panel const* P, fs_spans* S, double const* p, double const* d, double s, double w, int way)
-{
-	double out = s, q[2], at = s + way * 1e-6 * F->reach;
-	qaws_scalar* r;
-	qaws_status st;
-	unsigned int i, k;
-	/* (as far as its sides and middle go: the border may cross it aslant) */
-	for (k = 0; k < 3; k++)
-	{
-		q[0] = p[0] - ((double)k - 1) * 0.5 * w * d[1], q[1] = p[1] + ((double)k - 1) * 0.5 * w * d[0];
-		if ((st = fs_inside(S, P, F, q, d)) != QAWS_STATUS_OK)
-			return st;
-		for (i = 0; i < S->n; i++)
-			if (S->s[2 * (size_t)i] <= at && at <= S->s[2 * (size_t)i + 1])
-				out = way > 0 ? fmax(out, S->s[2 * (size_t)i + 1]) : fmin(out, S->s[2 * (size_t)i]);
-	}
-	out += way * 0.01 * w;
-	if (!fb_grow((void**)&F->rect, &F->cap, (size_t)F->count + 1, 8 * sizeof(qaws_scalar)))
-		return QAWS_STATUS_ALLOCATION_FAILURE;
-	r = F->rect + 8 * (size_t)F->count++;
-	for (k = 0; k < 4; k++)
-	{
-		/* counter-clockwise */
-		double a = (k == 1 || k == 2) == (way > 0) ? out : s, b = k < 2 ? -0.5 * w : 0.5 * w;
-		r[2 * k] = (qaws_scalar)(p[0] + a * d[0] - b * d[1]), r[2 * k + 1] = (qaws_scalar)(p[1] + a * d[1] + b * d[0]);
-	}
-	return QAWS_STATUS_OK;
-}
-
-/* the region less its slits; those made one first, so that any fill rule reads them right */
-static qaws_status fs_cut(qaws_clip_result** out, qaws_panel const* P, fs_panel const* F)
-{
-	qaws_curve** c = (qaws_curve**)qaws_internal_zalloc((size_t)F->count + 1, sizeof *c);
-	qaws_path_2d* q = (qaws_path_2d*)qaws_internal_malloc(sizeof *q * ((size_t)F->count + 1));
-	qaws_clip_result* one = NULL;
-	qaws_clip_desc cd;
-	qaws_status st = c && q ? QAWS_STATUS_OK : QAWS_STATUS_ALLOCATION_FAILURE;
-	unsigned int i, n = 0;
-	for (i = 0; st == QAWS_STATUS_OK && i < F->count; i++)
-		if ((st = qaws_curve_create_polyline_2d(&c[i], F->rect + 8 * (size_t)i, 4, 1)) == QAWS_STATUS_OK)
-			q[i].curves = (qaws_curve const* const*)&c[i], q[i].curve_count = 1, q[i].closed = 1;
-	if (st == QAWS_STATUS_OK && F->count)
-	{
-		memset(&cd, 0, sizeof cd), cd.subjects = q, cd.subject_count = F->count, cd.clip_type = QAWS_CLIP_UNION, cd.fill_rule = QAWS_FILL_NON_ZERO;
-		st = qaws_clip_execute(&one, &cd);
-		n = st == QAWS_STATUS_OK ? qaws_clip_result_get_path_count(one) : 0;
-	}
-	if (st == QAWS_STATUS_OK && n > F->count)
-	{
-		qaws_internal_free(q);
-		if (!(q = (qaws_path_2d*)qaws_internal_malloc(sizeof *q * (size_t)n)))
-			st = QAWS_STATUS_ALLOCATION_FAILURE;
-	}
-	for (i = 0; st == QAWS_STATUS_OK && i < n; i++)
-		st = qaws_clip_result_get_path(&q[i], one, i);
-	if (st == QAWS_STATUS_OK)
-	{
-		memset(&cd, 0, sizeof cd), cd.subjects = P->paths, cd.subject_count = P->path_count, cd.clips = q, cd.clip_count = n;
-		cd.clip_type = n ? QAWS_CLIP_DIFFERENCE : QAWS_CLIP_UNION, cd.fill_rule = P->fill_rule;
-		st = qaws_clip_execute(out, &cd);
-	}
-	qaws_clip_result_destroy(one);
-	for (i = 0; c && i < F->count; i++)
-		qaws_curve_destroy(c[i]);
-	qaws_internal_free(c), qaws_internal_free(q);
-	return st;
-}
-
-qaws_status qaws_panels_cut_slits(qaws_clip_result** out, unsigned int* out_joints, qaws_panel const* panels, unsigned int count, qaws_slit_desc const* desc)
-{
-	fs_panel* F;
-	fs_spans A = { 0 }, B = { 0 }, T = { 0 };
-	double dir[3];
-	unsigned int i, j, k, a, b, joints = 0;
-	qaws_slit_desc zero;
-	qaws_status st = QAWS_STATUS_OK;
-	if (!desc)
-		memset(&zero, 0, sizeof zero), desc = &zero;
-	dir[0] = (double)desc->direction.x, dir[1] = (double)desc->direction.y, dir[2] = (double)desc->direction.z;
-	if (!out || (count && !panels) || fb_bad((double)desc->clearance) || fb_bad((double)desc->gap) || fb_bad((double)desc->min_length) || !isfinite(dir[0] + dir[1] + dir[2]))
-		return QAWS_STATUS_INVALID_ARGUMENT;
-	for (i = 0; i < count; i++)
-		out[i] = NULL;
-	fs_unit(dir);
-	if (!(F = (fs_panel*)qaws_internal_zalloc((size_t)count + 1, sizeof *F)))
-		return QAWS_STATUS_ALLOCATION_FAILURE;
-	for (i = 0; i < count && st == QAWS_STATUS_OK; i++)
-	{
-		qaws_panel const* P = &panels[i];
-		double lo[2] = { HUGE_VAL, HUGE_VAL }, hi[2] = { -HUGE_VAL, -HUGE_VAL };
-		st = QAWS_STATUS_INVALID_ARGUMENT;
-		F[i].o[0] = (double)P->origin.x, F[i].o[1] = (double)P->origin.y, F[i].o[2] = (double)P->origin.z;
-		F[i].x[0] = (double)P->x_axis.x, F[i].x[1] = (double)P->x_axis.y, F[i].x[2] = (double)P->x_axis.z;
-		F[i].y[0] = (double)P->y_axis.x, F[i].y[1] = (double)P->y_axis.y, F[i].y[2] = (double)P->y_axis.z;
-		if (!P->paths || !P->path_count || !(P->thickness > 0) || !isfinite((double)P->thickness) || !isfinite(F[i].o[0] + F[i].o[1] + F[i].o[2]) || !fs_unit(F[i].x) || !fs_unit(F[i].y))
-			break;
-		fs_cross(F[i].n, F[i].x, F[i].y);
-		if (!(fs_dot(F[i].n, F[i].n) > 1e-12) || !fs_unit(F[i].n))
-			break;
-		fs_cross(F[i].y, F[i].n, F[i].x);
-		for (k = 0; k < P->path_count; k++)
-		{
-			qaws_vec2 l, h;
-			if ((st = qaws_path_compute_bounds_2d(&l, &h, &P->paths[k])) != QAWS_STATUS_OK)
-				break;
-			lo[0] = fmin(lo[0], (double)l.x), lo[1] = fmin(lo[1], (double)l.y), hi[0] = fmax(hi[0], (double)h.x), hi[1] = fmax(hi[1], (double)h.y);
-		}
-		F[i].reach = 0.5 * hypot(hi[0] - lo[0], hi[1] - lo[1]), F[i].mid[0] = 0.5 * (lo[0] + hi[0]), F[i].mid[1] = 0.5 * (lo[1] + hi[1]);
-	}
-	for (i = 0; i < count; i++)
-		for (j = i + 1; j < count && st == QAWS_STATUS_OK; j++)
-		{
-			fs_panel* f[2] = { &F[i], &F[j] };
-			double u[3], at[3], p[2][2], d[2][2], w[2], s, c, ca, cb, least, along;
-			fs_cross(u, f[0]->n, f[1]->n), s = sqrt(fs_dot(u, u)), c = fs_dot(f[0]->n, f[1]->n);
-			if (s < 1e-6)
-				continue;
-			u[0] /= s, u[1] /= s, u[2] /= s, along = fs_dot(u, dir);
-			for (k = 3; k-- > 0 && fabs(along) < 1e-6;)
-				along = u[k];
-			if (along < 0)
-				u[0] = -u[0], u[1] = -u[1], u[2] = -u[2];
-			/* a point of both planes */
-			ca = fs_dot(f[0]->n, f[0]->o), cb = fs_dot(f[1]->n, f[1]->o);
-			for (k = 0; k < 3; k++)
-				at[k] = ((ca - cb * c) * f[0]->n[k] + (cb - ca * c) * f[1]->n[k]) / (s * s);
-			for (a = 0; a < 2; a++)
-			{
-				double e[3] = { at[0] - f[a]->o[0], at[1] - f[a]->o[1], at[2] - f[a]->o[2] };
-				p[a][0] = fs_dot(e, f[a]->x), p[a][1] = fs_dot(e, f[a]->y), d[a][0] = fs_dot(u, f[a]->x), d[a][1] = fs_dot(u, f[a]->y);
-				w[a] = ((double)panels[a ? i : j].thickness + (double)panels[a ? j : i].thickness * fabs(c)) / s + (double)desc->clearance;
-			}
-			least = desc->min_length > 0 ? (double)desc->min_length : fmax((double)panels[i].thickness, (double)panels[j].thickness);
-			if ((st = fs_inside(&A, &panels[i], f[0], p[0], d[0])) != QAWS_STATUS_OK || (st = fs_inside(&B, &panels[j], f[1], p[1], d[1])) != QAWS_STATUS_OK)
-				break;
-			for (a = b = 0; a < A.n && b < B.n && st == QAWS_STATUS_OK;)
-			{
-				double l = fmax(A.s[2 * (size_t)a], B.s[2 * (size_t)b]), h = fmin(A.s[2 * (size_t)a + 1], B.s[2 * (size_t)b + 1]), m = 0.5 * (l + h);
-				if (h - l >= least)
-				{
-					joints++;
-					if ((st = fs_slit(f[0], &panels[i], &T, p[0], d[0], m - 0.5 * (double)desc->gap, w[0], 1)) == QAWS_STATUS_OK)
-						st = fs_slit(f[1], &panels[j], &T, p[1], d[1], m + 0.5 * (double)desc->gap, w[1], -1);
-				}
-				if (A.s[2 * (size_t)a + 1] < B.s[2 * (size_t)b + 1])
-					a++;
-				else
-					b++;
-			}
-		}
-	for (i = 0; i < count && st == QAWS_STATUS_OK; i++)
-		st = fs_cut(&out[i], &panels[i], &F[i]);
-	for (i = 0; i < count; i++)
-	{
-		if (st != QAWS_STATUS_OK)
-			qaws_clip_result_destroy(out[i]), out[i] = NULL;
-		qaws_internal_free(F[i].rect);
-	}
-	qaws_internal_free(F), qaws_internal_free(A.s), qaws_internal_free(B.s), qaws_internal_free(T.s);
-	if (st == QAWS_STATUS_OK && out_joints)
-		*out_joints = joints;
-	return st;
-}
-
-/* ---- nesting ---------------------------------------------------------------------------------------------------- */
-
-#if QAWS_SCALAR_IS_FLOAT
-#define FN_SLACK 2e-6                   /* of the sheets' size: how much parts may overlap, so one with nothing to spare fits */
-#else
-#define FN_SLACK 1e-7
-#endif
+/* ---- regions on a grid ------------------------------------------------------------------------------------------ */
 
 /* a region on the integer grid: simple paths, outer ones counter-clockwise, holes clockwise */
 typedef struct fn_region
@@ -308,25 +44,6 @@ typedef struct fn_region
 	int64_t lo[2], hi[2];
 	double grow;                        /* how far its curves may pass its sides */
 } fn_region;
-
-typedef struct fn_ctx
-{
-	double unit, slack, spacing, margin;   /* grid steps in 1; the rest in grid steps */
-	unsigned int parts, turns;
-	fn_region *part, *solid;            /* parts x turns; those, then per sheet what it is not, each less the slack */
-	fn_region** fit;                    /* (parts x turns + sheets) x (parts x turns): where a part's origin may not be */
-	double *area, *low;                 /* per part, then per sheet; per sheet its lowest point */
-	int64_t* box;                       /* 4 per sheet */
-	qaws_path_int* clip;
-	int64_t* shifted;
-	unsigned int cap, scap;
-} fn_ctx;
-
-typedef struct fn_place
-{
-	unsigned int piece, part, turn, sheet;   /* sheet: of all copies */
-	int64_t at[2];
-} fn_place;
 
 static void fn_free(fn_region* R)
 {
@@ -409,8 +126,460 @@ static qaws_status fn_shape(fn_region* R, qaws_nest_shape const* S, double angle
 	return st;
 }
 
-/* a region less a band along its border: taken off before the sums, so that a slot just as wide as a part still has a place for it */
-static qaws_status fn_solid(fn_region* out, fn_region const* R, double by)
+/* ---- slits ------------------------------------------------------------------------------------------------------ */
+
+#define FS_FLAT 1e-5                    /* of a panel: how far its sides flattened may be from its curves, where its stretches are looked for */
+
+typedef struct fs_panel
+{
+	double o[3], x[3], y[3], n[3], mid[2], reach;   /* its frame; the middle of its region's box and how far that goes */
+	fn_region region;                   /* its curves flattened, on a grid of `unit` steps in 1 */
+	double unit;
+	qaws_scalar* rect;                  /* 8 a slit */
+	unsigned int count, cap;
+} fs_panel;
+
+typedef struct fs_spans
+{
+	double* s;                          /* 2 each, in order */
+	double* cut;                        /* 5 each: where it is cut (HUGE_VAL not); from and to where it goes right across the strip, lowest and highest */
+	double* edge;                       /* 2 each: the region's sides in the strip, along it */
+	int64_t* p;
+	qaws_path_int* path;
+	unsigned int n, cap, ccap, ecap, pcap, pathcap;
+} fs_spans;
+
+static double fs_dot(double const* a, double const* b)
+{
+	return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+}
+
+static void fs_cross(double* o, double const* a, double const* b)
+{
+	o[0] = a[1] * b[2] - a[2] * b[1], o[1] = a[2] * b[0] - a[0] * b[2], o[2] = a[0] * b[1] - a[1] * b[0];
+}
+
+static int fs_unit(double* a)
+{
+	double m = fmax(fabs(a[0]), fmax(fabs(a[1]), fabs(a[2]))), l;
+	if (!(m > 0) || !isfinite(m))
+		return 0;
+	a[0] /= m, a[1] /= m, a[2] /= m, l = sqrt(fs_dot(a, a));
+	a[0] /= l, a[1] /= l, a[2] /= l;
+	return 1;
+}
+
+static int fs_cmp(void const* a, void const* b)
+{
+	double const *p = (double const*)a, *q = (double const*)b;
+	return p[0] < q[0] ? -1 : p[0] > q[0];
+}
+
+/* the stretches of the line p + s d (d unit) where the panel's region comes within w / 2 of it: its pieces in that strip, those side
+   by side as one */
+static qaws_status fs_inside(fs_spans* S, fs_panel const* F, double const* p, double const* d, double w)
+{
+	fn_region const* R = &F->region;
+	double c = (F->mid[0] - p[0]) * d[0] + (F->mid[1] - p[1]) * d[1], lo = HUGE_VAL, hi = -HUGE_VAL;
+	int64_t b[8];
+	qaws_path_int box;
+	qaws_clip_int_desc cd;
+	qaws_clip_int_result* r = NULL;
+	qaws_status st;
+	unsigned int i, k, m, e = 0;
+	S->n = 0;
+	if (!R->n || fabs((F->mid[0] - p[0]) * d[1] - (F->mid[1] - p[1]) * d[0]) > F->reach + 0.5 * w)
+		return QAWS_STATUS_OK;
+	if (!fb_grow((void**)&S->p, &S->pcap, R->off[R->n], 2 * sizeof(int64_t)) || !fb_grow((void**)&S->path, &S->pathcap, R->n, sizeof *S->path))
+		return QAWS_STATUS_ALLOCATION_FAILURE;
+	/* across the line, then along it */
+	for (i = 0; i < R->off[R->n]; i++)
+	{
+		double x = (double)R->p[2 * (size_t)i] - p[0] * F->unit, y = (double)R->p[2 * (size_t)i + 1] - p[1] * F->unit, at = y * d[0] - x * d[1];
+		S->p[2 * (size_t)i] = (int64_t)floor(at + 0.5), S->p[2 * (size_t)i + 1] = (int64_t)floor(x * d[0] + y * d[1] - c * F->unit + 0.5);
+		lo = fmin(lo, at), hi = fmax(hi, at);
+	}
+	w *= 0.5 * F->unit;
+	if (lo >= w || hi <= -w)
+		return QAWS_STATUS_OK;
+	for (i = 0; i < R->n; i++)
+		S->path[i].points = S->p + 2 * (size_t)R->off[i], S->path[i].point_count = R->off[i + 1] - R->off[i];
+	b[0] = b[6] = (int64_t)floor(fmax(-w, lo - 2) + 0.5), b[2] = b[4] = (int64_t)floor(fmin(w, hi + 2) + 0.5), b[5] = b[7] = (int64_t)(1.1 * F->reach * F->unit) + 2, b[1] = b[3] = -b[5];
+	box.points = b, box.point_count = 4;
+	memset(&cd, 0, sizeof cd), cd.subjects = S->path, cd.subject_count = R->n, cd.clips = &box, cd.clip_count = 1, cd.clip_type = QAWS_CLIP_INTERSECTION, cd.fill_rule = QAWS_FILL_NON_ZERO;
+	if ((st = qaws_clip_int_execute(&r, &cd)) != QAWS_STATUS_OK)
+		return st;
+	m = qaws_clip_int_result_get_path_count(r);
+	if (!fb_grow((void**)&S->s, &S->cap, m, 2 * sizeof(double)) || !fb_grow((void**)&S->cut, &S->ccap, m, 5 * sizeof(double)))
+		st = QAWS_STATUS_ALLOCATION_FAILURE;
+	for (i = 0; i < m && st == QAWS_STATUS_OK; i++)
+	{
+		int64_t const* q;
+		unsigned int n;
+		qaws_clip_int_result_get_path(&q, &n, r, i), lo = HUGE_VAL, hi = -HUGE_VAL;
+		if (!fb_grow((void**)&S->edge, &S->ecap, (size_t)e + n, 2 * sizeof(double)))
+			st = QAWS_STATUS_ALLOCATION_FAILURE;
+		for (k = 0; k < n && st == QAWS_STATUS_OK; k++)
+		{
+			int64_t const *g = q + 2 * (size_t)k, *o = q + 2 * (size_t)((k + 1) % n);
+			if (g[0] != o[0] || (g[0] != b[0] && g[0] != b[2]))
+				S->edge[2 * (size_t)e] = (double)(g[1] < o[1] ? g[1] : o[1]) / F->unit + c, S->edge[2 * (size_t)e++ + 1] = (double)(g[1] > o[1] ? g[1] : o[1]) / F->unit + c;
+		}
+		if (qaws_clip_int_result_is_hole(r, i))
+			continue;
+		for (k = 0; k < n; k++)
+			lo = fmin(lo, (double)q[2 * (size_t)k + 1]), hi = fmax(hi, (double)q[2 * (size_t)k + 1]);
+		S->s[2 * (size_t)S->n] = lo / F->unit + c, S->s[2 * (size_t)S->n + 1] = hi / F->unit + c, S->n++;
+	}
+	qaws_clip_int_result_destroy(r);
+	if (S->n)
+		qsort(S->s, S->n, 2 * sizeof(double), fs_cmp);
+	for (i = k = 0; i < S->n; i++)
+		if (k && S->s[2 * (size_t)i] <= S->s[2 * (size_t)k - 1] + 1e-6 * F->reach)
+			S->s[2 * (size_t)k - 1] = fmax(S->s[2 * (size_t)k - 1], S->s[2 * (size_t)i + 1]);
+		else
+			S->s[2 * (size_t)k] = S->s[2 * (size_t)i], S->s[2 * (size_t)k + 1] = S->s[2 * (size_t)i + 1], k++;
+	S->n = k;
+	/* (where none of its sides is, the region goes right across) */
+	if (e)
+		qsort(S->edge, e, 2 * sizeof(double), fs_cmp);
+	for (i = k = 0; i < S->n; i++)
+	{
+		double *t = S->cut + 5 * (size_t)i, at = S->s[2 * (size_t)i];
+		for (t[0] = HUGE_VAL, t[1] = t[2] = HUGE_VAL, t[3] = t[4] = -HUGE_VAL; k <= e; k++)
+		{
+			double next = k < e ? fmin(S->edge[2 * (size_t)k], S->s[2 * (size_t)i + 1]) : S->s[2 * (size_t)i + 1];
+			if (next - at > 0.2 * w / F->unit)
+			{
+				if (t[1] == HUGE_VAL)
+					t[1] = at, t[2] = next;
+				t[3] = at, t[4] = next;
+			}
+			if (k == e || S->edge[2 * (size_t)k] > S->s[2 * (size_t)i + 1])
+				break;
+			at = fmax(at, S->edge[2 * (size_t)k + 1]);
+		}
+	}
+	return st;
+}
+
+/* a slit w wide about the line from s to the end of its stretch, up (way 1) or down (-1) it, and past the border */
+static int fs_slit(fs_panel* F, double const* p, double const* d, double s, double end, double w, int way)
+{
+	double out = end + way * (0.01 * w + 2 * FS_FLAT * F->reach);
+	qaws_scalar* r;
+	unsigned int k;
+	if (!fb_grow((void**)&F->rect, &F->cap, (size_t)F->count + 1, 8 * sizeof(qaws_scalar)))
+		return 0;
+	r = F->rect + 8 * (size_t)F->count++;
+	for (k = 0; k < 4; k++)
+	{
+		/* counter-clockwise */
+		double a = (k == 1 || k == 2) == (way > 0) ? out : s, b = k < 2 ? -0.5 * w : 0.5 * w;
+		r[2 * k] = (qaws_scalar)(p[0] + a * d[0] - b * d[1]), r[2 * k + 1] = (qaws_scalar)(p[1] + a * d[1] + b * d[0]);
+	}
+	return 1;
+}
+
+/* a result less its scraps: pieces (with what is in them: nothing, at that size) under `least` in area */
+static qaws_status fs_tidy(qaws_clip_result** r, double least)
+{
+	unsigned int i, k, n = qaws_clip_result_get_path_count(*r);
+	qaws_path_2d* p = (qaws_path_2d*)qaws_internal_malloc(sizeof *p * ((size_t)n + 1));
+	qaws_clip_result* o = NULL;
+	qaws_clip_desc cd;
+	qaws_status st = p ? QAWS_STATUS_OK : QAWS_STATUS_ALLOCATION_FAILURE;
+	for (i = k = 0; i < n && st == QAWS_STATUS_OK; i++)
+	{
+		qaws_scalar a = 0;
+		if ((st = qaws_clip_result_get_path(&p[k], *r, i)) == QAWS_STATUS_OK && (st = qaws_path_compute_area_2d(&a, &p[k])) == QAWS_STATUS_OK)
+			k += qaws_clip_result_is_hole(*r, i) || fabs((double)a) >= least;
+	}
+	if (st == QAWS_STATUS_OK && k < n)
+	{
+		memset(&cd, 0, sizeof cd), cd.subjects = p, cd.subject_count = k, cd.clip_type = QAWS_CLIP_UNION, cd.fill_rule = QAWS_FILL_NON_ZERO;
+		if ((st = qaws_clip_execute(&o, &cd)) == QAWS_STATUS_OK)
+			qaws_clip_result_destroy(*r), *r = o;
+	}
+	qaws_internal_free(p);
+	return st;
+}
+
+/* the region less its slits; those made one first, so that any fill rule reads them right */
+static qaws_status fs_cut(qaws_clip_result** out, unsigned int* apart, qaws_panel const* P, fs_panel const* F)
+{
+	qaws_curve** c = (qaws_curve**)qaws_internal_zalloc((size_t)F->count + 1, sizeof *c);
+	qaws_path_2d* q = (qaws_path_2d*)qaws_internal_malloc(sizeof *q * ((size_t)F->count + 1));
+	qaws_clip_result* one = NULL;
+	qaws_clip_desc cd;
+	qaws_status st = c && q ? QAWS_STATUS_OK : QAWS_STATUS_ALLOCATION_FAILURE;
+	unsigned int i, n = 0;
+	for (i = 0; st == QAWS_STATUS_OK && i < F->count; i++)
+		if ((st = qaws_curve_create_polyline_2d(&c[i], F->rect + 8 * (size_t)i, 4, 1)) == QAWS_STATUS_OK)
+			q[i].curves = (qaws_curve const* const*)&c[i], q[i].curve_count = 1, q[i].closed = 1;
+	if (st == QAWS_STATUS_OK && F->count)
+	{
+		memset(&cd, 0, sizeof cd), cd.subjects = q, cd.subject_count = F->count, cd.clip_type = QAWS_CLIP_UNION, cd.fill_rule = QAWS_FILL_NON_ZERO;
+		st = qaws_clip_execute(&one, &cd);
+		n = st == QAWS_STATUS_OK ? qaws_clip_result_get_path_count(one) : 0;
+	}
+	if (st == QAWS_STATUS_OK && n > F->count)
+	{
+		qaws_internal_free(q);
+		if (!(q = (qaws_path_2d*)qaws_internal_malloc(sizeof *q * (size_t)n)))
+			st = QAWS_STATUS_ALLOCATION_FAILURE;
+	}
+	for (i = 0; st == QAWS_STATUS_OK && i < n; i++)
+		st = qaws_clip_result_get_path(&q[i], one, i);
+	if (st == QAWS_STATUS_OK)
+	{
+		memset(&cd, 0, sizeof cd), cd.subjects = P->paths, cd.subject_count = P->path_count, cd.clips = q, cd.clip_count = n;
+		cd.clip_type = n ? QAWS_CLIP_DIFFERENCE : QAWS_CLIP_UNION, cd.fill_rule = P->fill_rule;
+		st = qaws_clip_execute(out, &cd);
+	}
+	if (st == QAWS_STATUS_OK && n)
+		st = fs_tidy(out, 0.01 * (double)P->thickness * (double)P->thickness);
+	if (st == QAWS_STATUS_OK)
+	{
+		unsigned int had = 0, has = 0;
+		for (i = 0; i < F->region.n; i++)
+			had += !F->region.hole[i];
+		for (i = 0; i < qaws_clip_result_get_path_count(*out); i++)
+			has += !qaws_clip_result_is_hole(*out, i);
+		*apart += has > had;
+	}
+	qaws_clip_result_destroy(one);
+	for (i = 0; c && i < F->count; i++)
+		qaws_curve_destroy(c[i]);
+	qaws_internal_free(c), qaws_internal_free(q);
+	return st;
+}
+
+qaws_status qaws_panels_cut_slits(qaws_clip_result** out, qaws_slit_report* report, qaws_panel const* panels, unsigned int count, qaws_slit_desc const* desc)
+{
+	fs_panel* F;
+	fs_spans A = { 0 }, B = { 0 };
+	double dir[3];
+	unsigned int i, j, k, a, b, joints = 0, blocked = 0, apart = 0;
+	qaws_slit_desc zero;
+	qaws_status st = QAWS_STATUS_OK;
+	if (!desc)
+		memset(&zero, 0, sizeof zero), desc = &zero;
+	dir[0] = (double)desc->direction.x, dir[1] = (double)desc->direction.y, dir[2] = (double)desc->direction.z;
+	if (!out || (count && !panels) || fb_bad((double)desc->clearance) || fb_bad((double)desc->gap) || fb_bad((double)desc->min_length) || !isfinite(dir[0] + dir[1] + dir[2]))
+		return QAWS_STATUS_INVALID_ARGUMENT;
+	for (i = 0; i < count; i++)
+		out[i] = NULL;
+	fs_unit(dir);
+	if (!(F = (fs_panel*)qaws_internal_zalloc((size_t)count + 1, sizeof *F)))
+		return QAWS_STATUS_ALLOCATION_FAILURE;
+	for (i = 0; i < count && st == QAWS_STATUS_OK; i++)
+	{
+		qaws_panel const* P = &panels[i];
+		double lo[2] = { HUGE_VAL, HUGE_VAL }, hi[2] = { -HUGE_VAL, -HUGE_VAL };
+		st = QAWS_STATUS_INVALID_ARGUMENT;
+		F[i].o[0] = (double)P->origin.x, F[i].o[1] = (double)P->origin.y, F[i].o[2] = (double)P->origin.z;
+		F[i].x[0] = (double)P->x_axis.x, F[i].x[1] = (double)P->x_axis.y, F[i].x[2] = (double)P->x_axis.z;
+		F[i].y[0] = (double)P->y_axis.x, F[i].y[1] = (double)P->y_axis.y, F[i].y[2] = (double)P->y_axis.z;
+		if (!P->paths || !P->path_count || !(P->thickness > 0) || !isfinite((double)P->thickness) || !isfinite(F[i].o[0] + F[i].o[1] + F[i].o[2]) || !fs_unit(F[i].x) || !fs_unit(F[i].y))
+			break;
+		fs_cross(F[i].n, F[i].x, F[i].y);
+		if (!(fs_dot(F[i].n, F[i].n) > 1e-12) || !fs_unit(F[i].n))
+			break;
+		fs_cross(F[i].y, F[i].n, F[i].x);
+		for (k = 0; k < P->path_count; k++)
+		{
+			qaws_vec2 l, h;
+			if ((st = qaws_path_compute_bounds_2d(&l, &h, &P->paths[k])) != QAWS_STATUS_OK)
+				break;
+			lo[0] = fmin(lo[0], (double)l.x), lo[1] = fmin(lo[1], (double)l.y), hi[0] = fmax(hi[0], (double)h.x), hi[1] = fmax(hi[1], (double)h.y);
+		}
+		if (st != QAWS_STATUS_OK)
+			break;
+		F[i].reach = 0.5 * hypot(hi[0] - lo[0], hi[1] - lo[1]), F[i].mid[0] = 0.5 * (lo[0] + hi[0]), F[i].mid[1] = 0.5 * (lo[1] + hi[1]);
+		{
+			double span = fmax(hypot(F[i].mid[0], F[i].mid[1]) + F[i].reach, 1e-300);
+			qaws_nest_shape shape;
+			memset(&shape, 0, sizeof shape), shape.paths = P->paths, shape.path_count = P->path_count, shape.fill_rule = P->fill_rule;
+			F[i].unit = ldexp(1.0, 40 - (int)ceil(log2(span)));
+			if (F[i].reach > 0)
+				st = fn_shape(&F[i].region, &shape, 0, F[i].unit, FS_FLAT * F[i].reach);
+		}
+	}
+	for (i = 0; i < count; i++)
+		for (j = i + 1; j < count && st == QAWS_STATUS_OK; j++)
+		{
+			fs_panel* f[2] = { &F[i], &F[j] };
+			double u[3], at[3], p[2][2], d[2][2], w[2], s, c, ca, cb, along, least, top = -HUGE_VAL, low = HUGE_VAL;
+			fs_cross(u, f[0]->n, f[1]->n), s = sqrt(fs_dot(u, u)), c = fs_dot(f[0]->n, f[1]->n);
+			if (s < 1e-6)
+				continue;
+			u[0] /= s, u[1] /= s, u[2] /= s, along = fs_dot(u, dir);
+			for (k = 3; k-- > 0 && fabs(along) < 1e-6;)
+				along = u[k];
+			if (along < 0)
+				u[0] = -u[0], u[1] = -u[1], u[2] = -u[2];
+			/* a point of both planes */
+			ca = fs_dot(f[0]->n, f[0]->o), cb = fs_dot(f[1]->n, f[1]->o);
+			for (k = 0; k < 3; k++)
+				at[k] = ((ca - cb * c) * f[0]->n[k] + (cb - ca * c) * f[1]->n[k]) / (s * s);
+			for (a = 0; a < 2; a++)
+			{
+				double e[3] = { at[0] - f[a]->o[0], at[1] - f[a]->o[1], at[2] - f[a]->o[2] };
+				p[a][0] = fs_dot(e, f[a]->x), p[a][1] = fs_dot(e, f[a]->y), d[a][0] = fs_dot(u, f[a]->x), d[a][1] = fs_dot(u, f[a]->y);
+				w[a] = ((double)panels[a ? i : j].thickness + (double)panels[a ? j : i].thickness * fabs(c)) / s + (double)desc->clearance;
+			}
+			least = fmax((double)desc->min_length, 1e-6 * fmax(f[0]->reach, f[1]->reach));
+			if ((st = fs_inside(&A, f[0], p[0], d[0], w[0])) != QAWS_STATUS_OK || (st = fs_inside(&B, f[1], p[1], d[1], w[1])) != QAWS_STATUS_OK)
+				break;
+			/* up the line: a stretch of the first is cut from the lowest it shares, one of the second from the highest, and that clears the
+			   others on it */
+			for (a = b = 0; a < A.n && b < B.n;)
+			{
+				double *q = A.s + 2 * (size_t)a, *t = B.s + 2 * (size_t)b, l = fmax(q[0], t[0]), h = fmin(q[1], t[1]);
+				if (h - l >= least)
+				{
+					double const *u0 = A.cut + 5 * (size_t)a, *u1 = B.cut + 5 * (size_t)b, from = fmax(u0[3], u1[1]), to = fmin(u0[4], u1[2]);
+					joints++;
+					/* (a limb beside the strip hangs on where the panel goes right across it: the first is to keep some of its highest such place,
+					   the second of its lowest) */
+					if (fmax(l, from) < fmin(h, to))
+						l = fmax(l, from), h = fmin(h, to);
+					else if (fmax(l, u0[3]) < fmin(h, u1[2]))
+						l = fmax(l, u0[3]), h = fmin(h, u1[2]);
+					/* (not both: the one with the longer place) */
+					else if (fmax(l, u0[3]) < fmin(h, u0[4]) && u0[4] - u0[3] >= u1[2] - u1[1])
+						l = fmax(l, u0[3]), h = fmin(h, u0[4]);
+					else if (fmax(l, u1[1]) < fmin(h, u1[2]))
+						l = fmax(l, u1[1]), h = fmin(h, u1[2]);
+					if (A.cut[5 * (size_t)a] == HUGE_VAL && !(q[1] < t[1] && a + 1 < A.n && fmin(q[3], t[1]) - fmax(q[2], t[0]) >= least))
+						A.cut[5 * (size_t)a] = 0.5 * (l + h - (double)desc->gap), B.cut[5 * (size_t)b] = 0.5 * (l + h + (double)desc->gap);
+				}
+				if (q[1] < t[1])
+					a++;
+				else
+					b++;
+			}
+			for (a = 0; a < A.n && st == QAWS_STATUS_OK; a++)
+			{
+				if (A.cut[5 * (size_t)a] != HUGE_VAL && !fs_slit(f[0], p[0], d[0], A.cut[5 * (size_t)a], A.s[2 * (size_t)a + 1], w[0], 1))
+					st = QAWS_STATUS_ALLOCATION_FAILURE;
+				top = fmax(top, fmin(A.cut[5 * (size_t)a], A.s[2 * (size_t)a + 1]));
+			}
+			for (b = 0; b < B.n && st == QAWS_STATUS_OK; b++)
+			{
+				if (B.cut[5 * (size_t)b] != HUGE_VAL && !fs_slit(f[1], p[1], d[1], B.cut[5 * (size_t)b], B.s[2 * (size_t)b], w[1], -1))
+					st = QAWS_STATUS_ALLOCATION_FAILURE;
+				low = fmin(low, B.cut[5 * (size_t)b] != HUGE_VAL ? fmax(B.cut[5 * (size_t)b], B.s[2 * (size_t)b]) : B.s[2 * (size_t)b]);
+			}
+			blocked += low < top - least;
+		}
+	for (i = 0; i < count && st == QAWS_STATUS_OK; i++)
+		st = fs_cut(&out[i], &apart, &panels[i], &F[i]);
+	for (i = 0; i < count; i++)
+	{
+		if (st != QAWS_STATUS_OK)
+			qaws_clip_result_destroy(out[i]), out[i] = NULL;
+		qaws_internal_free(F[i].rect), fn_free(&F[i].region);
+	}
+	qaws_internal_free(F), qaws_internal_free(A.s), qaws_internal_free(A.cut), qaws_internal_free(A.edge), qaws_internal_free(A.p), qaws_internal_free(A.path);
+	qaws_internal_free(B.s), qaws_internal_free(B.cut), qaws_internal_free(B.edge), qaws_internal_free(B.p), qaws_internal_free(B.path);
+	if (st == QAWS_STATUS_OK && report)
+		report->joints = joints, report->blocked = blocked, report->cut_apart = apart;
+	return st;
+}
+
+/* ---- nesting ---------------------------------------------------------------------------------------------------- */
+
+#if QAWS_SCALAR_IS_FLOAT
+#define FN_SLACK 2e-6                   /* of the sheets' size: how much parts may overlap, so one with nothing to spare fits */
+#else
+#define FN_SLACK 1e-7
+#endif
+
+typedef struct fn_ctx
+{
+	double unit, slack, spacing, margin;   /* grid steps in 1; the rest in grid steps */
+	unsigned int parts, turns;
+	fn_region *part, *shut, *solid;     /* parts x turns; those with their gaps closed; those, then per sheet what it is not, each less
+	                                       the slack, so that a slot just as wide as a part still has a place for it */
+	fn_region** fit;                    /* (parts x turns + sheets) x (parts x turns): where a part's origin may not be */
+	double *area, *low;                 /* per part, then per sheet; per sheet its lowest point */
+	int64_t* box;                       /* 4 per sheet */
+	qaws_path_int* clip;
+	int64_t* shifted;
+	unsigned int cap, scap;
+} fn_ctx;
+
+typedef struct fn_place
+{
+	unsigned int piece, part, turn, sheet;   /* sheet: of all copies */
+	int64_t at[2];
+} fn_place;
+
+/* a region's points dropped where its border stays within eps of them, which its `grow` then allows for */
+static qaws_status fn_thin(fn_region* R, double eps)
+{
+	unsigned int i, j, k, m, n, total = R->n ? R->off[R->n] : 0, at = 0;
+	int64_t* v = (int64_t*)qaws_internal_malloc(2 * sizeof(int64_t) * ((size_t)total + 1));
+	qaws_path_int* path = (qaws_path_int*)qaws_internal_malloc(sizeof *path * ((size_t)R->n + 1));
+	fn_region o = { 0 };
+	qaws_clip_int_desc cd;
+	qaws_clip_int_result* r = NULL;
+	qaws_status st = v && path ? QAWS_STATUS_OK : QAWS_STATUS_ALLOCATION_FAILURE;
+	double worst = 0;
+	for (i = 0; i < R->n && st == QAWS_STATUS_OK; i++)
+	{
+		int64_t const* p = R->p + 2 * (size_t)R->off[i];
+		unsigned int from = at, low = 0, last;
+		double dev = 0;
+		n = R->off[i + 1] - R->off[i];
+		for (k = 1; k < n; k++)
+			if (p[2 * (size_t)k] < p[2 * (size_t)low] || (p[2 * (size_t)k] == p[2 * (size_t)low] && p[2 * (size_t)k + 1] < p[2 * (size_t)low + 1]))
+				low = k;
+		for (last = 0; last < n;)
+		{
+			int64_t const* a = p + 2 * (size_t)((low + last) % n);
+			double here = 0;
+			v[2 * (size_t)at] = a[0], v[2 * (size_t)at++ + 1] = a[1];
+			for (j = last + 1; j < n; j++)
+			{
+				/* (on to j + 1, if all between keep near) */
+				int64_t const* b = p + 2 * (size_t)((low + j + 1) % n);
+				double ux = (double)(b[0] - a[0]), uy = (double)(b[1] - a[1]), l = ux * ux + uy * uy, off2 = 0;
+				for (m = last + 1; m <= j && off2 <= eps * eps; m++)
+				{
+					int64_t const* q = p + 2 * (size_t)((low + m) % n);
+					double x = (double)(q[0] - a[0]), y = (double)(q[1] - a[1]), t = l > 0 ? fmin(fmax((x * ux + y * uy) / l, 0), 1) : 0;
+					x -= t * ux, y -= t * uy, off2 = fmax(off2, x * x + y * y);
+				}
+				if (off2 > eps * eps)
+					break;
+				here = off2;
+			}
+			dev = fmax(dev, here), last = j;
+		}
+		if (at - from < 3)
+			memcpy(v + 2 * (size_t)from, p, 2 * sizeof(int64_t) * n), at = from + n, dev = 0;
+		path[i].points = v + 2 * (size_t)from, path[i].point_count = at - from, worst = fmax(worst, dev);
+	}
+	if (st == QAWS_STATUS_OK && at < total)
+	{
+		memset(&cd, 0, sizeof cd), cd.subjects = path, cd.subject_count = R->n, cd.clip_type = QAWS_CLIP_UNION, cd.fill_rule = QAWS_FILL_NON_ZERO;
+		if ((st = qaws_clip_int_execute(&r, &cd)) == QAWS_STATUS_OK && !fn_take(&o, r))
+			st = QAWS_STATUS_ALLOCATION_FAILURE;
+		qaws_clip_int_result_destroy(r), o.grow = R->grow + sqrt(worst);
+		if (st == QAWS_STATUS_OK && o.n)
+			fn_free(R), *R = o;
+		else
+			fn_free(&o);
+	}
+	qaws_internal_free(v), qaws_internal_free(path);
+	return st;
+}
+
+/* a region's border moved out by `by` (in: < 0) */
+static qaws_status fn_spread(fn_region* out, fn_region const* R, double by, qaws_join_type join, double arc)
 {
 	qaws_path_int* path = (qaws_path_int*)qaws_internal_malloc(sizeof *path * ((size_t)R->n + 1));
 	qaws_offset_int_group og;
@@ -422,12 +591,27 @@ static qaws_status fn_solid(fn_region* out, fn_region const* R, double by)
 		return QAWS_STATUS_ALLOCATION_FAILURE;
 	for (i = 0; i < R->n; i++)
 		path[i].points = R->p + 2 * (size_t)R->off[i], path[i].point_count = R->off[i + 1] - R->off[i];
-	memset(&od, 0, sizeof od), memset(&og, 0, sizeof og), og.paths = path, og.path_count = R->n, og.join_type = QAWS_JOIN_MITER;
-	od.groups = &og, od.group_count = 1, od.miter_limit = 10, od.delta = -by;
+	memset(&od, 0, sizeof od), memset(&og, 0, sizeof og), og.paths = path, og.path_count = R->n, og.join_type = join;
+	od.groups = &og, od.group_count = 1, od.miter_limit = 10, od.arc_tolerance = arc, od.delta = by;
 	if ((st = qaws_offset_int_execute(&r, &od)) == QAWS_STATUS_OK && !fn_take(out, r))
 		st = QAWS_STATUS_ALLOCATION_FAILURE;
 	out->grow = R->grow;
 	qaws_clip_int_result_destroy(r), qaws_internal_free(path);
+	return st;
+}
+
+/* a region with its gaps narrower than twice the spacing filled: out by it and back in. Nothing that keeps the spacing could be there,
+   and a part full of slits has far fewer points to sum */
+static qaws_status fn_close(fn_region* out, fn_region const* R, double spacing, double eps)
+{
+	fn_region wide = { 0 };
+	/* (arcs' chords cut in by a 50th: back by that much less, so that nothing of the region is lost) */
+	qaws_status st = fn_spread(&wide, R, spacing, QAWS_JOIN_ROUND, spacing / 50);
+	if (st == QAWS_STATUS_OK)
+		st = fn_spread(out, &wide, -0.98 * spacing, QAWS_JOIN_ROUND, spacing / 50);
+	if (st == QAWS_STATUS_OK)
+		st = fn_thin(out, eps);
+	fn_free(&wide);
 	return st;
 }
 
@@ -629,7 +813,7 @@ static qaws_status fn_fit(fn_region const** out, fn_ctx* C, unsigned int q, unsi
 	fn_region** at = &C->fit[(size_t)q * n + p];
 	if (!*at)
 	{
-		fn_region const *Q = &C->solid[q], *P = &C->part[p];
+		fn_region const *Q = &C->solid[q], *P = q < n ? &C->shut[p] : &C->part[p];
 		qaws_status st;
 		if (!(*at = (fn_region*)qaws_internal_zalloc(1, sizeof **at)))
 			return QAWS_STATUS_ALLOCATION_FAILURE;
@@ -825,21 +1009,22 @@ qaws_status qaws_nest_2d(qaws_nest_placement* out, qaws_nest_report* report, qaw
 	C.unit = ldexp(1.0, 40 - (int)ceil(log2(fmax(size, reach)))), C.slack = fmax(16, FN_SLACK * size * C.unit);
 	C.spacing = (double)desc->spacing * C.unit, C.margin = (double)desc->margin * C.unit;
 	C.parts = part_count, C.turns = desc->turns ? desc->turns : 1, count = part_count * C.turns;
-	C.part = (fn_region*)qaws_internal_zalloc(count, sizeof(fn_region)), C.solid = (fn_region*)qaws_internal_zalloc((size_t)count + sheet_count, sizeof(fn_region));
+	C.part = (fn_region*)qaws_internal_zalloc(count, sizeof(fn_region)), C.shut = (fn_region*)qaws_internal_zalloc(count, sizeof(fn_region)), C.solid = (fn_region*)qaws_internal_zalloc((size_t)count + sheet_count, sizeof(fn_region));
 	C.fit = (fn_region**)qaws_internal_zalloc(qaws_internal_mul2((size_t)count + sheet_count, count), sizeof(fn_region*));
 	C.area = (double*)qaws_internal_malloc(sizeof(double) * ((size_t)part_count + sheet_count)), C.low = (double*)qaws_internal_malloc(sizeof(double) * (size_t)sheet_count);
 	C.box = (int64_t*)qaws_internal_malloc(4 * sizeof(int64_t) * (size_t)sheet_count);
 	key = (fn_order*)qaws_internal_malloc(sizeof *key * (size_t)n), laid = (fn_place*)qaws_internal_malloc(sizeof *laid * (size_t)n), kept = (fn_place*)qaws_internal_malloc(sizeof *kept * (size_t)n);
 	part = (unsigned int*)qaws_internal_malloc(sizeof(unsigned int) * (size_t)n), order = (unsigned int*)qaws_internal_malloc(sizeof(unsigned int) * (size_t)n);
 	kind = (unsigned int*)qaws_internal_malloc(sizeof(unsigned int) * (size_t)copies), full = (unsigned char*)qaws_internal_malloc(qaws_internal_mul2(copies, part_count));
-	if (!C.part || !C.solid || !C.fit || !C.area || !C.low || !C.box || !key || !laid || !kept || !part || !order || !kind || !full)
+	if (!C.part || !C.shut || !C.solid || !C.fit || !C.area || !C.low || !C.box || !key || !laid || !kept || !part || !order || !kind || !full)
 		st = QAWS_STATUS_ALLOCATION_FAILURE;
 	for (i = 0; i < count && st == QAWS_STATUS_OK; i++)
 		if ((st = fn_shape(&C.part[i], &parts[i / C.turns], 6.283185307179586 * (i % C.turns) / C.turns, C.unit, flat)) == QAWS_STATUS_OK && i % C.turns == 0)
 			C.area[i / C.turns] = fn_area(&C.part[i]), st = C.area[i / C.turns] > 0 ? st : QAWS_STATUS_INVALID_ARGUMENT;
 	for (i = 0; i < count && st == QAWS_STATUS_OK; i++)
-		if ((st = fn_solid(&C.solid[i], &C.part[i], C.slack)) == QAWS_STATUS_OK && (st = fn_open(&C.solid[i])) == QAWS_STATUS_OK)
-			st = fn_open(&C.part[i]);
+		if ((st = fn_thin(&C.part[i], flat * C.unit)) != QAWS_STATUS_OK || (st = C.spacing > 64 ? fn_close(&C.shut[i], &C.part[i], C.spacing, flat * C.unit) : fn_spread(&C.shut[i], &C.part[i], 0, QAWS_JOIN_MITER, 0)) != QAWS_STATUS_OK ||
+			(st = fn_spread(&C.solid[i], &C.shut[i], -C.slack, QAWS_JOIN_MITER, 0)) != QAWS_STATUS_OK || (st = fn_open(&C.solid[i])) != QAWS_STATUS_OK || (st = fn_open(&C.shut[i])) != QAWS_STATUS_OK || (st = fn_open(&C.part[i])) != QAWS_STATUS_OK)
+			break;
 	for (i = 0; i < sheet_count && st == QAWS_STATUS_OK; i++)
 	{
 		fn_region R = { 0 }, rest = { 0 };
@@ -847,7 +1032,7 @@ qaws_status qaws_nest_2d(qaws_nest_placement* out, qaws_nest_report* report, qaw
 		{
 			C.area[part_count + i] = fn_area(&R), C.low[i] = (double)R.lo[1], memcpy(C.box + 4 * (size_t)i, R.lo, sizeof R.lo), memcpy(C.box + 4 * (size_t)i + 2, R.hi, sizeof R.hi);
 			st = C.area[part_count + i] > 0 ? fn_rest(&rest, &R, (int64_t)(8 * C.slack) + 16) : QAWS_STATUS_INVALID_ARGUMENT;
-			if (st == QAWS_STATUS_OK && (st = fn_solid(&C.solid[count + i], &rest, C.slack)) == QAWS_STATUS_OK)
+			if (st == QAWS_STATUS_OK && (st = fn_thin(&rest, flat * C.unit)) == QAWS_STATUS_OK && (st = fn_spread(&C.solid[count + i], &rest, -C.slack, QAWS_JOIN_MITER, 0)) == QAWS_STATUS_OK)
 				st = fn_open(&C.solid[count + i]);
 		}
 		fn_free(&R), fn_free(&rest);
@@ -899,13 +1084,15 @@ qaws_status qaws_nest_2d(qaws_nest_placement* out, qaws_nest_report* report, qaw
 done:
 	for (i = 0; C.part && i < count; i++)
 		fn_free(&C.part[i]);
+	for (i = 0; C.shut && i < count; i++)
+		fn_free(&C.shut[i]);
 	for (i = 0; C.solid && i < count + sheet_count; i++)
 		fn_free(&C.solid[i]);
 	for (i = 0; C.fit && i < count + sheet_count; i++)
 		for (j = 0; j < count; j++)
 			if (C.fit[(size_t)i * count + j])
 				fn_free(C.fit[(size_t)i * count + j]), qaws_internal_free(C.fit[(size_t)i * count + j]);
-	qaws_internal_free(C.part), qaws_internal_free(C.solid), qaws_internal_free(C.fit), qaws_internal_free(C.area), qaws_internal_free(C.low), qaws_internal_free(C.box);
+	qaws_internal_free(C.part), qaws_internal_free(C.shut), qaws_internal_free(C.solid), qaws_internal_free(C.fit), qaws_internal_free(C.area), qaws_internal_free(C.low), qaws_internal_free(C.box);
 	qaws_internal_free(C.clip), qaws_internal_free(C.shifted), qaws_internal_free(key), qaws_internal_free(laid), qaws_internal_free(kept), qaws_internal_free(part);
 	qaws_internal_free(order), qaws_internal_free(kind), qaws_internal_free(full);
 	return st;

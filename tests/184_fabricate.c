@@ -106,7 +106,8 @@ static void test_slits(void)
 	qaws_panel p[10];
 	qaws_clip_result* out[10];
 	qaws_slit_desc d;
-	unsigned int joints = 0, i, j, k, seed = 5, both = 0, met = 0, whole = 1;
+	qaws_slit_report rep;
+	unsigned int i, j, k, seed = 5, both = 0, met = 0, whole = 1;
 	double worst;
 
 	printf("test_slits\n");
@@ -115,8 +116,8 @@ static void test_slits(void)
 	fb_box(&r[0], -2, 0, 2, 3), fb_box(&r[1], -1, 0, 2, 3);
 	p[0] = fb_panel(&r[0], fb_v3(0, 0, 0), fb_v3(1, 0, 0), fb_v3(0, 0, 1), 0.2);
 	p[1] = fb_panel(&r[1], fb_v3(0.5, 0, 0), fb_v3(0, 2, 0), fb_v3(0, 1, 1), 0.1);
-	TEST_ASSERT_STATUS(qaws_panels_cut_slits(out, &joints, p, 2, NULL));
-	TEST_ASSERT(joints == 1, "one joint");
+	TEST_ASSERT_STATUS(qaws_panels_cut_slits(out, &rep, p, 2, NULL));
+	TEST_ASSERT(rep.joints == 1, "one joint");
 	TEST_ASSERT(fabs(fb_result_area(out[0]) - (12 - 1.5 * 0.1)) < TEST_BOUND(1e-9, 64), "as wide as the other board");
 	TEST_ASSERT(fabs(fb_result_area(out[1]) - (9 - 1.5 * 0.2)) < TEST_BOUND(1e-9, 64), "and the other as this one");
 	TEST_ASSERT(!fb_result_inside(out[0], 0.5, 2.9) && !fb_result_inside(out[0], 0.46, 1.55) && fb_result_inside(out[0], 0.5, 1.45) && fb_result_inside(out[0], 0.44, 2.9), "the first open above");
@@ -125,24 +126,69 @@ static void test_slits(void)
 
 	/* the other way up, with play and a gap */
 	memset(&d, 0, sizeof d), d.direction = fb_v3(0, 0, -1), d.clearance = (qaws_scalar)0.02, d.gap = (qaws_scalar)0.1;
-	TEST_ASSERT_STATUS(qaws_panels_cut_slits(out, &joints, p, 2, &d));
+	TEST_ASSERT_STATUS(qaws_panels_cut_slits(out, &rep, p, 2, &d));
 	TEST_ASSERT(fabs(fb_result_area(out[0]) - (12 - 1.55 * 0.12)) < TEST_BOUND(1e-9, 64) && !fb_result_inside(out[0], 0.5, 0.1), "turned over, with clearance and gap");
 	qaws_clip_result_destroy(out[0]), qaws_clip_result_destroy(out[1]);
 
 	/* at 30 degrees a slit is wider */
 	p[1] = fb_panel(&r[0], fb_v3(0, 0, 0), fb_v3(sqrt(0.75), 0.5, 0), fb_v3(0, 0, 1), 0.1);
-	TEST_ASSERT_STATUS(qaws_panels_cut_slits(out, &joints, p, 2, NULL));
+	TEST_ASSERT_STATUS(qaws_panels_cut_slits(out, &rep, p, 2, NULL));
 	TEST_ASSERT(fabs(fb_result_area(out[0]) - (12 - 1.5 * (0.1 + 0.2 * sqrt(0.75)) / 0.5)) < TEST_BOUND(1e-8, 128), "a slanted crossing's width");
 	qaws_clip_result_destroy(out[0]), qaws_clip_result_destroy(out[1]);
 
 	/* side by side, or out of reach: nothing cut */
 	p[1] = p[0], p[1].origin.y = 1;
-	TEST_ASSERT_STATUS(qaws_panels_cut_slits(out, &joints, p, 2, NULL));
-	TEST_ASSERT(joints == 0 && fabs(fb_result_area(out[0]) - 12) < TEST_BOUND(1e-9, 64), "parallel panels left whole");
+	TEST_ASSERT_STATUS(qaws_panels_cut_slits(out, &rep, p, 2, NULL));
+	TEST_ASSERT(rep.joints == 0 && fabs(fb_result_area(out[0]) - 12) < TEST_BOUND(1e-9, 64), "parallel panels left whole");
 	qaws_clip_result_destroy(out[0]), qaws_clip_result_destroy(out[1]);
 	p[1].y_axis = p[1].x_axis, out[0] = out[1] = (qaws_clip_result*)&d;
-	TEST_ASSERT(qaws_panels_cut_slits(out, &joints, p, 2, NULL) == QAWS_STATUS_INVALID_ARGUMENT && !out[0] && !out[1], "parallel axes refused");
+	TEST_ASSERT(qaws_panels_cut_slits(out, &rep, p, 2, NULL) == QAWS_STATUS_INVALID_ARGUMENT && !out[0] && !out[1], "parallel axes refused");
 	fb_drop(&r[0]), fb_drop(&r[1]);
+
+	/* a board through one arm of a U */
+	{
+		double const u[16] = { -2, 0, 2, 0, 2, 3, 1, 3, 1, 1, -1, 1, -1, 3, -2, 3 }, c[16] = { 0, 0, 3, 0, 3, 1, 1, 1, 1, 2, 3, 2, 3, 3, 0, 3 };
+		fb_polygon(&r[0], u, 8), fb_polygon(&r[1], c, 8), fb_box(&r[2], -1, -1, 1, 4);
+		p[0] = fb_panel(&r[0], fb_v3(0, 0, 0), fb_v3(1, 0, 0), fb_v3(0, 0, 1), 0.2), p[1] = fb_panel(&r[2], fb_v3(1.5, 0, 0), fb_v3(0, 1, 0), fb_v3(0, 0, 1), 0.2);
+		TEST_ASSERT_STATUS(qaws_panels_cut_slits(out, &rep, p, 2, NULL));
+		TEST_ASSERT(rep.joints == 1 && rep.blocked == 0 && fabs(fb_result_area(out[0]) - (8 - 0.2 * 1.5)) < TEST_BOUND(1e-9, 64), "a U's arm");
+		qaws_clip_result_destroy(out[0]), qaws_clip_result_destroy(out[1]);
+		/* a C lying open to the side, its two arms on one line: the board, second, is cut to the upper's middle and both arms meet it */
+		p[0] = fb_panel(&r[1], fb_v3(0, 0, 0), fb_v3(1, 0, 0), fb_v3(0, 0, 1), 0.2), p[1].origin.x = 2;
+		TEST_ASSERT_STATUS(qaws_panels_cut_slits(out, &rep, p, 2, NULL));
+		TEST_ASSERT(rep.joints == 2 && rep.blocked == 0, "two arms, one slit");
+		TEST_ASSERT(fabs(fb_result_area(out[0]) - (7 - 0.2 * 0.5)) < TEST_BOUND(1e-9, 64) && fabs(fb_result_area(out[1]) - (10 - 0.2 * 3.5)) < TEST_BOUND(1e-9, 64), "cut up to the upper arm's middle");
+		qaws_clip_result_destroy(out[0]), qaws_clip_result_destroy(out[1]);
+		/* two such C: each arm holds the other */
+		p[1] = p[0], p[1].x_axis = fb_v3(0, 1, 0), p[1].origin = fb_v3(2, -2, 0);
+		TEST_ASSERT_STATUS(qaws_panels_cut_slits(out, &rep, p, 2, NULL));
+		TEST_ASSERT(rep.joints == 2 && rep.blocked == 1, "two C cannot slide together");
+		TEST_ASSERT(fabs(fb_result_area(out[0]) - (7 - 0.2)) < TEST_BOUND(1e-9, 64) && qaws_clip_result_get_path_count(out[0]) == 1, "nor are they cut apart");
+		qaws_clip_result_destroy(out[0]), qaws_clip_result_destroy(out[1]);
+		fb_drop(&r[0]), fb_drop(&r[1]), fb_drop(&r[2]);
+	}
+
+	/* a panel with a waist in the slit's way, a head wide to the right over it: half way up its slit would cut the head's right side off */
+	{
+		double const w[16] = { -1, 0, 1, 0, 1, 1.9, 0, 1.9, 0, 2.1, 2, 2.1, 2, 3, -1, 3 };
+		fb_polygon(&r[0], w, 8), fb_box(&r[1], -1, 0, 1, 3);
+		p[0] = fb_panel(&r[0], fb_v3(0, 0, 0), fb_v3(1, 0, 0), fb_v3(0, 0, 1), 0.2), p[1] = fb_panel(&r[1], fb_v3(0, 0, 0), fb_v3(0, 1, 0), fb_v3(0, 0, 1), 0.2);
+		TEST_ASSERT_STATUS(qaws_panels_cut_slits(out, &rep, p, 2, NULL));
+		TEST_ASSERT(rep.joints == 1 && rep.blocked == 0 && rep.cut_apart == 0 && fabs(fb_result_area(out[1]) - (6 - 0.2 * 2.55)) < TEST_BOUND(1e-9, 64), "cut past a waist");
+		qaws_clip_result_destroy(out[0]), qaws_clip_result_destroy(out[1]);
+		/* both with one: one stays whole, nothing in the same place */
+		p[1].paths = r[0].p;
+		TEST_ASSERT_STATUS(qaws_panels_cut_slits(out, &rep, p, 2, NULL));
+		TEST_ASSERT(rep.cut_apart == 1 && rep.blocked == 0, "two waists: one cut apart");
+		for (k = both = 0; k < 4000; k++)
+		{
+			double x = 0.199 * (fb_random(&seed) - 0.5), y = 0.199 * (fb_random(&seed) - 0.5), z = 3 * fb_random(&seed);
+			both += fb_result_inside(out[0], x, z) && fb_result_inside(out[1], y, z);
+		}
+		TEST_ASSERT(both == 0, "and no place taken twice");
+		qaws_clip_result_destroy(out[0]), qaws_clip_result_destroy(out[1]);
+		fb_drop(&r[0]), fb_drop(&r[1]);
+	}
 
 	/* a ball of discs both ways: put together, no two take the same place */
 	for (i = 0; i < 10; i++)
@@ -151,8 +197,8 @@ static void test_slits(void)
 		fb_circle(&r[i], 0, 0, b);
 		p[i] = i < 5 ? fb_panel(&r[i], fb_v3(at, 0, 0), fb_v3(0, 1, 0), fb_v3(0, 0, 1), 0.05) : fb_panel(&r[i], fb_v3(0, at, 0), fb_v3(1, 0, 0), fb_v3(0, 0, 1), 0.05);
 	}
-	TEST_ASSERT_STATUS(qaws_panels_cut_slits(out, &joints, p, 10, NULL));
-	TEST_ASSERT(joints == 25, "all crossings");
+	TEST_ASSERT_STATUS(qaws_panels_cut_slits(out, &rep, p, 10, NULL));
+	TEST_ASSERT(rep.joints == 25, "all crossings");
 	for (i = 0, worst = 0; i < 10; i++)
 	{
 		double at = ((double)(i % 5) - 2) * 0.35, want = M_PI * (1 - at * at), cut = 0;

@@ -251,6 +251,7 @@
 #define qaws_panel QAWS_SFX(qaws_panel)
 #define qaws_panels_cut_slits QAWS_SFX(qaws_panels_cut_slits)
 #define qaws_slit_desc QAWS_SFX(qaws_slit_desc)
+#define qaws_slit_report QAWS_SFX(qaws_slit_report)
 #define qaws_surface_blend QAWS_SFX(qaws_surface_blend)
 #define qaws_surface_blend_desc QAWS_SFX(qaws_surface_blend_desc)
 #define qaws_surface_fit_grid QAWS_SFX(qaws_surface_fit_grid)
