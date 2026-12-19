@@ -11,6 +11,9 @@
  *     degrees inside their pieces), continuous across every join
  *   - a high degree on many points stays finite and through its points
  *   - duplicates, two points, invalid input
+ *   - surfaces through grids: a tensor polynomial of half the degrees comes
+ *     back, closed directions (odd and even degrees) through their points,
+ *     invalid input
  */
 
 #include "test_common.h"
@@ -375,6 +378,151 @@ static void test_edge_cases(void)
 	TEST_ASSERT(qaws_curve_create_interpolating_degree(&c, NULL) == QAWS_STATUS_INVALID_ARGUMENT, "no desc is refused");
 }
 
+
+/* sum over k, l of a[k][l] u^k v^l */
+static double id_poly2(double (*a)[9], unsigned int ku, unsigned int kv, double u, double v)
+{
+	double s = 0.0;
+	unsigned int k, l;
+	for (k = 0; k <= ku; k++)
+		for (l = 0; l <= kv; l++)
+			s += a[k][l] * pow(u, (double)k) * pow(v, (double)l);
+	return s;
+}
+
+static void test_grid(void)
+{
+	static unsigned int const degrees[6][2] = { { 1, 1 }, { 3, 3 }, { 5, 2 }, { 4, 7 }, { 2, 2 }, { 9, 6 } };
+	qaws_vec3 p[11 * 9];
+	qaws_scalar tu[12], tv[10];
+	double a[3][9][9];
+	unsigned int c, i, j, k, l, axis, nu = 11, nv = 9;
+	for (axis = 0; axis < 3; axis++)
+		for (k = 0; k < 9; k++)
+			for (l = 0; l < 9; l++)
+				a[axis][k][l] = sin(0.7 * k + 1.1 * l + 2.3 * axis) / (1.0 + k + l);
+	for (c = 0; c < 6; c++)
+	{
+		unsigned int du = degrees[c][0], dv = degrees[c][1];
+		qaws_interpolating_grid_desc g;
+		qaws_surface* s = NULL;
+		double worst = 0.0;
+		char msg[160];
+		for (i = 0; i < nu; i++)
+			tu[i] = (qaws_scalar)(((double)i + 0.3 * sin(1.9 * i) * (i && i + 1 < nu)) / (nu - 1));
+		for (j = 0; j < nv; j++)
+			tv[j] = (qaws_scalar)(((double)j + 0.25 * sin(2.3 * j) * (j && j + 1 < nv)) / (nv - 1));
+		for (i = 0; i < nu; i++)
+			for (j = 0; j < nv; j++)
+			{
+				p[i * nv + j].x = (qaws_scalar)id_poly2(a[0], du / 2, dv / 2, (double)tu[i], (double)tv[j]);
+				p[i * nv + j].y = (qaws_scalar)id_poly2(a[1], du / 2, dv / 2, (double)tu[i], (double)tv[j]);
+				p[i * nv + j].z = (qaws_scalar)id_poly2(a[2], du / 2, dv / 2, (double)tu[i], (double)tv[j]);
+			}
+		memset(&g, 0, sizeof g);
+		g.points = p;
+		g.u_count = nu;
+		g.v_count = nv;
+		g.u_degree = du;
+		g.v_degree = dv;
+		g.u_parameters = tu;
+		g.v_parameters = tv;
+		snprintf(msg, sizeof msg, "grid of degrees %u x %u builds", du, dv);
+		TEST_ASSERT(qaws_surface_create_interpolating_grid(&s, &g) == QAWS_STATUS_OK, msg);
+		if (!s)
+			continue;
+		for (i = 0; i <= 20; i++)
+			for (j = 0; j <= 20; j++)
+			{
+				qaws_surface_eval_result r;
+				double u = i / 20.0, v = j / 20.0;
+				memset(&r, 0, sizeof r);
+				qaws_surface_evaluate(&r, s, (qaws_scalar)u, (qaws_scalar)v, QAWS_EVAL_FLAG_POSITION);
+				worst = fmax(worst, fabs((double)r.position.x - id_poly2(a[0], du / 2, dv / 2, u, v)));
+				worst = fmax(worst, fabs((double)r.position.y - id_poly2(a[1], du / 2, dv / 2, u, v)));
+				worst = fmax(worst, fabs((double)r.position.z - id_poly2(a[2], du / 2, dv / 2, u, v)));
+			}
+		snprintf(msg, sizeof msg, "grid of degrees %u x %u: the polynomial of half the degrees comes back (%.3g)", du, dv, worst);
+		TEST_ASSERT(worst <= ID_TOL(du + dv) * 10, msg);
+		qaws_surface_destroy(s);
+	}
+	/* a tube: closed along u (around), open along v */
+	for (c = 2; c <= 5; c++)
+	{
+		qaws_interpolating_grid_desc g;
+		qaws_surface* s = NULL;
+		double off = 0.0;
+		char msg[160];
+		nu = 8;
+		nv = 5;
+		for (i = 0; i < nu; i++)
+			for (j = 0; j < nv; j++)
+			{
+				double ang = 6.283185307179586 * i / nu, rad = 1.0 + 0.3 * cos(3.0 * ang) + 0.1 * j;
+				p[i * nv + j].x = (qaws_scalar)(rad * cos(ang));
+				p[i * nv + j].y = (qaws_scalar)(rad * sin(ang));
+				p[i * nv + j].z = (qaws_scalar)(0.7 * j + 0.2 * sin(ang));
+			}
+		memset(&g, 0, sizeof g);
+		g.points = p;
+		g.u_count = nu;
+		g.v_count = nv;
+		g.u_degree = c;
+		g.v_degree = 3;
+		g.u_closed = 1;
+		g.parameterization = QAWS_PARAMETERIZATION_UNIFORM;
+		snprintf(msg, sizeof msg, "a tube of degree %u around builds", c);
+		TEST_ASSERT(qaws_surface_create_interpolating_grid(&s, &g) == QAWS_STATUS_OK, msg);
+		if (!s)
+			continue;
+		for (i = 0; i < nu; i++)
+			for (j = 0; j < nv; j++)
+			{
+				qaws_surface_eval_result r;
+				/* odd: at i / nu; even: inside its patch, halfway between the joins around it */
+				double u = (i + (c % 2 ? 0.0 : 0.5)) / nu, v = (double)j / (nv - 1);
+				memset(&r, 0, sizeof r);
+				qaws_surface_evaluate(&r, s, (qaws_scalar)u, (qaws_scalar)v, QAWS_EVAL_FLAG_POSITION);
+				off = fmax(off, fabs((double)r.position.x - (double)p[i * nv + j].x) + fabs((double)r.position.y - (double)p[i * nv + j].y) +
+					fabs((double)r.position.z - (double)p[i * nv + j].z));
+			}
+		snprintf(msg, sizeof msg, "a tube of degree %u around: through its points (%.3g)", c, off);
+		TEST_ASSERT(off <= ID_TOL(c) * 30, msg);
+		{
+			/* around the seam: the surface closes */
+			qaws_surface_eval_result r0, r1;
+			memset(&r0, 0, sizeof r0);
+			memset(&r1, 0, sizeof r1);
+			qaws_surface_evaluate(&r0, s, 0, (qaws_scalar)0.4, QAWS_EVAL_FLAG_POSITION);
+			qaws_surface_evaluate(&r1, s, 1, (qaws_scalar)0.4, QAWS_EVAL_FLAG_POSITION);
+			snprintf(msg, sizeof msg, "a tube of degree %u around: closes at its seam", c);
+			TEST_ASSERT(fabs((double)r0.position.x - (double)r1.position.x) + fabs((double)r0.position.y - (double)r1.position.y) +
+				fabs((double)r0.position.z - (double)r1.position.z) <= ID_TOL(c) * 30, msg);
+		}
+		qaws_surface_destroy(s);
+	}
+	{
+		qaws_interpolating_grid_desc g;
+		qaws_surface* s = NULL;
+		qaws_scalar down[3] = { 0, 1, (qaws_scalar)0.5 };
+		memset(&g, 0, sizeof g);
+		g.points = p;
+		g.u_count = 3;
+		g.v_count = 3;
+		g.u_degree = 3;
+		g.v_degree = 3;
+		TEST_ASSERT(qaws_surface_create_interpolating_grid(NULL, &g) == QAWS_STATUS_INVALID_ARGUMENT, "grid: no output is refused");
+		g.u_degree = 17;
+		TEST_ASSERT(qaws_surface_create_interpolating_grid(&s, &g) == QAWS_STATUS_INVALID_DEGREE, "grid: degree 17 is refused");
+		g.u_degree = 3;
+		g.u_count = 1;
+		TEST_ASSERT(qaws_surface_create_interpolating_grid(&s, &g) == QAWS_STATUS_DEGENERATE_CURVE, "grid: one row is degenerate");
+		g.u_count = 3;
+		g.v_parameters = down;
+		TEST_ASSERT(qaws_surface_create_interpolating_grid(&s, &g) == QAWS_STATUS_INVALID_ARGUMENT, "grid: decreasing parameters are refused");
+	}
+}
+
 int test_185_interpolating_degree_main(void)
 {
 	g_pass = 0;
@@ -385,6 +533,7 @@ int test_185_interpolating_degree_main(void)
 	test_closed();
 	test_high_degree();
 	test_edge_cases();
+	test_grid();
 	printf("  Results: %d passed, %d failed\n", g_pass, g_fail);
 	return g_fail;
 }

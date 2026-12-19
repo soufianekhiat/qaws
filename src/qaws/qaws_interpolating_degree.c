@@ -16,6 +16,7 @@
 #include "qaws_interpolating.h"
 #include "qaws_bezier.h"
 #include "qaws_composite.h"
+#include "qaws_surface_bspline.h"
 #include "qaws_curve.h"
 #include "qaws_core_types.h"
 #include "internal/qaws_internal_memory.h"
@@ -372,14 +373,236 @@ static void id_condition(id_ctx const* x, id_row* r, unsigned int piece, unsigne
 	r->rhs[2] += x->dim == 3 ? (double)v.z : 0.0;
 }
 
+/* the spline's Bezier points, (degree + 1) * dim per piece, from n points (3 doubles each) at parameters t (closed:
+   n + 1 values); no end conditions: natural ends */
+static qaws_status id_spline(double* cp, unsigned int* out_pieces, double const* y, double const* t, unsigned int n,
+	unsigned int d, unsigned int dim, unsigned int closed, qaws_spline_end_condition const* sc, unsigned int nsc,
+	qaws_spline_end_condition const* ec, unsigned int nec)
+{
+	id_ctx x;
+	double *h = NULL, *u = NULL, *sol = NULL, mean;
+	unsigned int *base = NULL, *order = NULL, i, j, a, k, unknowns, rows_made = 0, natural = nsc + nec == 0;
+	id_row* rows = NULL;
+	qaws_status st = QAWS_STATUS_OK;
+	memset(&x, 0, sizeof x);
+	x.d = d;
+	x.m = d / 2;
+	x.mo = (d - 1) / 2;
+	x.dim = dim;
+	x.knots = n;
+	x.pieces = closed ? n : n - 1;
+	x.subbotin = closed && d % 2 == 0;
+	x.nk = x.subbotin ? x.m : x.mo;
+	h = (double*)qaws_internal_malloc(qaws_internal_mul3(sizeof(double), 2, (size_t)n));
+	base = (unsigned int*)qaws_internal_malloc(qaws_internal_mul3(sizeof(unsigned int), 3, (size_t)n + 1));
+	if (!h || !base)
+	{
+		st = QAWS_STATUS_ALLOCATION_FAILURE;
+		goto done;
+	}
+	u = h + n;
+	order = base + 2 * (size_t)n + 2;
+	/* the pieces' lengths, scaled to a mean of 1 (the unknowns' units follow; the result does not) */
+	mean = (t[x.pieces] - t[0]) / x.pieces;
+	for (i = 0; i < x.pieces; i++)
+	{
+		if (x.subbotin)
+		{
+			/* piece i from halfway through gap i - 1 to halfway through gap i, point i inside it */
+			double before = t[i ? i : n] - t[i ? i - 1 : n - 1], after = t[i + 1] - t[i];
+			h[i] = (before + after) / 2.0 / mean;
+			u[i] = before / (before + after);
+		}
+		else
+			h[i] = (t[i + 1] - t[i]) / mean;
+	}
+	x.h = h;
+	x.y = y;
+	x.base = base;
+	id_taylor(&x);
+	/* a natural open curve of two points: the straight segment */
+	if (natural && !closed && n == 2)
+	{
+		for (k = 0; k <= d; k++)
+			for (a = 0; a < dim; a++)
+				cp[dim * k + a] = y[a] + (double)k / (double)d * (y[3 + a] - y[a]);
+		*out_pieces = 1;
+		goto done;
+	}
+	/* the column order: by knot, interleaved from both ends when closed so the wrap stays in the band */
+	for (i = 0; i < n; i++)
+		order[i] = !closed ? i : (i % 2 == 0 ? i / 2 : n - 1 - i / 2);
+	unknowns = 0;
+	for (i = 0; i < n; i++)
+	{
+		unsigned int q = order[i];
+		base[q] = unknowns;
+		unknowns += x.nk + (d % 2 == 0 && q < x.pieces ? 1u : 0u);
+	}
+	if (unknowns)
+	{
+		unsigned int* pos = base + n + 1; /* each knot's position */
+		unsigned int cap = unknowns + 1;
+		for (i = 0; i < n; i++)
+			pos[order[i]] = i;
+		rows = (id_row*)qaws_internal_malloc(qaws_internal_mul2(sizeof(id_row), cap));
+		sol = (double*)qaws_internal_malloc(qaws_internal_mul3(sizeof(double), dim, unknowns));
+		if (!rows || !sol)
+		{
+			st = QAWS_STATUS_ALLOCATION_FAILURE;
+			goto done;
+		}
+#define ID_NEW(knot) (rows_made < cap ? (memset(&rows[rows_made], 0, sizeof(id_row)), rows[rows_made].anchor = pos[(knot)], \
+			rows[rows_made].seq = rows_made, &rows[rows_made++]) : NULL)
+		if (!closed)
+		{
+			if (natural)
+				for (k = d / 2 + 1; k < d; k++)
+				{
+					id_row* r = ID_NEW(0);
+					qaws_vec3 zero = { 0, 0, 0 };
+					if (r)
+						id_condition(&x, r, 0, k, 0.0, zero);
+				}
+			else
+				for (k = 0; k < nsc; k++)
+				{
+					id_row* r = ID_NEW(0);
+					if (r)
+						id_condition(&x, r, 0, sc[k].order, 0.0, sc[k].value);
+				}
+			if (natural && d % 2 == 0)
+			{
+				/* the degree-th derivative continuous at the second point */
+				id_row* r = ID_NEW(1);
+				if (r)
+				{
+					id_add(&x, r, 0, d, 1.0, 1.0 / pow(h[0], (double)d));
+					id_add(&x, r, 1, d, 0.0, -1.0 / pow(h[1], (double)d));
+				}
+			}
+		}
+		for (i = closed ? 0 : 1; i < (closed ? n : n - 1); i++)
+		{
+			unsigned int before = i ? i - 1 : n - 1;
+			for (k = 1; k < d; k += 2)
+			{
+				id_row* r = ID_NEW(i);
+				if (r)
+				{
+					id_add(&x, r, before, k, 1.0, 1.0 / pow(h[before], (double)k));
+					id_add(&x, r, i, k, 0.0, -1.0 / pow(h[i], (double)k));
+				}
+			}
+			if (x.subbotin)
+			{
+				id_row* r = ID_NEW(i);
+				if (r)
+				{
+					id_add(&x, r, i, 0, u[i], 1.0);
+					for (a = 0; a < dim; a++)
+						r->rhs[a] += y[3 * (size_t)i + a];
+				}
+			}
+		}
+		if (!closed)
+		{
+			if (natural)
+				for (k = d / 2 + 1; k < d; k++)
+				{
+					id_row* r = ID_NEW(n - 1);
+					qaws_vec3 zero = { 0, 0, 0 };
+					if (r)
+						id_condition(&x, r, n - 2, k, 1.0, zero);
+				}
+			else
+				for (k = 0; k < nec; k++)
+				{
+					id_row* r = ID_NEW(n - 1);
+					if (r)
+						id_condition(&x, r, n - 2, ec[k].order, 1.0, ec[k].value);
+				}
+		}
+#undef ID_NEW
+		if (rows_made != unknowns)
+		{
+			st = QAWS_STATUS_INTERNAL_ERROR;
+			goto done;
+		}
+		/* rows by their knot's position (insertion: they come nearly sorted) */
+		for (i = 1; i < rows_made; i++)
+		{
+			id_row tmp = rows[i];
+			for (j = i; j > 0 && id_row_order(&tmp, &rows[j - 1]); j--)
+				rows[j] = rows[j - 1];
+			rows[j] = tmp;
+		}
+		st = id_solve(rows, unknowns, dim, sol);
+		if (st != QAWS_STATUS_OK)
+			goto done;
+	}
+	/* each piece's Taylor coefficients from its locals, then its Bezier points */
+	for (i = 0; i < x.pieces; i++)
+	{
+		unsigned int next = (i + 1) % n;
+		for (a = 0; a < dim; a++)
+		{
+			double v[ID_MAX + 1], c[ID_MAX + 1];
+			unsigned int l;
+			for (l = 0; l <= d; l++)
+			{
+				unsigned int jj = l <= x.m ? l : l - x.m - 1, knot = l <= x.m ? i : next;
+				double value;
+				if (l <= x.m && jj > x.mo)
+					value = sol[(size_t)a * unknowns + base[i] + x.nk];
+				else if (jj == 0 && !x.subbotin)
+					value = y[3 * (size_t)knot + a];
+				else
+					value = sol[(size_t)a * unknowns + base[knot] + jj - (x.subbotin ? 0u : 1u)];
+				v[l] = value * pow(h[i], 2.0 * jj);
+			}
+			for (k = 0; k <= d; k++)
+			{
+				c[k] = 0.0;
+				for (l = 0; l <= d; l++)
+					c[k] += x.c[k][l] * v[l];
+			}
+			for (k = 0; k <= d; k++)
+			{
+				/* b_k = sum over j <= k of C(k, j) / C(d, j) c_j */
+				double s = 0.0, ratio = 1.0;
+				for (j = 0; j <= k; j++)
+				{
+					s += ratio * c[j];
+					ratio *= (double)(k - j) / (double)(d - j);
+				}
+				cp[((size_t)i * (d + 1) + k) * dim + a] = s;
+			}
+			if (!x.subbotin)
+			{
+				cp[((size_t)i * (d + 1)) * dim + a] = y[3 * (size_t)i + a];
+				cp[((size_t)i * (d + 1) + d) * dim + a] = y[3 * (size_t)next + a];
+			}
+		}
+	}
+	*out_pieces = x.pieces;
+	for (i = 0; i < x.pieces * (d + 1) * dim; i++)
+		if (!(fabs(cp[i]) <= DBL_MAX))
+			st = QAWS_STATUS_NUMERICAL_FAILURE;
+done:
+	qaws_internal_free(h);
+	qaws_internal_free(base);
+	qaws_internal_free(rows);
+	qaws_internal_free(sol);
+	return st;
+}
+
 qaws_status qaws_curve_create_interpolating_degree(
 	qaws_curve** out_curve,
 	qaws_interpolating_degree_desc const* desc)
 {
-	id_ctx x;
-	double *y = NULL, *t = NULL, *h = NULL, *u = NULL, *sol = NULL, *cp = NULL, mean;
-	unsigned int *base = NULL, *order = NULL, n = 0, i, j, a, k, d, dim, closed, unknowns, rows_made = 0, natural;
-	id_row* rows = NULL;
+	double *y = NULL, *t = NULL, *cp = NULL;
+	unsigned int n = 0, i, a, d, dim, closed, natural, pieces = 0;
 	qaws_status st = QAWS_STATUS_OK;
 	if (!out_curve || !desc || !desc->points || desc->point_count < 1)
 		return QAWS_STATUS_INVALID_ARGUMENT;
@@ -457,219 +680,235 @@ qaws_status qaws_curve_create_interpolating_degree(
 				st = QAWS_STATUS_INVALID_ARGUMENT;
 		}
 	}
-	memset(&x, 0, sizeof x);
-	x.d = d;
-	x.m = d / 2;
-	x.mo = (d - 1) / 2;
-	x.dim = dim;
-	x.knots = n;
-	x.pieces = closed ? n : n - 1;
-	x.subbotin = closed && d % 2 == 0;
-	x.nk = x.subbotin ? x.m : x.mo;
-	h = (double*)qaws_internal_malloc(qaws_internal_mul3(sizeof(double), 2, (size_t)n));
-	base = (unsigned int*)qaws_internal_malloc(qaws_internal_mul3(sizeof(unsigned int), 3, (size_t)n + 1));
 	cp = (double*)qaws_internal_malloc(qaws_internal_mul3(sizeof(double), (size_t)dim * (d + 1), n));
-	if (st == QAWS_STATUS_OK && (!h || !base || !cp))
+	if (st == QAWS_STATUS_OK && !cp)
 		st = QAWS_STATUS_ALLOCATION_FAILURE;
+	if (st == QAWS_STATUS_OK)
+		st = id_spline(cp, &pieces, y, t, n, d, dim, closed, desc->start_conditions, desc->start_condition_count,
+			desc->end_conditions, desc->end_condition_count);
 	if (st != QAWS_STATUS_OK)
 		goto done;
-	u = h + n;
-	order = base + 2 * (size_t)n + 2;
-	/* the pieces' lengths, scaled to a mean of 1 (the unknowns' units follow; the result does not) */
-	mean = (t[x.pieces] - t[0]) / x.pieces;
-	for (i = 0; i < x.pieces; i++)
-	{
-		if (x.subbotin)
-		{
-			/* piece i from halfway through gap i - 1 to halfway through gap i, point i inside it */
-			double before = t[i ? i : n] - t[i ? i - 1 : n - 1], after = t[i + 1] - t[i];
-			h[i] = (before + after) / 2.0 / mean;
-			u[i] = before / (before + after);
-		}
-		else
-			h[i] = (t[i + 1] - t[i]) / mean;
-	}
-	x.h = h;
-	x.y = y;
-	x.base = base;
-	id_taylor(&x);
-	/* a natural open curve of two points: the straight segment */
-	if (natural && !closed && n == 2)
-	{
-		for (k = 0; k <= d; k++)
-			for (a = 0; a < dim; a++)
-				cp[dim * k + a] = y[a] + (double)k / (double)d * (y[3 + a] - y[a]);
-		st = id_chain(out_curve, cp, d, dim, 1);
-		goto done;
-	}
-	/* the column order: by knot, interleaved from both ends when closed so the wrap stays in the band */
-	for (i = 0; i < n; i++)
-		order[i] = !closed ? i : (i % 2 == 0 ? i / 2 : n - 1 - i / 2);
-	unknowns = 0;
-	for (i = 0; i < n; i++)
-	{
-		unsigned int q = order[i];
-		base[q] = unknowns;
-		unknowns += x.nk + (d % 2 == 0 && q < x.pieces ? 1u : 0u);
-	}
-	if (unknowns)
-	{
-		unsigned int* pos = base + n + 1; /* each knot's position */
-		unsigned int cap = unknowns + 1;
-		for (i = 0; i < n; i++)
-			pos[order[i]] = i;
-		rows = (id_row*)qaws_internal_malloc(qaws_internal_mul2(sizeof(id_row), cap));
-		sol = (double*)qaws_internal_malloc(qaws_internal_mul3(sizeof(double), dim, unknowns));
-		if (!rows || !sol)
-		{
-			st = QAWS_STATUS_ALLOCATION_FAILURE;
-			goto done;
-		}
-#define ID_NEW(knot) (rows_made < cap ? (memset(&rows[rows_made], 0, sizeof(id_row)), rows[rows_made].anchor = pos[(knot)], \
-			rows[rows_made].seq = rows_made, &rows[rows_made++]) : NULL)
-		if (!closed)
-		{
-			if (natural)
-				for (k = d / 2 + 1; k < d; k++)
-				{
-					id_row* r = ID_NEW(0);
-					qaws_vec3 zero = { 0, 0, 0 };
-					if (r)
-						id_condition(&x, r, 0, k, 0.0, zero);
-				}
-			else
-				for (k = 0; k < desc->start_condition_count; k++)
-				{
-					id_row* r = ID_NEW(0);
-					if (r)
-						id_condition(&x, r, 0, desc->start_conditions[k].order, 0.0, desc->start_conditions[k].value);
-				}
-			if (natural && d % 2 == 0)
-			{
-				/* the degree-th derivative continuous at the second point */
-				id_row* r = ID_NEW(1);
-				if (r)
-				{
-					id_add(&x, r, 0, d, 1.0, 1.0 / pow(h[0], (double)d));
-					id_add(&x, r, 1, d, 0.0, -1.0 / pow(h[1], (double)d));
-				}
-			}
-		}
-		for (i = closed ? 0 : 1; i < (closed ? n : n - 1); i++)
-		{
-			unsigned int before = i ? i - 1 : n - 1;
-			for (k = 1; k < d; k += 2)
-			{
-				id_row* r = ID_NEW(i);
-				if (r)
-				{
-					id_add(&x, r, before, k, 1.0, 1.0 / pow(h[before], (double)k));
-					id_add(&x, r, i, k, 0.0, -1.0 / pow(h[i], (double)k));
-				}
-			}
-			if (x.subbotin)
-			{
-				id_row* r = ID_NEW(i);
-				if (r)
-				{
-					id_add(&x, r, i, 0, u[i], 1.0);
-					for (a = 0; a < dim; a++)
-						r->rhs[a] += y[3 * (size_t)i + a];
-				}
-			}
-		}
-		if (!closed)
-		{
-			if (natural)
-				for (k = d / 2 + 1; k < d; k++)
-				{
-					id_row* r = ID_NEW(n - 1);
-					qaws_vec3 zero = { 0, 0, 0 };
-					if (r)
-						id_condition(&x, r, n - 2, k, 1.0, zero);
-				}
-			else
-				for (k = 0; k < desc->end_condition_count; k++)
-				{
-					id_row* r = ID_NEW(n - 1);
-					if (r)
-						id_condition(&x, r, n - 2, desc->end_conditions[k].order, 1.0, desc->end_conditions[k].value);
-				}
-		}
-#undef ID_NEW
-		if (rows_made != unknowns)
-		{
-			st = QAWS_STATUS_INTERNAL_ERROR;
-			goto done;
-		}
-		/* rows by their knot's position (insertion: they come nearly sorted) */
-		for (i = 1; i < rows_made; i++)
-		{
-			id_row tmp = rows[i];
-			for (j = i; j > 0 && id_row_order(&tmp, &rows[j - 1]); j--)
-				rows[j] = rows[j - 1];
-			rows[j] = tmp;
-		}
-		st = id_solve(rows, unknowns, dim, sol);
-		if (st != QAWS_STATUS_OK)
-			goto done;
-	}
-	/* each piece's Taylor coefficients from its locals, then its Bezier points */
-	for (i = 0; i < x.pieces; i++)
-	{
-		unsigned int next = (i + 1) % n;
-		for (a = 0; a < dim; a++)
-		{
-			double v[ID_MAX + 1], c[ID_MAX + 1];
-			unsigned int l;
-			for (l = 0; l <= d; l++)
-			{
-				unsigned int jj = l <= x.m ? l : l - x.m - 1, knot = l <= x.m ? i : next;
-				double value;
-				if (l <= x.m && jj > x.mo)
-					value = sol[(size_t)a * unknowns + base[i] + x.nk];
-				else if (jj == 0 && !x.subbotin)
-					value = y[3 * (size_t)knot + a];
-				else
-					value = sol[(size_t)a * unknowns + base[knot] + jj - (x.subbotin ? 0u : 1u)];
-				v[l] = value * pow(h[i], 2.0 * jj);
-			}
-			for (k = 0; k <= d; k++)
-			{
-				c[k] = 0.0;
-				for (l = 0; l <= d; l++)
-					c[k] += x.c[k][l] * v[l];
-			}
-			for (k = 0; k <= d; k++)
-			{
-				/* b_k = sum over j <= k of C(k, j) / C(d, j) c_j */
-				double s = 0.0, ratio = 1.0;
-				for (j = 0; j <= k; j++)
-				{
-					s += ratio * c[j];
-					ratio *= (double)(k - j) / (double)(d - j);
-				}
-				cp[((size_t)i * (d + 1) + k) * dim + a] = s;
-			}
-			if (!x.subbotin)
-			{
-				cp[((size_t)i * (d + 1)) * dim + a] = y[3 * (size_t)i + a];
-				cp[((size_t)i * (d + 1) + d) * dim + a] = y[3 * (size_t)next + a];
-			}
-		}
-	}
-	for (i = 0; i < x.pieces * (d + 1) * dim; i++)
-		if (!(fabs(cp[i]) <= DBL_MAX))
-			st = QAWS_STATUS_NUMERICAL_FAILURE;
-	if (st == QAWS_STATUS_OK)
-		st = id_chain(out_curve, cp, d, dim, x.pieces);
+	st = id_chain(out_curve, cp, d, dim, pieces);
 done:
 	qaws_internal_free(y);
 	qaws_internal_free(t);
-	qaws_internal_free(h);
-	qaws_internal_free(base);
 	qaws_internal_free(cp);
+	return st;
+}
+
+/* one direction's parameters (count values, closed count + 1): given, or the lengths along each line scaled to a sum of
+   1 and averaged over the lines; the line of point k at (line * line_stride + k * point_stride) */
+static qaws_status id_grid_parameters(double* t, qaws_scalar const* given, qaws_vec3 const* p, unsigned int count,
+	unsigned int closed, unsigned int lines, size_t line_stride, size_t point_stride, qaws_parameterization pz)
+{
+	unsigned int k, line, used = 0, gaps = count - 1 + closed;
+	if (given)
+	{
+		for (k = 0; k <= gaps; k++)
+		{
+			t[k] = (double)given[k];
+			if (!(fabs(t[k]) <= DBL_MAX) || (k && !(t[k] > t[k - 1])))
+				return QAWS_STATUS_INVALID_ARGUMENT;
+		}
+		return QAWS_STATUS_OK;
+	}
+	for (k = 0; k <= gaps; k++)
+		t[k] = 0.0;
+	for (line = 0; line < lines; line++)
+	{
+		double total = 0.0;
+		for (k = 0; k < gaps; k++)
+		{
+			qaws_vec3 const* a = p + line * line_stride + k * point_stride;
+			qaws_vec3 const* b = p + line * line_stride + ((k + 1) % count) * point_stride;
+			double dx = (double)b->x - (double)a->x, dy = (double)b->y - (double)a->y, dz = (double)b->z - (double)a->z;
+			double l = pz == QAWS_PARAMETERIZATION_UNIFORM ? 1.0 : sqrt(dx * dx + dy * dy + dz * dz);
+			total += pz == QAWS_PARAMETERIZATION_CENTRIPETAL ? sqrt(l) : l;
+		}
+		if (!(total > 0.0) || !(total <= DBL_MAX))
+			continue;
+		used++;
+		for (k = 0; k < gaps; k++)
+		{
+			qaws_vec3 const* a = p + line * line_stride + k * point_stride;
+			qaws_vec3 const* b = p + line * line_stride + ((k + 1) % count) * point_stride;
+			double dx = (double)b->x - (double)a->x, dy = (double)b->y - (double)a->y, dz = (double)b->z - (double)a->z;
+			double l = pz == QAWS_PARAMETERIZATION_UNIFORM ? 1.0 : sqrt(dx * dx + dy * dy + dz * dz);
+			t[k + 1] += (pz == QAWS_PARAMETERIZATION_CENTRIPETAL ? sqrt(l) : l) / total;
+		}
+	}
+	if (!used)
+		return QAWS_STATUS_DEGENERATE_CURVE;
+	for (k = 1; k <= gaps; k++)
+	{
+		if (!(t[k] > 0.0))
+			return QAWS_STATUS_DEGENERATE_CURVE;
+		t[k] = t[k - 1] + t[k] / used;
+	}
+	return QAWS_STATUS_OK;
+}
+
+/* the joins of one direction's pieces, scaled onto [0, 1], each repeated d times (d + 1 at the ends) */
+static void id_grid_knots(qaws_scalar* knots, double const* t, unsigned int count, unsigned int closed, unsigned int d)
+{
+	unsigned int pieces = closed ? count : count - 1, i, r, at = 0;
+	double first, span;
+	if (closed && d % 2 == 0)
+		first = (t[0] - (t[count] - t[count - 1])) * 0.5 + t[0] * 0.5;
+	else
+		first = t[0];
+	span = t[pieces] - t[0];
+	for (i = 0; i <= pieces; i++)
+	{
+		double b = closed && d % 2 == 0 ? (i < count ? (t[i ? i - 1 : 0] + t[i]) / 2.0 : first + span) : t[i];
+		if (closed && d % 2 == 0 && i == 0)
+			b = first;
+		b = (b - first) / span;
+		b = i == 0 ? 0.0 : i == pieces ? 1.0 : b;
+		for (r = 0; r < (i == 0 || i == pieces ? d + 1 : d); r++)
+			knots[at++] = (qaws_scalar)b;
+	}
+}
+
+/* one direction's splines through `lines` lines of count points (3 doubles each, line l at in + l * count * 3), into
+   lines of pieces * d + 1 points (out, the same layout), the points shared between pieces averaged */
+static qaws_status id_grid_lines(double* out, double* cp, double* y, double const* in, double const* t, unsigned int lines,
+	unsigned int count, unsigned int closed, unsigned int d)
+{
+	unsigned int line, pieces = 0, k, j, a;
+	for (line = 0; line < lines; line++)
+	{
+		size_t len;
+		double* o;
+		qaws_status st;
+		memcpy(y, in + (size_t)line * count * 3, sizeof(double) * 3 * count);
+		st = id_spline(cp, &pieces, y, t, count, d, 3, closed, NULL, 0, NULL, 0);
+		if (st != QAWS_STATUS_OK)
+			return st;
+		len = (size_t)pieces * d + 1;
+		o = out + (size_t)line * len * 3;
+		for (k = 0; k < pieces; k++)
+			for (j = 0; j <= d; j++)
+				for (a = 0; a < 3; a++)
+				{
+					double v = cp[((size_t)k * (d + 1) + j) * 3 + a];
+					size_t at = ((size_t)k * d + j) * 3 + a;
+					o[at] = j == 0 && k ? (o[at] + v) / 2.0 : v;
+				}
+		if (closed)
+			for (a = 0; a < 3; a++)
+				o[a] = o[(len - 1) * 3 + a] = (o[a] + o[(len - 1) * 3 + a]) / 2.0;
+	}
+	return QAWS_STATUS_OK;
+}
+
+qaws_status qaws_surface_create_interpolating_grid(
+	qaws_surface** out_surface,
+	qaws_interpolating_grid_desc const* desc)
+{
+	unsigned int nu, nv, du, dv, uc, vc, pu, pv, lu, lv, i, j;
+	double *tu = NULL, *tv = NULL, *grid = NULL, *rows = NULL, *cols = NULL, *net = NULL, *cp = NULL, *y = NULL;
+	qaws_scalar *ku = NULL, *kv = NULL;
+	qaws_vec3* ctrl = NULL;
+	qaws_status st = QAWS_STATUS_OK;
+	if (!out_surface || !desc || !desc->points)
+		return QAWS_STATUS_INVALID_ARGUMENT;
+	*out_surface = NULL;
+	nu = desc->u_count;
+	nv = desc->v_count;
+	du = desc->u_degree;
+	dv = desc->v_degree;
+	uc = desc->u_closed != 0;
+	vc = desc->v_closed != 0;
+	if (du < 1 || du > ID_MAX || dv < 1 || dv > ID_MAX)
+		return QAWS_STATUS_INVALID_DEGREE;
+	if (nu < 2 + uc || nv < 2 + vc)
+		return QAWS_STATUS_DEGENERATE_CURVE;
+	for (i = 0; i < nu * nv; i++)
+		if (!(fabs((double)desc->points[i].x) <= DBL_MAX) || !(fabs((double)desc->points[i].y) <= DBL_MAX) ||
+			!(fabs((double)desc->points[i].z) <= DBL_MAX))
+			return QAWS_STATUS_INVALID_ARGUMENT;
+	pu = uc ? nu : nu - 1;
+	pv = vc ? nv : nv - 1;
+	lu = pu * du + 1;
+	lv = pv * dv + 1;
+	tu = (double*)qaws_internal_malloc(qaws_internal_mul2(sizeof(double), (size_t)nu + nv + 2));
+	grid = (double*)qaws_internal_malloc(qaws_internal_mul3(sizeof(double), 3, (size_t)nu * nv));
+	rows = (double*)qaws_internal_malloc(qaws_internal_mul3(sizeof(double), 3 * (size_t)nu, lv));
+	cols = (double*)qaws_internal_malloc(qaws_internal_mul3(sizeof(double), 3 * (size_t)lv, nu));
+	net = (double*)qaws_internal_malloc(qaws_internal_mul3(sizeof(double), 3 * (size_t)lv, lu));
+	cp = (double*)qaws_internal_malloc(qaws_internal_mul3(sizeof(double), 3 * (size_t)(nu > nv ? nu : nv), ID_MAX + 1));
+	y = (double*)qaws_internal_malloc(qaws_internal_mul2(sizeof(double), 3 * (size_t)(nu > nv ? nu : nv) + 3));
+	ku = (qaws_scalar*)qaws_internal_malloc(qaws_internal_mul2(sizeof(qaws_scalar), (size_t)lu + du + 1 + lv + dv + 1));
+	ctrl = (qaws_vec3*)qaws_internal_malloc(qaws_internal_mul3(sizeof(qaws_vec3), lu, lv));
+	if (!tu || !grid || !rows || !cols || !net || !cp || !y || !ku || !ctrl)
+		st = QAWS_STATUS_ALLOCATION_FAILURE;
+	if (st == QAWS_STATUS_OK)
+	{
+		tv = tu + nu + 1;
+		kv = ku + lu + du + 1;
+		st = id_grid_parameters(tu, desc->u_parameters, desc->points, nu, uc, nv, 1, nv, desc->parameterization);
+	}
+	if (st == QAWS_STATUS_OK)
+		st = id_grid_parameters(tv, desc->v_parameters, desc->points, nv, vc, nu, nv, 1, desc->parameterization);
+	for (i = 0; st == QAWS_STATUS_OK && i < nu * nv; i++)
+	{
+		grid[3 * (size_t)i] = (double)desc->points[i].x;
+		grid[3 * (size_t)i + 1] = (double)desc->points[i].y;
+		grid[3 * (size_t)i + 2] = (double)desc->points[i].z;
+	}
+	/* along v, row by row; then along u, through each column of the rows' control points */
+	if (st == QAWS_STATUS_OK)
+		st = id_grid_lines(rows, cp, y, grid, tv, nu, nv, vc, dv);
+	for (i = 0; st == QAWS_STATUS_OK && i < nu; i++)
+		for (j = 0; j < lv; j++)
+			memcpy(cols + ((size_t)j * nu + i) * 3, rows + ((size_t)i * lv + j) * 3, sizeof(double) * 3);
+	if (st == QAWS_STATUS_OK)
+		st = id_grid_lines(net, cp, y, cols, tu, lv, nu, uc, du);
+	if (st == QAWS_STATUS_OK)
+	{
+		qaws_surface_bspline_desc b;
+		for (i = 0; i < lu; i++)
+			for (j = 0; j < lv; j++)
+			{
+				double const* q = net + ((size_t)j * lu + i) * 3;
+				ctrl[(size_t)i * lv + j].x = (qaws_scalar)q[0];
+				ctrl[(size_t)i * lv + j].y = (qaws_scalar)q[1];
+				ctrl[(size_t)i * lv + j].z = (qaws_scalar)q[2];
+			}
+		/* the grid's own points back exactly at the joins' corners */
+		if (!(uc && du % 2 == 0) && !(vc && dv % 2 == 0))
+			for (i = 0; i < nu; i++)
+				for (j = 0; j < nv; j++)
+					ctrl[(size_t)i * du * lv + (size_t)j * dv] = desc->points[(size_t)i * nv + j];
+		if (uc && !(du % 2 == 0) && !(vc && dv % 2 == 0))
+			for (j = 0; j < nv; j++)
+				ctrl[(size_t)nu * du * lv + (size_t)j * dv] = desc->points[j];
+		if (vc && !(dv % 2 == 0) && !(uc && du % 2 == 0))
+			for (i = 0; i <= pu; i++)
+				ctrl[(size_t)i * du * lv + (size_t)nv * dv] = desc->points[(size_t)(i % nu) * nv];
+		id_grid_knots(ku, tu, nu, uc, du);
+		id_grid_knots(kv, tv, nv, vc, dv);
+		memset(&b, 0, sizeof b);
+		b.u_degree = du;
+		b.v_degree = dv;
+		b.control_points = ctrl;
+		b.u_point_count = lu;
+		b.v_point_count = lv;
+		b.u_knots = ku;
+		b.u_knot_count = lu + du + 1;
+		b.v_knots = kv;
+		b.v_knot_count = lv + dv + 1;
+		st = qaws_surface_create_bspline(out_surface, &b);
+	}
+	qaws_internal_free(tu);
+	qaws_internal_free(grid);
 	qaws_internal_free(rows);
-	qaws_internal_free(sol);
+	qaws_internal_free(cols);
+	qaws_internal_free(net);
+	qaws_internal_free(cp);
+	qaws_internal_free(y);
+	qaws_internal_free(ku);
+	qaws_internal_free(ctrl);
 	return st;
 }

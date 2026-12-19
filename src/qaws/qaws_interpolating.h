@@ -151,4 +151,50 @@ qaws_status qaws_curve_create_interpolating_degree(
 	qaws_curve** out_curve,
 	qaws_interpolating_degree_desc const* desc);
 
+/*
+ * Interpolating surface of chosen degrees through a grid of 3D points: the
+ * tensor product of the splines above, natural ends (or periodic across a
+ * closed direction), so every row of points lies on a spline of degree
+ * v_degree and every column on one of degree u_degree, C(degree - 1) along
+ * each. points: u_count * v_count, row major, v fastest (point (i, j) at
+ * points[i * v_count + j]).
+ *
+ * The parameters along each direction are `u_parameters` / `v_parameters`
+ * (increasing; count values, closed: count + 1, the last closing the loop)
+ * or, without them, `parameterization`'s lengths along each line of the
+ * grid, each line's scaled to a sum of 1 and averaged over the lines (lines
+ * of zero length, a pole, left out). The result is a B-spline surface over
+ * [0, 1] x [0, 1], the parameters scaled onto it: point (i, j) is at
+ * (u_i, v_j) (a closed even degree: inside its patch, the joins halfway
+ * between the parameters, as for the curves). Its knots repeat `degree`
+ * times at each join, so it holds the patches exactly; the surface is
+ * C(degree - 1) there all the same.
+ *
+ * Returns INVALID_ARGUMENT for a NULL or non-finite input or parameters not
+ * increasing, INVALID_DEGREE for a degree outside 1 to 16,
+ * DEGENERATE_CURVE for fewer than 2 rows or columns (3 across a closed
+ * direction) or a direction whose averaged lengths have a zero gap, and
+ * NUMERICAL_FAILURE when a solve is singular.
+ */
+
+typedef struct qaws_interpolating_grid_desc
+{
+	qaws_vec3 const* points;            /* u_count * v_count, row major, v fastest */
+	unsigned int u_count;
+	unsigned int v_count;
+	unsigned int u_degree;
+	unsigned int v_degree;
+	qaws_scalar const* u_parameters;    /* optional, see above */
+	qaws_scalar const* v_parameters;    /* optional, see above */
+	qaws_parameterization parameterization;
+	int u_closed;                       /* non-zero: the last row joins the first */
+	int v_closed;                       /* non-zero: the last column joins the first */
+} qaws_interpolating_grid_desc;
+
+struct qaws_surface;
+
+qaws_status qaws_surface_create_interpolating_grid(
+	struct qaws_surface** out_surface,
+	qaws_interpolating_grid_desc const* desc);
+
 #endif /* QAWS_INTERPOLATING_H */

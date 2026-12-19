@@ -132,3 +132,47 @@ degree hold to about 1e-10 of the points' size. High degrees on few points may h
 | `QAWS_STATUS_DEGENERATE_CURVE` | fewer than 2 distinct points remain (closed: 3) |
 | `QAWS_STATUS_NUMERICAL_FAILURE` | the system is singular or its solution not finite |
 | `QAWS_STATUS_ALLOCATION_FAILURE` | allocation failed |
+
+## qaws_surface_create_interpolating_grid
+
+```c
+typedef struct qaws_interpolating_grid_desc {
+    qaws_vec3 const* points;            /* u_count * v_count, row major, v fastest */
+    unsigned int u_count;
+    unsigned int v_count;
+    unsigned int u_degree;
+    unsigned int v_degree;
+    qaws_scalar const* u_parameters;    /* optional */
+    qaws_scalar const* v_parameters;    /* optional */
+    qaws_parameterization parameterization;
+    int u_closed;                       /* non-zero: the last row joins the first */
+    int v_closed;                       /* non-zero: the last column joins the first */
+} qaws_interpolating_grid_desc;
+
+qaws_status qaws_surface_create_interpolating_grid(
+    struct qaws_surface** out_surface,
+    qaws_interpolating_grid_desc const* desc);
+```
+
+The tensor product of `qaws_curve_create_interpolating_degree`'s splines through a grid of 3D points: every row of
+points lies on a spline of degree `v_degree`, every column on one of degree `u_degree`, natural ends (periodic across a
+closed direction, an even degree's joins then halfway between the points). Point (i, j) is `points[i * v_count + j]`.
+
+The parameters along a direction are `u_parameters` / `v_parameters` (increasing; `count` values, closed `count + 1`)
+or, without them, `parameterization`'s lengths along each line of the grid, each line's scaled to a sum of 1 and
+averaged over the lines; lines of zero length (a pole) are left out.
+
+The result is a B-spline surface ([surface_families.md](surface_families.md)) over [0, 1] x [0, 1], the parameters
+scaled onto it: point (i, j) is at (u_i, v_j), its corner of the patches exact. Its knots repeat `degree` times at each
+join, so it holds the polynomial patches exactly; the surface is C(degree - 1) across the joins all the same. The
+solve runs along v for each row, then along u through each column of the rows' control points: the interpolation is
+linear, so that is the tensor-product interpolant.
+
+| Status | When |
+|---|---|
+| `QAWS_STATUS_OK` | created |
+| `QAWS_STATUS_INVALID_ARGUMENT` | a NULL pointer, a non-finite coordinate or parameter, parameters not increasing |
+| `QAWS_STATUS_INVALID_DEGREE` | a degree 0 or above 16 |
+| `QAWS_STATUS_DEGENERATE_CURVE` | fewer than 2 rows or columns (3 across a closed direction), or a zero gap in a direction's averaged lengths |
+| `QAWS_STATUS_NUMERICAL_FAILURE` | a solve is singular |
+| `QAWS_STATUS_ALLOCATION_FAILURE` | allocation failed |
