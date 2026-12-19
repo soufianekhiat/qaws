@@ -1,4 +1,6 @@
 #include "qaws_export.h"
+#include <float.h>
+#include <math.h>
 #include "internal/qaws_internal_memory.h"
 #include "qaws_bezier.h"
 #include "qaws_bspline.h"
@@ -38,72 +40,56 @@ static qaws_scalar scalar_floor(qaws_scalar x)
    b is size x dim_count (column-major per dimension: b[d * size + i]).
    Solution is written back into b.
    Returns QAWS_STATUS_OK on success, QAWS_STATUS_NUMERICAL_FAILURE if singular. */
-static qaws_status solve_linear_system(
-	qaws_scalar* A,
-	qaws_scalar* b,
-	unsigned int size,
-	unsigned int dim_count)
+/* LU with partial pivoting of the size x size matrix A (row major), in place; 0 when a pivot is below 1e-14 of the
+   matrix's largest entry */
+static int fit_lu(double* A, unsigned int* piv, unsigned int size)
 {
-	unsigned int i, j, k, d;
-
+	unsigned int i, j, k;
+	double big = 0.0;
+	for (i = 0; i < size * size; i++)
+		big = fabs(A[i]) > big ? fabs(A[i]) : big;
 	for (i = 0; i < size; i++) {
-		/* Partial pivoting: find row with largest absolute value in column i */
 		unsigned int max_row = i;
-		qaws_scalar max_val = A[i * size + i];
-		qaws_scalar tmp;
-
-		if (max_val < (qaws_scalar)0.0)
-			max_val = -max_val;
-
-		for (k = i + 1; k < size; k++) {
-			qaws_scalar v = A[k * size + i];
-			if (v < (qaws_scalar)0.0)
-				v = -v;
-			if (v > max_val) {
-				max_val = v;
+		double max_val = fabs(A[(size_t)i * size + i]);
+		for (k = i + 1; k < size; k++)
+			if (fabs(A[(size_t)k * size + i]) > max_val) {
+				max_val = fabs(A[(size_t)k * size + i]);
 				max_row = k;
 			}
-		}
-
-		if (max_val < (qaws_scalar)1e-12)
-			return QAWS_STATUS_NUMERICAL_FAILURE;
-
-		/* Swap rows i and max_row in A and b */
-		if (max_row != i) {
+		if (!(max_val > 1e-14 * big))
+			return 0;
+		piv[i] = max_row;
+		if (max_row != i)
 			for (j = 0; j < size; j++) {
-				tmp = A[i * size + j];
-				A[i * size + j] = A[max_row * size + j];
-				A[max_row * size + j] = tmp;
+				double t = A[(size_t)i * size + j];
+				A[(size_t)i * size + j] = A[(size_t)max_row * size + j];
+				A[(size_t)max_row * size + j] = t;
 			}
-			for (d = 0; d < dim_count; d++) {
-				tmp = b[d * size + i];
-				b[d * size + i] = b[d * size + max_row];
-				b[d * size + max_row] = tmp;
-			}
-		}
-
-		/* Eliminate below */
 		for (k = i + 1; k < size; k++) {
-			qaws_scalar factor = A[k * size + i] / A[i * size + i];
-			A[k * size + i] = (qaws_scalar)0.0;
-			for (j = i + 1; j < size; j++)
-				A[k * size + j] -= factor * A[i * size + j];
-			for (d = 0; d < dim_count; d++)
-				b[d * size + k] -= factor * b[d * size + i];
+			double f = A[(size_t)k * size + i] /= A[(size_t)i * size + i];
+			if (f != 0.0)
+				for (j = i + 1; j < size; j++)
+					A[(size_t)k * size + j] -= f * A[(size_t)i * size + j];
 		}
 	}
+	return 1;
+}
 
-	/* Back substitution */
-	for (d = 0; d < dim_count; d++) {
-		for (i = size; i-- > 0; ) {
-			qaws_scalar sum = b[d * size + i];
-			for (j = i + 1; j < size; j++)
-				sum -= A[i * size + j] * b[d * size + j];
-			b[d * size + i] = sum / A[i * size + i];
-		}
+static void fit_lu_solve(double const* A, unsigned int const* piv, unsigned int size, double* b)
+{
+	unsigned int i, j;
+	for (i = 0; i < size; i++) {
+		double t = b[piv[i]];
+		b[piv[i]] = b[i];
+		b[i] = t;
+		for (j = 0; j < i; j++)
+			b[i] -= A[(size_t)i * size + j] * b[j];
 	}
-
-	return QAWS_STATUS_OK;
+	for (i = size; i-- > 0; ) {
+		for (j = i + 1; j < size; j++)
+			b[i] -= A[(size_t)i * size + j] * b[j];
+		b[i] /= A[(size_t)i * size + i];
+	}
 }
 
 /* -------------------------------------------------------------------------- */
@@ -124,8 +110,13 @@ qaws_status qaws_curve_fit_bspline(
 
 	qaws_scalar* params  = NULL;  /* m parameter values */
 	qaws_scalar* knots   = NULL;  /* n + p + 1 knots */
-	qaws_scalar* NtN     = NULL;  /* sys_size x sys_size normal matrix */
-	qaws_scalar* rhs     = NULL;  /* dim_count x sys_size right-hand side */
+	double* A            = NULL;  /* sys_size x sys_size: the collocation or normal matrix, then its LU */
+	double* B            = NULL;  /* the interior points' p + 1 basis values */
+	double* R            = NULL;  /* dim_count x (m - 2): the interior points less the end control points */
+	double* sol          = NULL;  /* dim_count x sys_size: the interior control points less the first point */
+	double* res          = NULL;  /* a residual and a correction */
+	unsigned int* spans  = NULL;
+	unsigned int* piv    = NULL;
 	qaws_scalar* basis   = NULL;  /* p + 1 basis function values */
 	qaws_scalar* ctrl    = NULL;  /* n * dim_count control point scalars */
 	qaws_status status = QAWS_STATUS_OK;
@@ -212,74 +203,90 @@ qaws_status qaws_curve_fit_bspline(
 		}
 	}
 
-	/* --- Step 3: Build normal equations N^T N Q = N^T R ---------------- */
+	/* --- Steps 3 and 4: the interior control points ------------------ */
+	/* In double, about the first point (a B-spline moved is the fit moved, so a curve far from the origin costs no
+	   digits). An interpolation (n = m) solves its square collocation system, a fit its normal equations N^T N Q =
+	   N^T R; either refined twice against its own residual. */
 
 	basis = (qaws_scalar*)qaws_internal_malloc(qaws_internal_mul2(sizeof(qaws_scalar), ((size_t)(p + 1))));
 	if (!basis) { status = QAWS_STATUS_ALLOCATION_FAILURE; goto cleanup; }
 
 	if (sys_size > 0) {
-		NtN = (qaws_scalar*)qaws_internal_zalloc(
-			qaws_internal_mul2((size_t)sys_size, (size_t)sys_size), sizeof(qaws_scalar));
-		if (!NtN) { status = QAWS_STATUS_ALLOCATION_FAILURE; goto cleanup; }
+		unsigned int rows = m - 2, step, ci;
+		int square = n == m;
+		spans = (unsigned int*)qaws_internal_malloc(qaws_internal_mul2(sizeof(unsigned int), rows));
+		B = (double*)qaws_internal_malloc(qaws_internal_mul3(sizeof(double), rows, (size_t)p + 1));
+		R = (double*)qaws_internal_malloc(qaws_internal_mul3(sizeof(double), rows, dim_count));
+		A = (double*)qaws_internal_zalloc(qaws_internal_mul2((size_t)sys_size, (size_t)sys_size), sizeof(double));
+		piv = (unsigned int*)qaws_internal_malloc(qaws_internal_mul2(sizeof(unsigned int), sys_size));
+		sol = (double*)qaws_internal_malloc(qaws_internal_mul3(sizeof(double), sys_size, dim_count));
+		res = (double*)qaws_internal_malloc(qaws_internal_mul2(sizeof(double), (size_t)rows + sys_size));
+		if (!spans || !B || !R || !A || !piv || !sol || !res) { status = QAWS_STATUS_ALLOCATION_FAILURE; goto cleanup; }
 
-		rhs = (qaws_scalar*)qaws_internal_zalloc(
-			qaws_internal_mul2((size_t)dim_count, (size_t)sys_size), sizeof(qaws_scalar));
-		if (!rhs) { status = QAWS_STATUS_ALLOCATION_FAILURE; goto cleanup; }
-
-		/* For each interior data point k = 1..m-2, compute basis and
-		   accumulate into the normal equations. */
+		/* each interior point's basis, and R_k = D_k - c - N_{n-1,p}(t_k) (D_{m-1} - c), c = D_0 */
 		for (k = 1; k < m - 1; k++) {
-			unsigned int span = qaws_internal_find_knot_span(
-				knots, knot_count, p, n, params[k]);
-
-			qaws_internal_bspline_basis(
-				basis, knots, knot_count, p, span, params[k]);
-
-			/* Compute R_k = D_k - N_{0,p}(t_k)*D_0 - N_{n-1,p}(t_k)*D_{m-1}
-			   for each dimension. */
+			double* bk = B + (size_t)(k - 1) * (p + 1);
+			spans[k - 1] = qaws_internal_find_knot_span(knots, knot_count, p, n, params[k]);
+			qaws_internal_bspline_basis(basis, knots, knot_count, p, spans[k - 1], params[k]);
+			for (j = 0; j <= p; j++)
+				bk[j] = (double)basis[j];
 			for (d = 0; d < dim_count; d++) {
-				qaws_scalar r_kd = data[k * dim_count + d];
-
-				/* Subtract endpoint contributions */
-				for (j = 0; j <= p; j++) {
-					int cp_idx = (int)span - (int)p + (int)j;
-					if (cp_idx == 0) {
-						r_kd -= basis[j] * data[0 * dim_count + d];
-					} else if (cp_idx == (int)(n - 1)) {
-						r_kd -= basis[j] * data[(m - 1) * dim_count + d];
-					}
-				}
-
-				/* Accumulate into rhs: for each interior CP index i in [1..n-2] */
-				for (j = 0; j <= p; j++) {
-					int cp_idx = (int)span - (int)p + (int)j;
-					if (cp_idx >= 1 && cp_idx <= (int)(n - 2)) {
-						unsigned int ii = (unsigned int)(cp_idx - 1);
-						rhs[d * sys_size + ii] += basis[j] * r_kd;
-					}
-				}
+				double r_kd = (double)data[k * dim_count + d] - (double)data[d];
+				for (j = 0; j <= p; j++)
+					if (spans[k - 1] - p + j == n - 1)
+						r_kd -= bk[j] * ((double)data[(m - 1) * dim_count + d] - (double)data[d]);
+				R[(size_t)d * rows + (k - 1)] = r_kd;
 			}
-
-			/* Accumulate into NtN: for each pair of interior CP indices */
 			for (i = 0; i <= p; i++) {
-				int ci = (int)span - (int)p + (int)i;
-				if (ci < 1 || ci > (int)(n - 2))
+				ci = spans[k - 1] - p + i;
+				if (ci < 1 || ci > n - 2)
 					continue;
-				for (j = 0; j <= p; j++) {
-					int cj = (int)span - (int)p + (int)j;
-					if (cj < 1 || cj > (int)(n - 2))
-						continue;
-					NtN[(unsigned int)(ci - 1) * sys_size + (unsigned int)(cj - 1)]
-						+= basis[i] * basis[j];
-				}
+				if (square)
+					A[(size_t)(k - 1) * sys_size + (ci - 1)] = bk[i];
+				else
+					for (j = 0; j <= p; j++) {
+						unsigned int cj = spans[k - 1] - p + j;
+						if (cj >= 1 && cj <= n - 2)
+							A[(size_t)(ci - 1) * sys_size + (cj - 1)] += bk[i] * bk[j];
+					}
 			}
 		}
+		if (!fit_lu(A, piv, sys_size)) { status = QAWS_STATUS_NUMERICAL_FAILURE; goto cleanup; }
 
-		/* --- Step 4: Solve ------------------------------------------------- */
-
-		status = solve_linear_system(NtN, rhs, sys_size, dim_count);
-		if (status != QAWS_STATUS_OK)
-			goto cleanup;
+		for (d = 0; d < dim_count; d++) {
+			double* x = sol + (size_t)d * sys_size;
+			double const* rd = R + (size_t)d * rows;
+			memset(x, 0, sizeof(double) * sys_size);
+			for (step = 0; step < 3; step++) {
+				/* the residual of the points R - N Q, then (a fit) N^T of it: the correction's right-hand side */
+				double* g = res + rows;
+				for (k = 0; k < rows; k++) {
+					double e = rd[k];
+					for (j = 0; j <= p; j++) {
+						ci = spans[k] - p + j;
+						if (ci >= 1 && ci <= n - 2)
+							e -= B[(size_t)k * (p + 1) + j] * x[ci - 1];
+					}
+					res[k] = e;
+				}
+				if (square)
+					memcpy(g, res, sizeof(double) * sys_size);
+				else {
+					memset(g, 0, sizeof(double) * sys_size);
+					for (k = 0; k < rows; k++)
+						for (j = 0; j <= p; j++) {
+							ci = spans[k] - p + j;
+							if (ci >= 1 && ci <= n - 2)
+								g[ci - 1] += B[(size_t)k * (p + 1) + j] * res[k];
+						}
+				}
+				fit_lu_solve(A, piv, sys_size, g);
+				for (i = 0; i < sys_size; i++)
+					x[i] += g[i];
+			}
+			for (i = 0; i < sys_size; i++)
+				if (!(fabs(x[i]) <= DBL_MAX)) { status = QAWS_STATUS_NUMERICAL_FAILURE; goto cleanup; }
+		}
 	}
 
 	/* --- Step 5: Assemble control points ------------------------------- */
@@ -298,7 +305,7 @@ qaws_status qaws_curve_fit_bspline(
 	/* Interior control points from solved system */
 	for (i = 0; i < sys_size; i++) {
 		for (d = 0; d < dim_count; d++)
-			ctrl[(i + 1) * dim_count + d] = rhs[d * sys_size + i];
+			ctrl[(i + 1) * dim_count + d] = (qaws_scalar)(sol[(size_t)d * sys_size + i] + (double)data[d]);
 	}
 
 	/* --- Create B-spline curve ----------------------------------------- */
@@ -320,8 +327,13 @@ qaws_status qaws_curve_fit_bspline(
 cleanup:
 	qaws_internal_free(params);
 	qaws_internal_free(knots);
-	qaws_internal_free(NtN);
-	qaws_internal_free(rhs);
+	qaws_internal_free(A);
+	qaws_internal_free(B);
+	qaws_internal_free(R);
+	qaws_internal_free(sol);
+	qaws_internal_free(res);
+	qaws_internal_free(spans);
+	qaws_internal_free(piv);
 	qaws_internal_free(basis);
 	qaws_internal_free(ctrl);
 	return status;

@@ -257,6 +257,13 @@ a new order, and the binary interface changes. Release notes:
 
 ### Fixed
 
+- `qaws_curve_fit_bspline` solves in double about the first point, an
+  interpolation (as many control points as points) through its square
+  collocation system rather than the normal equations, refined twice, with a
+  pivot test relative to the matrix: degree 9 through 200 points near 1e5
+  missed them by 2.6e-7 and now by the coordinates' rounding, and degree 13
+  through 200 points, refused as singular, now builds.
+
 - `qaws_curve_compute_bounds_2d/3d` on Bezier, rational Bezier, B-spline and
   NURBS curves returns the true box (each span's ends and the roots of each
   coordinate's derivative); 64 samples per span could miss an extreme between

@@ -14,6 +14,9 @@
  *   - surfaces through grids: a tensor polynomial of half the degrees comes
  *     back, closed directions (odd and even degrees) through their points,
  *     invalid input
+ *   - qaws_curve_fit_bspline interpolating (as many control points as points)
+ *     at degree 13 through 200 points far from the origin: builds, through
+ *     its points to the coordinates' rounding
  */
 
 #include "test_common.h"
@@ -523,6 +526,45 @@ static void test_grid(void)
 	}
 }
 
+static void test_fit_interpolating(void)
+{
+	static qaws_vec2 p[200];
+	qaws_bspline_fit_desc d;
+	qaws_curve* c = NULL;
+	double off = 0.0, offset = sizeof(qaws_scalar) == sizeof(double) ? 1e5 : 10.0;
+	qaws_scalar params[200];
+	unsigned int i;
+	for (i = 0; i < 200; i++)
+	{
+		double t = i / 199.0;
+		p[i].x = (qaws_scalar)(offset + 3 * t + 0.1 * sin(17 * t));
+		p[i].y = (qaws_scalar)(sin(9 * t) + 0.2 * cos(31 * t));
+	}
+	memset(&d, 0, sizeof d);
+	d.dimension = QAWS_DIMENSION_2D;
+	d.data_points = p;
+	d.data_point_count = 200;
+	d.degree = 13;
+	d.control_point_count = 200;
+	for (i = 0; i < 200; i++)
+		params[i] = (qaws_scalar)(i / 199.0);
+	d.parameters = params;
+	TEST_ASSERT(qaws_curve_fit_bspline(&c, &d) == QAWS_STATUS_OK, "fit: degree 13 interpolating 200 points builds");
+	if (!c)
+		return;
+	for (i = 0; i < 200; i++)
+	{
+		off = fmax(off, fabs(id_eval(c, 2, (double)params[i], 0, QAWS_EVAL_FLAG_POSITION, 0) - (double)p[i].x));
+		off = fmax(off, fabs(id_eval(c, 2, (double)params[i], 1, QAWS_EVAL_FLAG_POSITION, 0) - (double)p[i].y));
+	}
+	{
+		char msg[120];
+		snprintf(msg, sizeof msg, "fit: degree 13 interpolating 200 points, through them (%.3g)", off);
+		TEST_ASSERT(off <= (sizeof(qaws_scalar) == sizeof(double) ? 1e-9 : 2e-3), msg);
+	}
+	qaws_curve_destroy(c);
+}
+
 int test_185_interpolating_degree_main(void)
 {
 	g_pass = 0;
@@ -534,6 +576,7 @@ int test_185_interpolating_degree_main(void)
 	test_high_degree();
 	test_edge_cases();
 	test_grid();
+	test_fit_interpolating();
 	printf("  Results: %d passed, %d failed\n", g_pass, g_fail);
 	return g_fail;
 }
