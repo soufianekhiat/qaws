@@ -59,3 +59,76 @@ every method. The points are read during the call only. Destroy the result with 
 
 `*out_curve` is set to NULL once the pointers are checked. There is no allocator-taking form: memory comes from the
 thread or default allocator ([alloc.md](alloc.md)).
+
+## qaws_curve_create_interpolating_degree
+
+```c
+typedef struct qaws_spline_end_condition {
+    unsigned int order;                 /* derivative order, 1 to degree - 1 */
+    qaws_vec3 value;                    /* that derivative along the composite's parameter (z unused in 2D) */
+} qaws_spline_end_condition;
+
+typedef struct qaws_interpolating_degree_desc {
+    qaws_dimension dimension;
+    void const* points;                 /* point_count qaws_vec2 or qaws_vec3 */
+    unsigned int point_count;
+    unsigned int degree;
+    qaws_scalar const* parameters;      /* optional */
+    qaws_parameterization parameterization;
+    qaws_spline_end_condition const* start_conditions;
+    unsigned int start_condition_count;
+    qaws_spline_end_condition const* end_conditions;
+    unsigned int end_condition_count;
+    int closed;                         /* non-zero: the last point joins the first */
+} qaws_interpolating_degree_desc;
+
+qaws_status qaws_curve_create_interpolating_degree(
+    qaws_curve** out_curve,
+    qaws_interpolating_degree_desc const* desc);
+```
+
+A spline of degree 1 to 16 (`QAWS_CORE_MAX_DEGREE`) through 2D or 3D points: polynomial pieces, C(degree - 1) where
+they join, one per pair of consecutive points (closed: also from the last back to the first). The result is a
+composite of degree-`degree` Bezier segments, one per piece; point i is at composite parameter i.
+
+| Member | Meaning |
+|---|---|
+| `dimension` | `QAWS_DIMENSION_2D` or `_3D`: `points` holds `qaws_vec2` or `qaws_vec3` |
+| `points`, `point_count` | the points, finite |
+| `degree` | 1 to 16 |
+| `parameters` | optional, increasing: `point_count` values, closed `point_count + 1` (the last closes the loop). They set the pieces' relative lengths |
+| `parameterization` | without `parameters`: `DEFAULT` and `CHORDAL` chord lengths, `UNIFORM` equal steps, `CENTRIPETAL` square roots of the chord lengths. Consecutive duplicate points are then dropped (closed: also trailing points equal to the first) |
+| `start_conditions`, `end_conditions` | an open curve's end derivatives: `degree - 1` in all, orders 1 to `degree - 1`, distinct at each end. None (both counts 0): natural ends |
+| `closed` | non-zero: periodic, C(degree - 1) across the first point too; takes no end conditions |
+
+A condition's value is the derivative along the composite's parameter. A segment's parameter runs over [0, 1] across
+its piece, so a derivative along the parameters is the composite's over the piece's length to the derivative's order.
+A clamped cubic is order 1 at both ends; a clamped quintic orders 1 and 2 at both ends; one end clamped, the other
+natural, gives each end its own orders (values 0 for the natural ones).
+
+Natural ends: the derivatives of orders `degree / 2 + 1` to `degree - 1` vanish at both ends. An even degree's count
+is then one short, so the `degree`-th derivative is also continuous at the second point. A natural open curve of two
+points is the straight segment.
+
+A closed curve of even degree has its joins halfway between consecutive points in parameter, each point inside its own
+piece: periodic even-degree interpolation at the joins may have no solution (a quadratic through an even number of
+equally spaced points), with the joins between the points one always exists. Point i is then inside composite segment
+i, at the share of the half gaps before it.
+
+The solve takes the even derivatives at the joins as unknowns (for an even degree, each piece's degree-th derivative
+too), so the points and the even derivatives' continuity hold by construction. The odd derivatives' continuity and
+the end conditions form a banded system, scaled by powers of two, factored by banded LU with partial pivoting and
+refined twice with its residual summed in twice the working precision. Against the exact rational spline, natural
+ends stay within a few units of rounding at every degree and at any scale of the parameters (B-spline collocation on
+the same problems loses up to all its digits at degree 13 and above on time-stamp parameters); clamped ends of high
+degree hold to about 1e-10 of the points' size. High degrees on few points may have no solution.
+
+| Status | When |
+|---|---|
+| `QAWS_STATUS_OK` | created |
+| `QAWS_STATUS_INVALID_ARGUMENT` | a NULL pointer; `point_count` 0; a non-finite coordinate, parameter or value; parameters not increasing; conditions on a closed curve, not `degree - 1` of them, an order out of range or repeated at one end |
+| `QAWS_STATUS_INVALID_DIMENSION` | not 2D or 3D |
+| `QAWS_STATUS_INVALID_DEGREE` | `degree` 0 or above 16 |
+| `QAWS_STATUS_DEGENERATE_CURVE` | fewer than 2 distinct points remain (closed: 3) |
+| `QAWS_STATUS_NUMERICAL_FAILURE` | the system is singular or its solution not finite |
+| `QAWS_STATUS_ALLOCATION_FAILURE` | allocation failed |

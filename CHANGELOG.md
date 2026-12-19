@@ -57,6 +57,14 @@ a new order, and the binary interface changes. Release notes:
 - Interpolating splines solved from points alone (`qaws_interpolating.h`):
   uniform C2 cubics, Hobby's spline, kappa curves, curvature-matching G2 cubics
   and the S9 spline, open or closed, as a composite of Bezier segments.
+- Interpolating splines of a chosen degree, 1 to 16
+  (`qaws_curve_create_interpolating_degree`): 2D or 3D points, given or
+  chord, centripetal or uniform parameters, natural, clamped or mixed end
+  derivatives, open or closed (even degrees closed with joins halfway between
+  the points). The solve takes the even derivatives at the joins as unknowns
+  and refines a banded system scaled by powers of two: with natural ends
+  within a few units of rounding of the exact spline at every degree, the
+  same at any scale of the parameters.
 - Borrowed and prepared curves (`qaws_view.h`): curves evaluated from host
   memory without a copy. A view describes arrays the host owns, a prepared
   object adds what evaluation needs (knots in the computing precision, the span
@@ -411,7 +419,7 @@ a new order, and the binary interface changes. Release notes:
 - `qaws_export.h` (1): `qaws_surface_export_obj`
 - `qaws_inspect.h` (20): `qaws_curve_compute_hausdorff_distance_3d`, `qaws_curve_compute_parameter_at_arc_length`, `qaws_curve_compute_rotation_minimizing_frames_3d`, `qaws_curve_enclose`, `qaws_curve_find_closest_point_certified_2d`, `qaws_curve_find_closest_point_certified_3d`, `qaws_curve_get_control_points`, `qaws_curve_get_nurbs_form`, `qaws_surface_compute_area`, `qaws_surface_compute_bounds`, `qaws_surface_compute_gaussian_curvature`, `qaws_surface_compute_mean_curvature`, `qaws_surface_compute_principal_curvatures`, `qaws_surface_enclose`, `qaws_surface_find_closest_point`, `qaws_surface_find_closest_point_certified`, `qaws_surface_get_nurbs_form`, `qaws_surface_project_curve`, `qaws_surface_tessellate`, `qaws_surface_tessellate_adaptive`
 - `qaws_inspect_intersect.h` (6): `qaws_curve_find_plane_intersections`, `qaws_surface_compute_geodesic`, `qaws_surface_compute_geodesic_distance`, `qaws_surface_compute_geodesic_flip`, `qaws_surface_compute_geodesic_heat`, `qaws_surface_find_curve_intersections`
-- `qaws_interpolating.h` (1): `qaws_curve_create_interpolating_spline`
+- `qaws_interpolating.h` (2): `qaws_curve_create_interpolating_degree`, `qaws_curve_create_interpolating_spline`
 - `qaws_mean_value.h` (8): `qaws_mean_value_coordinates`, `qaws_mean_value_create`, `qaws_mean_value_deform`, `qaws_mean_value_deform_ex`, `qaws_mean_value_destroy`, `qaws_mean_value_get_handle`, `qaws_mean_value_get_handle_count`, `qaws_mean_value_interpolate`
 - `qaws_motion.h` (10): `qaws_motion_create_curve`, `qaws_motion_create_curve_frames`, `qaws_motion_create_poses`, `qaws_motion_create_vertices`, `qaws_motion_create_vertices_borrowed`, `qaws_motion_destroy`, `qaws_motion_evaluate`, `qaws_motion_get_vertex_count`, `qaws_motion_is_per_vertex`, `qaws_motion_transform_points`
 - `qaws_offset.h` (6): `qaws_offset_execute`, `qaws_offset_execute_batch`, `qaws_offset_int_execute`, `qaws_offset_int_execute_batch`, `qaws_offset_int_paths`, `qaws_offset_paths`
