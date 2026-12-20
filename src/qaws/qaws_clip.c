@@ -453,6 +453,15 @@ qaws_status cl_emit_pieces(cl_ctx* x, cl_piece const* pc, unsigned int n, int cl
 			s = cl_res_vertex(r, &vr);
 			if (s == QAWS_STATUS_OK)
 				s = qaws_curve_extract(&e, c, (qaws_scalar)pc[i].ta, (qaws_scalar)pc[j - 1].tb);
+			/* (a run too short for the curve's parameter to tell its ends apart: the segment between its vertices) */
+			if (s == QAWS_STATUS_INVALID_ARGUMENT && fabs((double)pc[j - 1].tb - (double)pc[i].ta)
+				<= 4e-6 * fmax(1e-300, (double)c->parameter_range.max_value - (double)c->parameter_range.min_value))
+			{
+				qaws_scalar ends[4];
+				ends[0] = (qaws_scalar)x->v[pc[i].va].p[0], ends[1] = (qaws_scalar)x->v[pc[i].va].p[1];
+				ends[2] = (qaws_scalar)x->v[pc[j - 1].vb].p[0], ends[3] = (qaws_scalar)x->v[pc[j - 1].vb].p[1];
+				s = qaws_curve_create_polyline_2d(&e, ends, 2, 0);
+			}
 			if (s == QAWS_STATUS_OK)
 				s = cl_snap(&e, x->v[pc[i].va].p, x->v[pc[j - 1].vb].p);
 			if (s == QAWS_STATUS_OK)
