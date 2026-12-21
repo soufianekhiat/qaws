@@ -271,4 +271,49 @@ qaws_status qaws_surface_blend(qaws_surface** out_surface, qaws_surface_blend_de
 qaws_status qaws_surface_fit_grid(qaws_surface** out_surface, qaws_vec3 const* points, unsigned int u_count, unsigned int v_count,
 	unsigned int u_degree, unsigned int v_degree, unsigned int u_control_count, unsigned int v_control_count);
 
+/*
+ * Fit loft (Grasshopper Fit Loft): a surface near a sequence of 3D sections, not through them. Each section is taken at
+ * samples stations of equal arc length (so their points line up by the fraction of their length) and the grid is fitted
+ * as qaws_surface_fit_grid does: u along the sections, of u_degree (0: 3) and u_control_count control points (0: a
+ * quarter of samples); v across them, of v_degree (0: 3, or fewer for fewer sections) and v_control_count (0: as many
+ * as sections, the surface then through every section's stations). INVALID_ARGUMENT for fewer than 2 sections, a
+ * missing one, samples below 4 or past 4096; DEGENERATE_CURVE for a section of no length; INVALID_CONTROL_POINT_COUNT
+ * as qaws_surface_fit_grid.
+ */
+typedef struct qaws_surface_fit_loft_desc
+{
+	qaws_curve const* const* sections;  /* 3D, borrowed */
+	unsigned int section_count;
+	unsigned int samples;               /* stations along each section; 0: 64 */
+	unsigned int u_degree, v_degree;
+	unsigned int u_control_count, v_control_count;
+} qaws_surface_fit_loft_desc;
+
+qaws_status qaws_surface_fit_loft(qaws_surface** out_surface, qaws_surface_fit_loft_desc const* desc);
+
+/*
+ * Patch (Rhino Patch, Grasshopper Patch): a bicubic B-spline surface fitted to scattered points and curves (each taken
+ * at curve_samples points, 0: 64), as a height field over a plane: through the points' centroid, normal desc's (zero:
+ * the points' least spread), u along their widest spread in it, the surface spanning their rectangle there in
+ * u_spans by v_spans spans (0: 10, at most 100). The heights minimize the mean square distance to the points plus
+ * stiffness (0: 1) times a thin plate energy in units of the rectangle's size: larger stiffness, a flatter surface;
+ * smaller, a closer one. The surface's (u, v) maps linearly onto the plane's rectangle. Points must lie over the plane
+ * one height each (a surface that folds over its plane is out of reach); the surface is not trimmed to the curves.
+ * INVALID_ARGUMENT for a missing argument, fewer than 3 points in all, a point or normal not finite, spans past 100,
+ * curve_samples past 4096, a stiffness negative; DEGENERATE_CURVE for points on one line seen from the plane.
+ */
+typedef struct qaws_surface_fit_patch_desc
+{
+	qaws_vec3 const* points;
+	unsigned int point_count;
+	qaws_curve const* const* curves;    /* 3D, borrowed */
+	unsigned int curve_count;
+	unsigned int curve_samples;
+	unsigned int u_spans, v_spans;
+	qaws_scalar stiffness;
+	qaws_vec3 normal;
+} qaws_surface_fit_patch_desc;
+
+qaws_status qaws_surface_fit_patch(qaws_surface** out_surface, qaws_surface_fit_patch_desc const* desc);
+
 #endif /* QAWS_OPERATIONS_H */

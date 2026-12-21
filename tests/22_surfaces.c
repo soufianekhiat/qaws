@@ -569,6 +569,121 @@ static void test_surface_blend_fit(void)
 			qaws_surface_destroy(g);
 		}
 	}
+	/* fit loft: five sections of a plane (lines of different lengths, one a cubic) fitted by 3 control points across */
+	{
+		qaws_curve* sec[5] = { NULL };
+		qaws_surface_fit_loft_desc fl;
+		qaws_bspline_desc bd;
+		double miss = 0;
+		for (i = 0; i < 5; i++)
+		{
+			qaws_vec3 cp[4];
+			unsigned int n = i == 2 ? 4 : 2;
+			for (j = 0; j < n; j++)
+			{
+				double x = -0.3 * i + (6 + 0.5 * i) * j / (n - 1.0), y = i + 0.2 * j;
+				cp[j].x = (qaws_scalar)x, cp[j].y = (qaws_scalar)y, cp[j].z = (qaws_scalar)(0.5 * x - 0.25 * y);
+			}
+			memset(&bd, 0, sizeof bd);
+			bd.dimension = QAWS_DIMENSION_3D, bd.degree = n - 1, bd.control_points = cp, bd.control_point_count = n, bd.is_uniform = 1;
+			TEST_ASSERT_STATUS(qaws_curve_create_bspline(&sec[i], &bd));
+		}
+		memset(&fl, 0, sizeof fl);
+		fl.sections = (qaws_curve const* const*)sec, fl.section_count = 5, fl.samples = 24, fl.v_degree = 2, fl.v_control_count = 3;
+		TEST_ASSERT(qaws_surface_fit_loft(&g, &fl) == QAWS_STATUS_OK, "fit loft created");
+		if (g)
+		{
+			qaws_surface_eval_result e;
+			for (i = 0; i <= 8; i++)
+				for (j = 0; j <= 8; j++)
+				{
+					qaws_surface_evaluate(&e, g, (qaws_scalar)(i / 8.0), (qaws_scalar)(j / 8.0), QAWS_SURFACE_EVAL_POSITION);
+					miss = fmax(miss, fabs((double)e.position.z - (0.5 * e.position.x - 0.25 * e.position.y)));
+				}
+			qaws_surface_evaluate(&e, g, 0, 0, QAWS_SURFACE_EVAL_POSITION);
+			miss = fmax(miss, sbt_len((qaws_vec3){ e.position.x, e.position.y, e.position.z }));
+			sprintf(msg, "fit loft of a plane's 5 sections, 3 control points across, degree %u: off the plane %.2e", qaws_surface_get_v_degree(g), miss);
+			printf("  %s\n", msg);
+			TEST_ASSERT(qaws_surface_get_v_degree(g) == 2 && miss < tol, msg);
+			qaws_surface_destroy(g);
+			g = NULL;
+		}
+		fl.section_count = 1;
+		TEST_ASSERT(qaws_surface_fit_loft(&g, &fl) == QAWS_STATUS_INVALID_ARGUMENT && !g, "fit loft: one section refused");
+		for (i = 0; i < 5; i++)
+			qaws_curve_destroy(sec[i]);
+	}
+	/* patch: a tilted plane's points come back as the plane; a bump's points and a boundary curve within a few
+	   thousandths at stiffness 1, flatter at stiffness 100 */
+	{
+		static qaws_vec3 pts[400];
+		qaws_surface_fit_patch_desc pd;
+		qaws_curve* rim = NULL;
+		qaws_bspline_desc bd;
+		qaws_vec3 cp[9];
+		double miss = 0, dev[2] = { 0, 0 };
+		unsigned int s2;
+		for (i = 0; i < 400; i++)
+		{
+			double x = -1 + 2 * (i % 20 + 0.3 * sin(1.7 * i)) / 19.0, y = -1 + 2 * (i / 20 + 0.3 * cos(2.3 * i)) / 19.0;   /* a jittered 20 x 20 grid */
+			pts[i].x = (qaws_scalar)x, pts[i].y = (qaws_scalar)y, pts[i].z = (qaws_scalar)(0.3 * x + 0.2 * y + 1);
+		}
+		memset(&pd, 0, sizeof pd);
+		pd.points = pts, pd.point_count = 400;
+		TEST_ASSERT(qaws_surface_fit_patch(&g, &pd) == QAWS_STATUS_OK, "patch created");
+		if (g)
+		{
+			qaws_surface_eval_result e;
+			for (i = 0; i <= 10; i++)
+				for (j = 0; j <= 10; j++)
+				{
+					qaws_surface_evaluate(&e, g, (qaws_scalar)(i / 10.0), (qaws_scalar)(j / 10.0), QAWS_SURFACE_EVAL_POSITION);
+					miss = fmax(miss, fabs((double)e.position.z - (0.3 * e.position.x + 0.2 * e.position.y + 1)));
+				}
+			sprintf(msg, "patch of a tilted plane's 400 points: off the plane %.2e", miss);
+			printf("  %s\n", msg);
+			TEST_ASSERT(miss < tol, msg);
+			qaws_surface_destroy(g);
+			g = NULL;
+		}
+		for (i = 0; i < 400; i++)
+			pts[i].z = (qaws_scalar)(0.4 * exp(-3 * ((double)pts[i].x * pts[i].x + (double)pts[i].y * pts[i].y)));
+		for (i = 0; i < 9; i++)
+		{
+			double an = 6.283185307179586 * i / 8;
+			cp[i].x = (qaws_scalar)(0.9 * cos(an)), cp[i].y = (qaws_scalar)(0.9 * sin(an)), cp[i].z = (qaws_scalar)(0.4 * exp(-3 * 0.81));
+		}
+		memset(&bd, 0, sizeof bd);
+		bd.dimension = QAWS_DIMENSION_3D, bd.degree = 1, bd.control_points = cp, bd.control_point_count = 9, bd.is_uniform = 1;
+		TEST_ASSERT_STATUS(qaws_curve_create_bspline(&rim, &bd));
+		pd.curves = (qaws_curve const* const*)&rim, pd.curve_count = 1, pd.normal.z = 1, pd.u_spans = pd.v_spans = 12;
+		for (s2 = 0; s2 < 2; s2++)
+		{
+			pd.stiffness = (qaws_scalar)(s2 ? 100 : 1);
+			TEST_ASSERT(qaws_surface_fit_patch(&g, &pd) == QAWS_STATUS_OK, "patch of a bump created");
+			if (!g)
+				continue;
+			for (i = 0; i <= 20; i++)
+				for (j = 0; j <= 20; j++)
+				{
+					qaws_surface_eval_result e;
+					double x, y;
+					qaws_surface_evaluate(&e, g, (qaws_scalar)(i / 20.0), (qaws_scalar)(j / 20.0), QAWS_SURFACE_EVAL_POSITION);
+					x = e.position.x, y = e.position.y;
+					dev[s2] = fmax(dev[s2], fabs((double)e.position.z - 0.4 * exp(-3 * (x * x + y * y))));
+				}
+			qaws_surface_destroy(g);
+			g = NULL;
+		}
+		sprintf(msg, "patch of a bump's 400 points and a rim curve, 12 x 12 spans: off the bump %.2e at stiffness 1, %.2e at 100", dev[0], dev[1]);
+		printf("  %s\n", msg);
+		TEST_ASSERT(dev[0] < 0.01 && dev[1] > 2 * dev[0], msg);
+		pd.stiffness = -1;
+		TEST_ASSERT(qaws_surface_fit_patch(&g, &pd) == QAWS_STATUS_INVALID_ARGUMENT && !g, "patch: a negative stiffness refused");
+		pd.stiffness = 1, pd.point_count = 0, pd.curve_count = 0;
+		TEST_ASSERT(qaws_surface_fit_patch(&g, &pd) == QAWS_STATUS_INVALID_ARGUMENT && !g, "patch: no points refused");
+		qaws_curve_destroy(rim);
+	}
 	qaws_surface_destroy(a);
 	qaws_surface_destroy(b);
 }

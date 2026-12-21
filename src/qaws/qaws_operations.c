@@ -4426,3 +4426,346 @@ done:
 	qaws_internal_free(c2), qaws_internal_free(ku), qaws_internal_free(kv), qaws_internal_free(grid);
 	return st;
 }
+
+qaws_status qaws_surface_fit_loft(qaws_surface** out_surface, qaws_surface_fit_loft_desc const* desc)
+{
+	unsigned int ns, nc, i, k, pu, pv, cu, cv;
+	qaws_vec3* grid = NULL;
+	qaws_status st;
+	if (out_surface)
+		*out_surface = NULL;
+	if (!out_surface || !desc || !desc->sections || desc->section_count < 2 || (desc->samples && desc->samples < 4) || desc->samples > 4096)
+		return QAWS_STATUS_INVALID_ARGUMENT;
+	nc = desc->section_count, ns = desc->samples ? desc->samples : 64;
+	for (i = 0; i < nc; i++)
+		if (!desc->sections[i])
+			return QAWS_STATUS_INVALID_ARGUMENT;
+	pu = desc->u_degree ? desc->u_degree : 3, pv = desc->v_degree ? desc->v_degree : (nc - 1 < 3 ? nc - 1 : 3);
+	cu = desc->u_control_count ? desc->u_control_count : (ns / 4 > pu + 1 ? ns / 4 : pu + 1);
+	cv = desc->v_control_count ? desc->v_control_count : nc;
+	if (!(grid = (qaws_vec3*)qaws_internal_malloc(sizeof(qaws_vec3) * (size_t)ns * nc)))
+		return QAWS_STATUS_ALLOCATION_FAILURE;
+	/* each section at ns stations of equal arc length, so the sections' points line up by the fraction of their length;
+	   grid row k (u, along the sections) holds station k of every section (v) */
+	for (i = 0; i < nc; i++)
+	{
+		qaws_curve const* c = desc->sections[i];
+		qaws_range r = qaws_curve_get_parameter_range(c);
+		qaws_scalar len = 0;
+		if ((st = qaws_curve_compute_arc_length(&len, c, r.min_value, r.max_value)) != QAWS_STATUS_OK)
+			goto done;
+		if (!(len > 0))
+		{
+			st = QAWS_STATUS_DEGENERATE_CURVE;
+			goto done;
+		}
+		for (k = 0; k < ns; k++)
+		{
+			qaws_scalar t = r.max_value;
+			qaws_eval_result_3d e;
+			if (k + 1 < ns && (st = qaws_curve_compute_parameter_at_arc_length(&t, c, r.min_value, (qaws_scalar)((double)len * k / (ns - 1)))) != QAWS_STATUS_OK)
+				goto done;
+			if ((st = qaws_curve_evaluate_3d(&e, c, t, QAWS_EVAL_FLAG_POSITION)) != QAWS_STATUS_OK)
+				goto done;
+			grid[(size_t)nc * k + i] = e.position;
+		}
+	}
+	st = qaws_surface_fit_grid(out_surface, grid, ns, nc, pu, pv, cu, cv);
+done:
+	qaws_internal_free(grid);
+	return st;
+}
+
+/* eigenvectors of the symmetric 3 x 3 a (Jacobi rotations): columns of v, values on a's diagonal */
+static void op_eigen3(double a[3][3], double v[3][3])
+{
+	int it, p, q, i;
+	for (p = 0; p < 3; p++)
+		for (q = 0; q < 3; q++)
+			v[p][q] = p == q;
+	for (it = 0; it < 50; it++)
+	{
+		double off = fabs(a[0][1]) + fabs(a[0][2]) + fabs(a[1][2]);
+		if (off <= 1e-300 || off <= 1e-15 * (fabs(a[0][0]) + fabs(a[1][1]) + fabs(a[2][2])))
+			break;
+		for (p = 0; p < 2; p++)
+			for (q = p + 1; q < 3; q++)
+			{
+				double th, t, c, s;
+				if (a[p][q] == 0)
+					continue;
+				th = (a[q][q] - a[p][p]) / (2 * a[p][q]);
+				t = (th >= 0 ? 1 : -1) / (fabs(th) + sqrt(th * th + 1)), c = 1 / sqrt(t * t + 1), s = t * c;
+				for (i = 0; i < 3; i++)
+				{
+					double x = a[i][p], y = a[i][q];
+					a[i][p] = c * x - s * y, a[i][q] = s * x + c * y;
+				}
+				for (i = 0; i < 3; i++)
+				{
+					double x = a[p][i], y = a[q][i];
+					a[p][i] = c * x - s * y, a[q][i] = s * x + c * y;
+				}
+				for (i = 0; i < 3; i++)
+				{
+					double x = v[i][p], y = v[i][q];
+					v[i][p] = c * x - s * y, v[i][q] = s * x + c * y;
+				}
+			}
+	}
+}
+
+/* adds w * (sum c_r x_{idx_r})^2 to the banded normal matrix A (row i holds columns i .. i + band) */
+static void op_band_add(double* A, unsigned int band, unsigned int const* idx, double const* c, unsigned int n, double w)
+{
+	unsigned int r, s;
+	for (r = 0; r < n; r++)
+		for (s = 0; s < n; s++)
+			if (idx[s] >= idx[r])
+				A[(size_t)idx[r] * (band + 1) + (idx[s] - idx[r])] += w * c[r] * c[s];
+}
+
+/* the banded symmetric positive system A x = b solved in place (Cholesky, A's upper band overwritten); 0 when not positive */
+static int op_band_solve(double* A, double* b, unsigned int n, unsigned int band)
+{
+	unsigned int i, j, k;
+	for (i = 0; i < n; i++)
+	{
+		double* ri = A + (size_t)i * (band + 1);
+		for (k = i > band ? i - band : 0; k < i; k++)
+		{
+			double const* rk = A + (size_t)k * (band + 1);
+			double f = rk[i - k];
+			for (j = i; j <= i + band && j - k <= band && j < n; j++)
+				ri[j - i] -= f * rk[j - k];
+		}
+		if (!(ri[0] > 0))
+			return 0;
+		ri[0] = sqrt(ri[0]);
+		for (j = 1; j <= band && i + j < n; j++)
+			ri[j] /= ri[0];
+	}
+	for (i = 0; i < n; i++)
+	{
+		double const* ri = A + (size_t)i * (band + 1);
+		for (k = i > band ? i - band : 0; k < i; k++)
+			b[i] -= A[(size_t)k * (band + 1) + (i - k)] * b[k];
+		b[i] /= ri[0];
+	}
+	for (i = n; i-- > 0;)
+	{
+		double const* ri = A + (size_t)i * (band + 1);
+		for (j = 1; j <= band && i + j < n; j++)
+			b[i] -= ri[j] * b[i + j];
+		b[i] /= ri[0];
+	}
+	return 1;
+}
+
+qaws_status qaws_surface_fit_patch(qaws_surface** out_surface, qaws_surface_fit_patch_desc const* desc)
+{
+	unsigned int su, sv, nu, nv, n, band, cs, np, i, j, k, m;
+	double (*pt)[3] = NULL, *A = NULL, *b = NULL, cen[3] = { 0, 0, 0 }, ax[3][3], lo[2], hi[2], stiff, wu, wv, du, dv, L;
+	qaws_scalar *ku = NULL, *kv = NULL;
+	qaws_vec3* grid = NULL;
+	qaws_status st = QAWS_STATUS_ALLOCATION_FAILURE;
+	if (out_surface)
+		*out_surface = NULL;
+	if (!out_surface || !desc || (desc->point_count && !desc->points) || (desc->curve_count && !desc->curves) || desc->u_spans > 100 ||
+		desc->v_spans > 100 || !(desc->stiffness >= 0) || !isfinite((double)desc->stiffness) || desc->curve_samples > 4096 ||
+		!isfinite((double)desc->normal.x) || !isfinite((double)desc->normal.y) || !isfinite((double)desc->normal.z))
+		return QAWS_STATUS_INVALID_ARGUMENT;
+	for (i = 0; i < desc->curve_count; i++)
+		if (!desc->curves[i])
+			return QAWS_STATUS_INVALID_ARGUMENT;
+	su = desc->u_spans ? desc->u_spans : 10, sv = desc->v_spans ? desc->v_spans : 10, nu = su + 3, nv = sv + 3, n = nu * nv;
+	cs = desc->curve_samples ? desc->curve_samples : 64, np = desc->point_count + desc->curve_count * cs;
+	stiff = desc->stiffness > 0 ? (double)desc->stiffness : 1;
+	if (np < 3)
+		return QAWS_STATUS_INVALID_ARGUMENT;
+	/* the points and the curves' samples (equal parameter steps, ends included) */
+	if (!(pt = (double(*)[3])qaws_internal_malloc(sizeof *pt * np)))
+		goto done;
+	for (i = 0; i < desc->point_count; i++)
+	{
+		pt[i][0] = desc->points[i].x, pt[i][1] = desc->points[i].y, pt[i][2] = desc->points[i].z;
+		if (!isfinite(pt[i][0] + pt[i][1] + pt[i][2]))
+		{
+			st = QAWS_STATUS_INVALID_ARGUMENT;
+			goto done;
+		}
+	}
+	for (k = 0, m = desc->point_count; k < desc->curve_count; k++)
+	{
+		qaws_range r = qaws_curve_get_parameter_range(desc->curves[k]);
+		for (i = 0; i < cs; i++, m++)
+		{
+			qaws_eval_result_3d e;
+			if ((st = qaws_curve_evaluate_3d(&e, desc->curves[k], (qaws_scalar)((double)r.min_value + ((double)r.max_value - r.min_value) * i / (cs - 1)), QAWS_EVAL_FLAG_POSITION)) != QAWS_STATUS_OK)
+				goto done;
+			pt[m][0] = e.position.x, pt[m][1] = e.position.y, pt[m][2] = e.position.z;
+		}
+	}
+	/* the plane: through the centroid, normal desc's or the points' least spread; u along their widest spread in it */
+	for (i = 0; i < np; i++)
+		for (k = 0; k < 3; k++)
+			cen[k] += pt[i][k] / np;
+	{
+		double C[3][3] = { { 0 } }, V[3][3], nn[3] = { (double)desc->normal.x, (double)desc->normal.y, (double)desc->normal.z };
+		double ln = sqrt(nn[0] * nn[0] + nn[1] * nn[1] + nn[2] * nn[2]);
+		int lo_e = 0, hi_e = 0;
+		for (i = 0; i < np; i++)
+			for (j = 0; j < 3; j++)
+				for (k = 0; k < 3; k++)
+					C[j][k] += (pt[i][j] - cen[j]) * (pt[i][k] - cen[k]);
+		if (ln > 0)
+		{
+			/* the spread projected on the plane: C less its normal part, then its widest direction */
+			double P[3][3];
+			for (j = 0; j < 3; j++)
+				nn[j] /= ln;
+			for (j = 0; j < 3; j++)
+				for (k = 0; k < 3; k++)
+				{
+					double s = 0;
+					unsigned int a, c;
+					for (a = 0; a < 3; a++)
+						for (c = 0; c < 3; c++)
+							s += ((j == a) - nn[j] * nn[a]) * C[a][c] * ((c == k) - nn[c] * nn[k]);
+					P[j][k] = s;
+				}
+			op_eigen3(P, V);
+			for (j = 1; j < 3; j++)
+				if (P[j][j] > P[hi_e][hi_e])
+					hi_e = (int)j;
+			for (k = 0; k < 3; k++)
+				ax[2][k] = nn[k], ax[0][k] = V[k][hi_e];
+		}
+		else
+		{
+			op_eigen3(C, V);
+			for (j = 1; j < 3; j++)
+			{
+				if (C[j][j] < C[lo_e][lo_e])
+					lo_e = (int)j;
+				if (C[j][j] > C[hi_e][hi_e])
+					hi_e = (int)j;
+			}
+			if (lo_e == hi_e)
+				hi_e = (lo_e + 1) % 3;
+			for (k = 0; k < 3; k++)
+				ax[2][k] = V[k][lo_e], ax[0][k] = V[k][hi_e];
+		}
+		/* u's axis made square to the normal, v = normal x u */
+		{
+			double d = ax[0][0] * ax[2][0] + ax[0][1] * ax[2][1] + ax[0][2] * ax[2][2], l2;
+			for (k = 0; k < 3; k++)
+				ax[0][k] -= d * ax[2][k];
+			l2 = sqrt(ax[0][0] * ax[0][0] + ax[0][1] * ax[0][1] + ax[0][2] * ax[0][2]);
+			if (!(l2 > 0))
+			{
+				st = QAWS_STATUS_DEGENERATE_CURVE;
+				goto done;
+			}
+			for (k = 0; k < 3; k++)
+				ax[0][k] /= l2;
+			ax[1][0] = ax[2][1] * ax[0][2] - ax[2][2] * ax[0][1], ax[1][1] = ax[2][2] * ax[0][0] - ax[2][0] * ax[0][2], ax[1][2] = ax[2][0] * ax[0][1] - ax[2][1] * ax[0][0];
+		}
+	}
+	/* the points in the plane's frame (s, t, height) */
+	lo[0] = lo[1] = HUGE_VAL, hi[0] = hi[1] = -HUGE_VAL;
+	for (i = 0; i < np; i++)
+	{
+		double q[3], d[3] = { pt[i][0] - cen[0], pt[i][1] - cen[1], pt[i][2] - cen[2] };
+		for (k = 0; k < 3; k++)
+			q[k] = d[0] * ax[k][0] + d[1] * ax[k][1] + d[2] * ax[k][2];
+		memcpy(pt[i], q, sizeof q);
+		for (k = 0; k < 2; k++)
+			lo[k] = fmin(lo[k], q[k]), hi[k] = fmax(hi[k], q[k]);
+	}
+	if (!(hi[0] > lo[0]) || !(hi[1] > lo[1]))
+	{
+		st = QAWS_STATUS_DEGENERATE_CURVE;
+		goto done;
+	}
+	/* the heights of a bicubic over the points' rectangle, uniform clamped knots: least squares to the points plus
+	   stiffness times the thin plate energy, taken on the control net's second differences.
+	   shortcut: the energy on the net, not integrated on the surface (the end spans count as the inner ones); integrate
+	   the basis products if patches need an exact bending measure */
+	band = 3 * nv + 3;
+	A = (double*)qaws_internal_zalloc((size_t)n * (band + 1), sizeof(double));
+	b = (double*)qaws_internal_zalloc(n, sizeof(double));
+	ku = (qaws_scalar*)qaws_internal_malloc(sizeof(qaws_scalar) * (nu + 4));
+	kv = (qaws_scalar*)qaws_internal_malloc(sizeof(qaws_scalar) * (nv + 4));
+	grid = (qaws_vec3*)qaws_internal_malloc(sizeof(qaws_vec3) * n);
+	if (!A || !b || !ku || !kv || !grid)
+		goto done;
+	for (i = 0; i < nu + 4; i++)
+		ku[i] = (qaws_scalar)(i < 4 ? 0 : i >= nu ? 1 : (double)(i - 3) / su);
+	for (i = 0; i < nv + 4; i++)
+		kv[i] = (qaws_scalar)(i < 4 ? 0 : i >= nv ? 1 : (double)(i - 3) / sv);
+	for (m = 0; m < np; m++)
+	{
+		double s = (pt[m][0] - lo[0]) / (hi[0] - lo[0]), t = (pt[m][1] - lo[1]) / (hi[1] - lo[1]), c[16];
+		qaws_scalar bu[4], bv[4];
+		unsigned int a = (unsigned int)fmin(s * su, su - 1) + 3, e = (unsigned int)fmin(t * sv, sv - 1) + 3, idx[16];
+		qaws_internal_bspline_basis(bu, ku, nu + 4, 3, a, (qaws_scalar)s);
+		qaws_internal_bspline_basis(bv, kv, nv + 4, 3, e, (qaws_scalar)t);
+		for (i = 0; i < 4; i++)
+			for (j = 0; j < 4; j++)
+			{
+				idx[4 * i + j] = (a - 3 + i) * nv + (e - 3 + j), c[4 * i + j] = (double)bu[i] * bv[j];
+				b[idx[4 * i + j]] += c[4 * i + j] * pt[m][2] / np;
+			}
+		op_band_add(A, band, idx, c, 16, 1.0 / np);
+	}
+	/* the energy in units of the rectangle's mean side L: h_ss ~ (second difference) / du^2 over cells du by dv */
+	L = sqrt((hi[0] - lo[0]) * (hi[1] - lo[1])), du = (hi[0] - lo[0]) / su / L, dv = (hi[1] - lo[1]) / sv / L;
+	wu = 1e-6 * stiff * du * dv / (du * du * du * du), wv = 1e-6 * stiff * du * dv / (dv * dv * dv * dv);
+	for (i = 0; i < nu; i++)
+		for (j = 0; j < nv; j++)
+		{
+			static double const d2[3] = { 1, -2, 1 }, dx[4] = { 1, -1, -1, 1 };
+			unsigned int idx[4];
+			if (i + 2 < nu)
+			{
+				idx[0] = i * nv + j, idx[1] = (i + 1) * nv + j, idx[2] = (i + 2) * nv + j;
+				op_band_add(A, band, idx, d2, 3, wu);
+			}
+			if (j + 2 < nv)
+			{
+				idx[0] = i * nv + j, idx[1] = i * nv + j + 1, idx[2] = i * nv + j + 2;
+				op_band_add(A, band, idx, d2, 3, wv);
+			}
+			if (i + 1 < nu && j + 1 < nv)
+			{
+				idx[0] = i * nv + j, idx[1] = i * nv + j + 1, idx[2] = (i + 1) * nv + j, idx[3] = (i + 1) * nv + j + 1;
+				op_band_add(A, band, idx, dx, 4, 2e-6 * stiff / (du * dv));
+			}
+		}
+	if (!op_band_solve(A, b, n, band))
+	{
+		st = QAWS_STATUS_NUMERICAL_FAILURE;
+		goto done;
+	}
+	/* control points over the Greville abscissae, so the surface's (s, t) is its parameters' linear map exactly */
+	for (i = 0; i < nu; i++)
+		for (j = 0; j < nv; j++)
+		{
+			double gs = lo[0] + (hi[0] - lo[0]) * ((double)ku[i + 1] + ku[i + 2] + ku[i + 3]) / 3;
+			double gt = lo[1] + (hi[1] - lo[1]) * ((double)kv[j + 1] + kv[j + 2] + kv[j + 3]) / 3, h = b[i * nv + j];
+			grid[i * nv + j].x = (qaws_scalar)(cen[0] + gs * ax[0][0] + gt * ax[1][0] + h * ax[2][0]);
+			grid[i * nv + j].y = (qaws_scalar)(cen[1] + gs * ax[0][1] + gt * ax[1][1] + h * ax[2][1]);
+			grid[i * nv + j].z = (qaws_scalar)(cen[2] + gs * ax[0][2] + gt * ax[1][2] + h * ax[2][2]);
+		}
+	{
+		qaws_surface_bspline_desc sd;
+		memset(&sd, 0, sizeof sd);
+		sd.u_degree = 3, sd.v_degree = 3, sd.control_points = grid, sd.u_point_count = nu, sd.v_point_count = nv;
+		sd.u_knots = ku, sd.u_knot_count = nu + 4, sd.v_knots = kv, sd.v_knot_count = nv + 4;
+		st = qaws_surface_create_bspline(out_surface, &sd);
+	}
+done:
+	qaws_internal_free(pt), qaws_internal_free(A), qaws_internal_free(b), qaws_internal_free(ku), qaws_internal_free(kv), qaws_internal_free(grid);
+	return st;
+}
