@@ -29,6 +29,31 @@ The corpus is generated in the tests (seeded), not read from files: hairline let
 width down to 1e-4, blobs of 200 to 2,000 random small contours, outlines overlapping themselves, rings with
 coincident edges, near-tangent circles.
 
+## Fonts as the stress test
+Lettering is the hardest everyday input for qaws's 2D algorithms, so this work is first a stress test of them: the
+curved Booleans (`qaws_clip`), offsets (`qaws_offset`), skeletons, triangulation and point location all run on outlines
+with thousands of curves, hairlines below the clip tolerance, heavy overlaps, and cusps (thickening a tight serif or
+stroking a sharply curved path makes the offset turn back). What breaks there is fixed in those algorithms, not
+worked around in the outline layer. The first found: the float union of 300 overlapping curved contours loses about
+1.4% of the area, and float's default clip tolerance (1e-4 of the extent) is a hairline's width.
+
+Besides the generated shapes, the tests take a corpus of outlines extracted once from open fonts (SIL OFL: a hairline
+face, a heavy display face with many small overlapping contours, a variable face with overlaps kept) and stored as
+curve data under `tests/data/outlines/` (control points, no font file and no font code in qaws).
+
+## Comparisons
+Each step is measured against a reference method, ported as plain C into the test harness (not into the library):
+- **Coverage against Slug** (Lengyel, JCGT 2017; reference shaders MIT, the patent dedicated to the public domain in
+  2026): its per-pixel coverage from horizontal and vertical rays with root classification, against qaws's exact
+  area coverage on the same outlines and pixel grids. Reported: largest and mean coverage difference, and where Slug's
+  known weak spots (curve ends on a band edge, near-tangent rays) show.
+- **Strokes against Rougier** (Shader-Based Antialiased, Dashed, Stroked Polylines, JCGT 2013): distance-field
+  coverage of polylines with caps, joins and dashes, against the exact coverage of qaws's stroke outline.
+- **Cusps against the exact stroke**: where the offset turns back (1 + d k < 0), the stroke's true boundary is the
+  set of points at distance d (the evolute bounds it), as Levien and Uguray (2024) and Kilgard's polar stroking (2020)
+  treat it. qaws's stroke and thickening are checked against a dense distance test to the source curve (Hausdorff
+  distance of the outline to the true boundary), on cubics with a real cusp, tight curvature and inflections.
+
 ## Steps
 1. **Closing.** `qaws_outline_close`: loose curves into closed paths. Pieces join end to start within a tolerance
    (ends snapped to their mean), whichever order and direction they come in; a gap past the tolerance but within
