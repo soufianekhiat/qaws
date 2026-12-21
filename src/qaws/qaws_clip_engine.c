@@ -680,6 +680,10 @@ static qaws_status cl_hits(cl_ctx* x, qaws_progress const* cancel)
 	bd.flags = QAWS_CURVE_BATCH_SELF;
 	bd.executor = x->d->executor;
 	bd.progress = cancel;
+	/* (a caller's own tolerance reaches the hits too: two crossings closer than the batch's default, a hairline's
+	   sides or a shallow lens, stay two) */
+	if (x->d->tolerance > 0)
+		bd.tolerance = (qaws_scalar)x->tol;
 	if (ncurved)
 	{
 		cap = 4 * x->nsrc + 64;

@@ -83,6 +83,7 @@ typedef struct cb_ctx
 	unsigned int nhit, caphit;
 	qaws_scalar flat;
 	qaws_scalar pos_tol;
+	qaws_scalar ext;            /* the scene extent the relative defaults scale with */
 	qaws_curve_batch_stats stats;
 } cb_ctx;
 
@@ -101,7 +102,8 @@ static qaws_status cb_flatten_pg(cb_ctx* x, qaws_scalar* out_ext, qaws_pg* g)
 	/* scene extent from a cheap sampling of every curve, to scale the defaults */
 	ext = qaws_internal_flatten_extent(d->curves, d->curve_count, x->dim, NULL, 0);
 	x->flat = d->flatness > 0 ? d->flatness : ext / 1024;
-	x->pos_tol = ext * CB_POS_REL;
+	x->pos_tol = d->tolerance > 0 ? d->tolerance : ext * CB_POS_REL;
+	x->ext = ext;
 	*out_ext = ext;
 	x->seg_count = (unsigned int*)qaws_internal_zalloc(d->curve_count ? d->curve_count : 1, sizeof(unsigned int));
 	if (!x->seg_count)
@@ -1066,7 +1068,7 @@ static unsigned int cb_classify(cb_ctx const* x, cb_hit const* h)
 {
 	qaws_curve const* ca = x->desc->curves[h->a];
 	qaws_curve const* cb = x->desc->curves[h->b];
-	qaws_scalar da[3], q[3], la, ext = x->pos_tol / CB_POS_REL, side[2];
+	qaws_scalar da[3], q[3], la, ext = x->ext, side[2];
 	qaws_scalar alo = ca->parameter_range.min_value, ahi = ca->parameter_range.max_value;
 	int s;
 	if (x->dim != 2)
@@ -1111,7 +1113,7 @@ static int cb_same_zone(cb_ctx* x, cb_hit const* g, cb_hit const* h)
 {
 	qaws_curve const* ca = x->desc->curves[g->a];
 	qaws_curve const* cb = x->desc->curves[g->b];
-	qaws_scalar d[3], ext = x->pos_tol / CB_POS_REL;
+	qaws_scalar d[3], ext = x->ext;
 	unsigned int i, k;
 	for (k = 0; k < 3; k++)
 		d[k] = h->p[k] - g->p[k];
@@ -1464,7 +1466,8 @@ static qaws_status cs_find(qaws_curve_set const* a, qaws_curve_set const* b, uns
 		x.nseg = a->nseg + b->nseg;
 		x.seg_count = counts;
 		x.flat = a->flat > b->flat ? a->flat : b->flat;
-		x.pos_tol = (a->ext > b->ext ? a->ext : b->ext) * CB_POS_REL;
+		x.ext = a->ext > b->ext ? a->ext : b->ext;
+		x.pos_tol = x.ext * CB_POS_REL;
 	}
 	qaws_pg_init(&pg, progress, stages, 1);
 	s = qaws_pg_stage(&pg, 0, 0) ? QAWS_STATUS_CANCELLED : cb_solve(&x, &pg);

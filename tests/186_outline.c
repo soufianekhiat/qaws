@@ -211,8 +211,9 @@ static void ot_test_heavy(void)
 		est = inside * 1.21 / (g * g);
 		sprintf(msg, "300 overlapping circles in shuffled pieces: %u closed, union %u paths, area %.5f (grid count %.5f)", rep.closed, np, a, est);
 		printf("  %s\n", msg);
-		/* shortcut: the float union of the 300 circles loses about 1.4% of the area (the clip alone, below, does too), so
-		   the area is checked in double only; check it in float too once the float clip keeps every face */
+		/* shortcut: the float union of the 300 circles still loses about 1% of the area (the clip alone, below, does too:
+		   two circles overlapping by 7e-6, their crossings one touch, unite to nothing), so the area is checked in
+		   double only; check it in float too once the clip's graph handles a contact merged from two crossings */
 		TEST_ASSERT(rep.closed == N && rep.open == 0 && np > 0 && (sizeof(qaws_scalar) == 4 || fabs(a - est) < 0.01 * est), msg);
 		qaws_outline_destroy(o), o = NULL;
 	}
