@@ -2652,14 +2652,17 @@ qaws_status qaws_surface_region_medial_axis(qaws_surface_medial_axis** out_axis,
 			st = sm_flat_axis(&ax, region, desc, 3.14159265358979323846, L, fm, fi, &pg, 5);
 			if (st == QAWS_STATUS_OK && desc && desc->pure)
 				st = sm_pure(ax, L);
-			if (st != QAWS_STATUS_OK)
+			if (st == QAWS_STATUS_OK)
 			{
-				qaws_surface_medial_axis_destroy(ax);
-				return st;
+				qaws_pg_end(&pg);
+				*out_axis = ax;
+				return QAWS_STATUS_OK;
 			}
-			qaws_pg_end(&pg);
-			*out_axis = ax;
-			return QAWS_STATUS_OK;
+			qaws_surface_medial_axis_destroy(ax), ax = NULL;
+			/* (the exact planar skeleton can fail where many events nearly coincide, as between nearly tangent arcs:
+			   the general method below, on the mesh, then gives the axis to the resolution) */
+			if (st != QAWS_STATUS_NUMERICAL_FAILURE)
+				return st;
 		}
 	}
 	h = 0.5 * L;

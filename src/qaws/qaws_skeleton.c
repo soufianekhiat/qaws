@@ -2792,6 +2792,9 @@ static qaws_status sk_simulate(qaws_skeleton* s, int record, double stop, sk_run
 			if (r->c[i].alive)
 				sk_settle(r, i, 0, 0);
 	}
+	double same_t = -1;
+	unsigned int same_nc = 0;
+	unsigned long long same = 0;
 	while (r->nh && r->st == QAWS_STATUS_OK)
 	{
 		sk_event e;
@@ -2806,6 +2809,18 @@ static qaws_status sk_simulate(qaws_skeleton* s, int record, double stop, sk_run
 			break;
 		if (e.t > r->tbound)
 			break;
+		/* events at one moment that keep re-making one another without the wavefront changing (no corner made): a
+		   failed attempt, as the growth guard below, so the next tolerance is tried instead of looping for ever */
+		if (e.t == same_t && r->nc == same_nc)
+		{
+			if (++same > 64 * ((unsigned long long)r->nc + 16))
+			{
+				r->st = QAWS_STATUS_NUMERICAL_FAILURE;
+				break;
+			}
+		}
+		else
+			same_t = e.t, same_nc = r->nc, same = 0;
 		if (r->nc > 100 * (s->ninput + 10))
 		{
 			/* events re-making one another without end */

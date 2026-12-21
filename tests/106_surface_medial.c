@@ -849,6 +849,79 @@ static void test_plane(void)
 	qaws_surface_destroy(s);
 }
 
+/* a ring between two concentric circles drawn as cubics, on an affine plane: the exact planar skeleton cannot take the
+   circles' arcs meeting smoothly round a hole, and the medial axis falls back to the mesh method: the axis on the middle
+   circle, its radius half the ring's width */
+static void test_plane_ring(void)
+{
+	double const R = 0.3, r = 0.18, cx = 0.5, cy = 0.5, k = 0.5522847498307936;
+	qaws_vec3 cp[4];
+	qaws_surface_bezier_desc bd;
+	qaws_surface* s = NULL;
+	qaws_curve* cv[8];
+	qaws_surface_curve* e[8];
+	qaws_surface_curve const* pe[8];
+	qaws_surface_path Q[2];
+	qaws_surface_region* reg = NULL;
+	qaws_surface_medial_axis* m = NULL;
+	unsigned int i, q, ns = 0;
+	double worst_r = 0, worst_d = 0;
+	qaws_status st;
+	char msg[300];
+	for (i = 0; i < 4; i++) { cp[i].x = (qaws_scalar)(2.0 * (i / 2)); cp[i].y = (qaws_scalar)(2.0 * (i % 2)); cp[i].z = 0; }
+	memset(&bd, 0, sizeof(bd));
+	bd.u_degree = 1; bd.v_degree = 1; bd.control_points = cp; bd.u_point_count = 2; bd.v_point_count = 2;
+	qaws_surface_create_bezier(&s, &bd);
+	for (i = 0; i < 8; i++)
+	{
+		/* quarter i % 4 of the outer circle (counter-clockwise) or of the inner one (clockwise) */
+		double rad = i < 4 ? R : r, a0 = (i % 4) * 1.5707963267948966, a1 = a0 + 1.5707963267948966, p[8];
+		qaws_vec2 qv[4];
+		qaws_bezier_desc d;
+		unsigned int j;
+		p[0] = cx + rad * cos(a0), p[1] = cy + rad * sin(a0), p[2] = p[0] - k * rad * sin(a0), p[3] = p[1] + k * rad * cos(a0);
+		p[6] = cx + rad * cos(a1), p[7] = cy + rad * sin(a1), p[4] = p[6] + k * rad * sin(a1), p[5] = p[7] - k * rad * cos(a1);
+		for (j = 0; j < 4; j++)
+		{
+			unsigned int src = i < 4 ? j : 3 - j;
+			qv[j].x = (qaws_scalar)p[2 * src], qv[j].y = (qaws_scalar)p[2 * src + 1];
+		}
+		memset(&d, 0, sizeof d);
+		d.dimension = QAWS_DIMENSION_2D, d.degree = 3, d.control_points = qv, d.control_point_count = 4;
+		qaws_curve_create_bezier(&cv[i < 4 ? i : 4 + (3 - (i - 4))], &d);
+	}
+	for (i = 0; i < 8; i++) { qaws_surface_curve_create_uv(&e[i], s, cv[i]); pe[i] = e[i]; }
+	Q[0].curves = pe; Q[0].curve_count = 4; Q[0].closed = 1;
+	Q[1].curves = pe + 4; Q[1].curve_count = 4; Q[1].closed = 1;
+	st = qaws_surface_clip(&reg, s, Q, NULL, 2, 0, QAWS_CLIP_NONE, QAWS_FILL_NON_ZERO);
+	if (st == QAWS_STATUS_OK)
+		st = qaws_surface_region_medial_axis(&m, reg, NULL);
+	if (st == QAWS_STATUS_OK)
+	{
+		/* on the surface (twice the parameters) the middle circle has radius R + r, the axis radius R - r */
+		ns = qaws_surface_medial_axis_get_segment_count(m);
+		for (i = 0; i < ns; i++)
+		{
+			qaws_vec2 p[2];
+			qaws_scalar rr[2];
+			qaws_surface_medial_axis_get_segment(p, rr, m, i);
+			for (q = 0; q < 2; q++)
+			{
+				double dx = 2 * ((double)p[q].x - cx), dy = 2 * ((double)p[q].y - cy);
+				worst_d = fmax(worst_d, fabs(hypot(dx, dy) - (R + r)));
+				worst_r = fmax(worst_r, fabs((double)rr[q] - (R - r)));
+			}
+		}
+	}
+	sprintf(msg, "plane, a ring of cubic circles: medial axis status %d, %u segments, off the middle circle %.2e, radius off %.2e", (int)st, ns, worst_d, worst_r);
+	printf("  %s\n", msg);
+	TEST_ASSERT(st == QAWS_STATUS_OK && ns > 20 && worst_d < 5e-3 && worst_r < 5e-3, msg);
+	qaws_surface_medial_axis_destroy(m);
+	qaws_surface_region_destroy(reg);
+	for (i = 0; i < 8; i++) { qaws_surface_curve_destroy(e[i]); qaws_curve_destroy(cv[i]); }
+	qaws_surface_destroy(s);
+}
+
 int test_106_surface_medial_main(void)
 {
 	g_pass = 0;
@@ -860,6 +933,7 @@ int test_106_surface_medial_main(void)
 	test_mitered();
 	test_mitered_split();
 	test_plane();
+	test_plane_ring();
 	test_weighted();
 	test_progress();
 	printf("  Results: %d passed, %d failed\n", g_pass, g_fail);
