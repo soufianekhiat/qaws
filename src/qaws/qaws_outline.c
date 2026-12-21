@@ -5,6 +5,7 @@
 #include "qaws_eval.h"
 #include "qaws_inspect.h"
 #include "qaws_nurbs.h"
+#include "qaws_bspline.h"
 #include <math.h>
 #include <string.h>
 
@@ -105,6 +106,20 @@ static qaws_status ol_copy(qaws_curve** out, qaws_curve const* c, int reversed, 
 			clamped = k[i] == k[0] && k[f.knot_count - 1 - i] == k[f.knot_count - 1];
 		if (clamped && n >= 2)
 			cp[0] = (qaws_scalar)from[0], cp[1] = (qaws_scalar)from[1], cp[2 * (n - 1)] = (qaws_scalar)to[0], cp[2 * (n - 1) + 1] = (qaws_scalar)to[1];
+	}
+	{
+		/* (unit weights: a B-spline, so polynomial pieces stay polynomial for what reads them next) */
+		int rational = 0;
+		for (i = 0; i < n && !rational; i++)
+			rational = w[i] != 1;
+		if (!rational)
+		{
+			qaws_bspline_desc b;
+			memset(&b, 0, sizeof b);
+			b.dimension = QAWS_DIMENSION_2D, b.degree = f.degree, b.control_points = cp, b.control_point_count = n, b.knots = k, b.knot_count = f.knot_count;
+			st = qaws_curve_create_bspline(out, &b);
+			goto done;
+		}
 	}
 	memset(&d, 0, sizeof d);
 	d.dimension = QAWS_DIMENSION_2D, d.degree = f.degree, d.control_points = cp, d.control_point_count = n, d.knots = k, d.knot_count = f.knot_count;

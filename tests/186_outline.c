@@ -1,5 +1,6 @@
 #include "test_common.h"
 #include <math.h>
+#include <time.h>
 
 
 static qaws_curve* ot_line(double ax, double ay, double bx, double by)
@@ -264,6 +265,107 @@ static void ot_test_heavy(void)
 	}
 }
 
+/* a rectangle with quadratic corners and its copy turned by 1e-6 degree about a point inside: their intersection and union
+   are the rectangle (the corners' copies lie 6e-9 apart: a shared stretch only within the 1e-9 tolerance asked for) */
+static unsigned int ot_rounded(qaws_curve** out, double ang)
+{
+	double const W = 0.3, H = 0.6, r = 0.05, cx = 0.15, cy = 0.3, c = cos(ang), s = sin(ang);
+	double v[12][2] = { { r, 0 }, { W - r, 0 }, { W, 0 }, { W, r }, { W, H - r }, { W, H }, { W - r, H }, { r, H }, { 0, H }, { 0, H - r }, { 0, r }, { 0, 0 } };
+	double q[12][2];
+	unsigned int i, m = 0;
+	for (i = 0; i < 12; i++)
+	{
+		double x = v[i][0] - cx, y = v[i][1] - cy;
+		q[i][0] = cx + c * x - s * y, q[i][1] = cy + s * x + c * y;
+	}
+	for (i = 0; i < 12; i += 3)
+	{
+		double cp[8] = { q[i + 1][0], q[i + 1][1], q[i + 2][0], q[i + 2][1], q[(i + 3) % 12][0], q[(i + 3) % 12][1], 0, 0 };
+		qaws_vec2 b[3];
+		qaws_bezier_desc d;
+		unsigned int k;
+		out[m++] = ot_line(q[i][0], q[i][1], q[i + 1][0], q[i + 1][1]);
+		for (k = 0; k < 3; k++)
+			b[k].x = (qaws_scalar)cp[2 * k], b[k].y = (qaws_scalar)cp[2 * k + 1];
+		memset(&d, 0, sizeof d), d.dimension = QAWS_DIMENSION_2D, d.degree = 2, d.control_points = b, d.control_point_count = 3;
+		qaws_curve_create_bezier(&out[m++], &d);
+	}
+	return m;
+}
+
+static void ot_test_near_coincident(void)
+{
+	qaws_curve *a[8], *b[8];
+	unsigned int na = ot_rounded(a, 0), nb = ot_rounded(b, 1e-6 * 3.141592653589793 / 180), i, k;
+	qaws_path_2d pa = { (qaws_curve const* const*)a, na, 1 }, pb = { (qaws_curve const* const*)b, nb, 1 };
+	qaws_scalar want = 0;
+	double got[2] = { 0, 0 };
+	char msg[256];
+	qaws_path_compute_area_2d(&want, &pa);
+	for (k = 0; k < 2; k++)
+	{
+		qaws_clip_desc d;
+		qaws_clip_result* r = NULL;
+		memset(&d, 0, sizeof d);
+		d.subjects = &pa, d.subject_count = 1, d.clips = &pb, d.clip_count = 1, d.fill_rule = QAWS_FILL_NON_ZERO;
+		d.clip_type = k ? QAWS_CLIP_UNION : QAWS_CLIP_INTERSECTION, d.tolerance = (qaws_scalar)(sizeof(qaws_scalar) == 4 ? 1e-6 : 1e-9);
+		if (qaws_clip_execute(&r, &d) == QAWS_STATUS_OK)
+			for (i = 0; i < qaws_clip_result_get_path_count(r); i++)
+			{
+				qaws_path_2d p;
+				qaws_scalar s = 0;
+				qaws_clip_result_get_path(&p, r, i), qaws_path_compute_area_2d(&s, &p), got[k] += (double)s;
+			}
+		qaws_clip_result_destroy(r);
+	}
+	sprintf(msg, "rounded rectangle and its copy turned 1e-6 degree: intersection %.7f, union %.7f (the rectangle %.7f)", got[0], got[1], (double)want);
+	printf("  %s\n", msg);
+	TEST_ASSERT(fabs(got[0] - (double)want) < 1e-5 && fabs(got[1] - (double)want) < 1e-5, msg);
+	ot_free(a, na), ot_free(b, nb);
+}
+
+/* a thin lens of two rational arcs, at the origin and 1000 away: the same area, at once (the integral of x dy rounds
+   with how far the path lies, and a tolerance from its size alone halved it 24 times deep) */
+static void ot_test_far_sliver(void)
+{
+	double far[2] = { 0, sizeof(qaws_scalar) == 4 ? 1 : 1000 }, bulge = sizeof(qaws_scalar) == 4 ? 2e-4 : 2e-7, area[2] = { 0, 0 }, t0, worst = 0;
+	unsigned int k, i;
+	char msg[256];
+	for (k = 0; k < 2; k++)
+	{
+		qaws_curve* c[2];
+		for (i = 0; i < 2; i++)
+		{
+			/* from (0, 0) to (0.01, 0) bulging by +-2e-7, weight 0.7 in the middle (a rational quadratic) */
+			qaws_scalar cp[6] = { (qaws_scalar)far[k], (qaws_scalar)far[k], (qaws_scalar)(far[k] + 0.005), (qaws_scalar)(far[k] + (i ? -bulge : bulge)),
+				(qaws_scalar)(far[k] + 0.01), (qaws_scalar)far[k] }, w[3] = { 1, (qaws_scalar)0.7, 1 }, kn[6] = { 0, 0, 0, 1, 1, 1 };
+			qaws_nurbs_desc d;
+			if (i)
+			{
+				qaws_scalar t;
+				unsigned int j;
+				for (j = 0; j < 2; j++)
+					t = cp[j], cp[j] = cp[4 + j], cp[4 + j] = t;
+			}
+			memset(&d, 0, sizeof d);
+			d.dimension = QAWS_DIMENSION_2D, d.degree = 2, d.control_points = cp, d.control_point_count = 3, d.knots = kn, d.knot_count = 6, d.weights = w, d.weight_count = 3;
+			qaws_curve_create_nurbs(&c[i], &d);
+		}
+		{
+			qaws_path_2d p = { (qaws_curve const* const*)c, 2, 1 };
+			qaws_scalar s = 0;
+			t0 = (double)clock() / CLOCKS_PER_SEC;
+			qaws_path_compute_area_2d(&s, &p);
+			worst = fmax(worst, (double)clock() / CLOCKS_PER_SEC - t0);
+			area[k] = (double)s;
+		}
+		ot_free(c, 2);
+	}
+	sprintf(msg, "a thin lens at the origin and far from it: areas %.6e and %.6e, slowest %.3f s", area[0], area[1], worst);
+	printf("  %s\n", msg);
+	TEST_ASSERT(fabs(area[0]) > 0 && fabs(area[1] - area[0]) < (sizeof(qaws_scalar) == 4 ? 1e-2 : 1e-6) * fabs(area[0]) + 1e-12 && worst < 0.5, msg);
+}
+
 static void ot_test_refusals(void)
 {
 	qaws_outline* o = NULL;
@@ -288,6 +390,8 @@ int test_186_outline_main(void)
 	ot_test_ring();
 	ot_test_gap();
 	ot_test_heavy();
+	ot_test_near_coincident();
+	ot_test_far_sliver();
 	ot_test_refusals();
 	printf("  Results: %d passed, %d failed\n", g_pass, g_fail);
 	return g_fail;

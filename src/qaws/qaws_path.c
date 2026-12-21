@@ -480,8 +480,8 @@ static double const pt_g16x[8] = { 0.0950125098376374, 0.2816035507792589, 0.458
 static double const pt_g16w[8] = { 0.1894506104550685, 0.1826034150449236, 0.1691565193950025, 0.1495959888165767,
 	0.1246289712555339, 0.0951585116824928, 0.0622535239386479, 0.0271524594117541 };
 
-/* integral of x dy over [a, b] with n-point Gauss-Legendre (n = 8 or 16) */
-static qaws_status pt_gauss(qaws_curve const* c, double a, double b, int sixteen, double* out)
+/* integral of (x - x0) dy over [a, b] with n-point Gauss-Legendre (n = 8 or 16) */
+static qaws_status pt_gauss(qaws_curve const* c, double a, double b, int sixteen, double x0, double* out)
 {
 	double mid = 0.5 * (a + b), half = 0.5 * (b - a), sum = 0.0;
 	unsigned int i, n = sixteen ? 8 : 4;
@@ -494,14 +494,14 @@ static qaws_status pt_gauss(qaws_curve const* c, double a, double b, int sixteen
 			double p[2], d[2];
 			qaws_status s = pt_eval(c, mid + sg * half * xi, QAWS_EVAL_FLAG_POSITION | QAWS_EVAL_FLAG_D1, p, d);
 			if (s != QAWS_STATUS_OK) return s;
-			sum += wi * p[0] * d[1];
+			sum += wi * (p[0] - x0) * d[1];
 		}
 	}
 	*out = sum * half;
 	return QAWS_STATUS_OK;
 }
 
-static qaws_status pt_area_piece(qaws_curve const* c, double a, double b, double tol, unsigned int depth, double* out)
+static qaws_status pt_area_piece(qaws_curve const* c, double a, double b, double tol, unsigned int depth, double x0, double* out)
 {
 	double g8 = 0.0, g16 = 0.0, l = 0.0, r = 0.0;
 	qaws_status s;
@@ -511,9 +511,9 @@ static qaws_status pt_area_piece(qaws_curve const* c, double a, double b, double
 	   derivative comes from close control points) */
 	if (c->degree <= 8 && (c->kind == QAWS_CURVE_KIND_BEZIER || c->kind == QAWS_CURVE_KIND_BSPLINE ||
 		c->kind == QAWS_CURVE_KIND_HERMITE || c->kind == QAWS_CURVE_KIND_POLYNOMIAL))
-		return pt_gauss(c, a, b, 1, out);
-	s = pt_gauss(c, a, b, 0, &g8);
-	if (s == QAWS_STATUS_OK) s = pt_gauss(c, a, b, 1, &g16);
+		return pt_gauss(c, a, b, 1, x0, out);
+	s = pt_gauss(c, a, b, 0, x0, &g8);
+	if (s == QAWS_STATUS_OK) s = pt_gauss(c, a, b, 1, x0, &g16);
 	if (s != QAWS_STATUS_OK) return s;
 	/* agreed, or agreed to rounding of the value itself */
 	if (fabs(g16 - g8) <= tol || fabs(g16 - g8) <= PT_AREA_REL * 10 * (fabs(g16) + fabs(g8)) || depth >= 24)
@@ -521,8 +521,8 @@ static qaws_status pt_area_piece(qaws_curve const* c, double a, double b, double
 		*out = g16;
 		return QAWS_STATUS_OK;
 	}
-	s = pt_area_piece(c, a, 0.5 * (a + b), tol * 0.5, depth + 1, &l);
-	if (s == QAWS_STATUS_OK) s = pt_area_piece(c, 0.5 * (a + b), b, tol * 0.5, depth + 1, &r);
+	s = pt_area_piece(c, a, 0.5 * (a + b), tol * 0.5, depth + 1, x0, &l);
+	if (s == QAWS_STATUS_OK) s = pt_area_piece(c, 0.5 * (a + b), b, tol * 0.5, depth + 1, x0, &r);
 	*out = l + r;
 	return s;
 }
@@ -533,30 +533,39 @@ static int pt_linear(qaws_curve const* c)
 	return c->degree == 1 && (c->kind == QAWS_CURVE_KIND_BEZIER || c->kind == QAWS_CURVE_KIND_BSPLINE);
 }
 
-static qaws_status pt_line_area(qaws_curve const* c, double a, double b, double* out)
+static qaws_status pt_line_area(qaws_curve const* c, double a, double b, double x0, double* out)
 {
 	double p[2], q[2];
 	qaws_status s = pt_eval(c, a, QAWS_EVAL_FLAG_POSITION, p, NULL);
 	if (s == QAWS_STATUS_OK) s = pt_eval(c, b, QAWS_EVAL_FLAG_POSITION, q, NULL);
-	*out = 0.5 * (p[0] + q[0]) * (q[1] - p[1]);
+	*out = (0.5 * (p[0] + q[0]) - x0) * (q[1] - p[1]);
 	return s;
 }
 
-/* rough size of a path, from its bounds */
-static double pt_extent(qaws_path_2d const* path)
+/* rough size of a path, from its bounds, and (out_far) how far its farthest point lies from the origin */
+static double pt_extent(qaws_path_2d const* path, double* out_far)
 {
 	qaws_vec2 lo, hi;
+	*out_far = 0;
 	if (qaws_path_compute_bounds_2d(&lo, &hi, path) != QAWS_STATUS_OK)
 		return 1.0;
+	*out_far = fmax(fmax(fabs((double)lo.x), fabs((double)hi.x)), fmax(fabs((double)lo.y), fabs((double)hi.y)));
 	return sqrt((double)((hi.x - lo.x) * (hi.x - lo.x) + (hi.y - lo.y) * (hi.y - lo.y)));
 }
 
 qaws_status qaws_path_compute_area_2d(qaws_scalar* out_area, qaws_path_2d const* path)
 {
-	double area = 0.0, ext, tol = -1.0;
+	double area = 0.0, ext, tol = -1.0, x0 = 0.0;
 	unsigned int i, s;
 	if (!pt_check_path(path) || !out_area)
 		return QAWS_STATUS_INVALID_ARGUMENT;
+	{
+		/* (x dy taken about the middle of the path's box, x0: round the closed loop x0 dy adds nothing, and a path far
+		   from the origin then rounds as one near it) */
+		qaws_vec2 lo, hi;
+		if (qaws_path_compute_bounds_2d(&lo, &hi, path) == QAWS_STATUS_OK)
+			x0 = 0.5 * ((double)lo.x + (double)hi.x);
+	}
 	for (i = 0; i < path->curve_count; i++)
 	{
 		qaws_curve const* c = path->curves[i];
@@ -566,16 +575,19 @@ qaws_status qaws_path_compute_area_2d(qaws_scalar* out_area, qaws_path_2d const*
 			qaws_status st;
 			if (!(b > a)) continue;
 			if (pt_linear(c))
-				st = pt_line_area(c, a, b, &v);
+				st = pt_line_area(c, a, b, x0, &v);
 			else
 			{
 				/* the tolerance from the path's size, once a curved piece needs it */
 				if (tol < 0)
 				{
-					ext = pt_extent(path);
-					tol = ext * ext * PT_AREA_REL;
+					/* (the curve's own derivative still rounds with how far it lies from the origin: a tolerance from
+					   its size alone, for a sliver far out, is below that and halving to it never ends) */
+					double far;
+					ext = pt_extent(path, &far);
+					tol = ext * (ext + far) * PT_AREA_REL;
 				}
-				st = pt_area_piece(c, a, b, tol / (c->span_count + 1), 0, &v);
+				st = pt_area_piece(c, a, b, tol / (c->span_count + 1), 0, x0, &v);
 			}
 			if (st != QAWS_STATUS_OK) return st;
 			area += v;
@@ -589,7 +601,7 @@ qaws_status qaws_path_compute_area_2d(qaws_scalar* out_area, qaws_path_2d const*
 		double p0[2], p1[2];
 		pt_eval(f, f->parameter_range.min_value, QAWS_EVAL_FLAG_POSITION, p0, NULL);
 		pt_eval(l, l->parameter_range.max_value, QAWS_EVAL_FLAG_POSITION, p1, NULL);
-		area += 0.5 * (p1[0] + p0[0]) * (p0[1] - p1[1]);
+		area += (0.5 * (p1[0] + p0[0]) - x0) * (p0[1] - p1[1]);
 	}
 	*out_area = (qaws_scalar)area;
 	return QAWS_STATUS_OK;
@@ -662,7 +674,10 @@ qaws_status qaws_path_compute_length_2d(qaws_scalar* out_length, qaws_path_2d co
 	unsigned int i, k;
 	if (!pt_check_path(path) || !out_length)
 		return QAWS_STATUS_INVALID_ARGUMENT;
-	tol = pt_extent(path) * PT_AREA_REL;
+	{
+		double far;
+		tol = pt_extent(path, &far) * PT_AREA_REL;
+	}
 	/* the integral of |C'|, span by span, adaptive Gauss-Legendre */
 	for (i = 0; i < path->curve_count; i++)
 	{
@@ -1267,9 +1282,9 @@ qaws_status qaws_path_compute_winding_2d(int* out_winding, qaws_path_2d const* p
 		return QAWS_STATUS_INVALID_ARGUMENT;
 	{
 		pt_segs q;
-		double angle = 0.0, pt[2] = { point.x, point.y };
+		double angle = 0.0, pt[2] = { point.x, point.y }, far;
 		memset(&q, 0, sizeof(q));
-		s = pt_flatten(path, 1, pt_extent(path) / 1024, &q);
+		s = pt_flatten(path, 1, pt_extent(path, &far) / 1024, &q);
 		if (s == QAWS_STATUS_OK)
 		{
 			pt_wind(&q, 0, q.n, pt, &angle);
@@ -1599,7 +1614,7 @@ qaws_status qaws_internal_curve_area_2d(double* out, qaws_curve const* c, double
 		if (b > hi) b = hi;
 		if (!(b > a))
 			continue;
-		st = pt_linear(c) ? pt_line_area(c, a, b, &v) : pt_area_piece(c, a, b, tol / (c->span_count + 1), 0, &v);
+		st = pt_linear(c) ? pt_line_area(c, a, b, 0, &v) : pt_area_piece(c, a, b, tol / (c->span_count + 1), 0, 0, &v);
 		if (st != QAWS_STATUS_OK)
 			return st;
 		sum += v;

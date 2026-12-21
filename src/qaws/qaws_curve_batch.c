@@ -854,7 +854,8 @@ static int cb_overlap(cb_ctx* x, qaws_flat_seg const* A, qaws_flat_seg const* B,
 {
 	qaws_curve const* ca = x->desc->curves[A->owner];
 	qaws_curve const* cb = x->desc->curves[B->owner];
-	qaws_scalar da[3], db[3], cr[3], na, nb, tol = 16 * x->pos_tol;
+	/* (a caller's tolerance bounds a shared stretch itself: one that its vertices close on) */
+	qaws_scalar da[3], db[3], cr[3], na, nb, tol = x->desc->tolerance > 0 ? x->desc->tolerance : 16 * x->pos_tol;
 	qaws_scalar cta[4], ctb[4], sp[3], ep[3], gap[3];
 	unsigned int nc = 0, lo = 0, hi = 0, i, k;
 	for (k = 0; k < 3; k++)

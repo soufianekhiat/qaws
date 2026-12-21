@@ -51,9 +51,9 @@ typedef struct qaws_outline_close_report
 /* The curves joined end to start into paths. A piece may join at either end (it is reversed when needed); at each step
    a chain takes the nearest free end within max_gap, or closes when its own start is at least as near. A piece whose
    ends already meet is a path alone. Chains that cannot close are kept as open paths (counted in the report, never
-   closed by a guess). The outline owns copies of the curves (as NURBS, ends moved where snapped), in the order the
-   chains run. report and desc may be NULL. INVALID_ARGUMENT for a missing argument, a curve not 2D, a tolerance or gap
-   negative or not finite */
+   closed by a guess). The outline owns copies of the curves (B-splines, or NURBS when rational; ends moved where
+   snapped), in the order the chains run. report and desc may be NULL. INVALID_ARGUMENT for a missing argument, a
+   curve not 2D, a tolerance or gap negative or not finite */
 qaws_status qaws_outline_close(qaws_outline** out_outline, qaws_outline_close_report* report, qaws_curve const* const* curves,
 	unsigned int curve_count, qaws_outline_close_desc const* desc);
 
