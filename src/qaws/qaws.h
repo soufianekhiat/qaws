@@ -75,6 +75,7 @@
 #include "qaws_clip_engine.h"
 #include "qaws_clip_int.h"
 #include "qaws_offset.h"
+#include "qaws_outline.h"
 #include "qaws_rectclip.h"
 #include "qaws_inspect_intersect.h"
 #include "qaws_curve_batch_intersect.h"

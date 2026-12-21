@@ -79,6 +79,7 @@ set(QAWS_SOURCES
   src/qaws/qaws_boolean_2d.c
   src/qaws/qaws_rectclip.c
   src/qaws/qaws_offset.c
+  src/qaws/qaws_outline.c
   src/qaws/qaws_offset_int.c
   src/qaws/qaws_surface_intersect.c
   src/qaws/qaws_surface_divide.c

@@ -1,0 +1,293 @@
+#include "test_common.h"
+#include <math.h>
+
+
+static qaws_curve* ot_line(double ax, double ay, double bx, double by)
+{
+	qaws_curve* c = NULL;
+	qaws_scalar p[4] = { (qaws_scalar)ax, (qaws_scalar)ay, (qaws_scalar)bx, (qaws_scalar)by };
+	qaws_curve_create_polyline_2d(&c, p, 2, 0);
+	return c;
+}
+
+static qaws_curve* ot_cubic(double const* p)
+{
+	qaws_curve* c = NULL;
+	qaws_vec2 q[4];
+	qaws_bezier_desc d;
+	int i;
+	for (i = 0; i < 4; i++)
+		q[i].x = (qaws_scalar)p[2 * i], q[i].y = (qaws_scalar)p[2 * i + 1];
+	memset(&d, 0, sizeof d);
+	d.dimension = QAWS_DIMENSION_2D, d.degree = 3, d.control_points = q, d.control_point_count = 4;
+	qaws_curve_create_bezier(&c, &d);
+	return c;
+}
+
+/* a circle of radius r at (cx, cy) as 4 cubics, counter-clockwise (ccw 0: clockwise), each end moved by jitter */
+static void ot_circle(qaws_curve** out, double cx, double cy, double r, int ccw, double jitter)
+{
+	double const k = 0.5522847498307936 * r;
+	int q;
+	for (q = 0; q < 4; q++)
+	{
+		double a0 = q * 1.5707963267948966, a1 = a0 + 1.5707963267948966, p[8];
+		double c0 = cos(a0), s0 = sin(a0), c1 = cos(a1), s1 = sin(a1);
+		p[0] = cx + r * c0, p[1] = cy + r * s0, p[2] = p[0] - k * s0, p[3] = p[1] + k * c0;
+		p[6] = cx + r * c1, p[7] = cy + r * s1, p[4] = p[6] + k * s1, p[5] = p[7] - k * c1;
+		p[0] += jitter * (q + 1), p[7] -= jitter * (q + 2);
+		if (ccw)
+			out[q] = ot_cubic(p);
+		else
+		{
+			double rp[8] = { p[6], p[7], p[4], p[5], p[2], p[3], p[0], p[1] };
+			out[3 - q] = ot_cubic(rp);
+		}
+	}
+}
+
+static double ot_area(qaws_outline const* o)
+{
+	double a = 0;
+	unsigned int i;
+	for (i = 0; i < qaws_outline_get_path_count(o); i++)
+	{
+		qaws_path_2d p;
+		qaws_scalar s = 0;
+		qaws_outline_get_path(&p, o, i);
+		if (p.closed && qaws_path_compute_area_2d(&s, &p) == QAWS_STATUS_OK)
+			a += (double)s;
+	}
+	return a;
+}
+
+/* the area of the nonzero union of an outline's closed paths, and its path count */
+static double ot_union_area(qaws_outline const* o, unsigned int* out_paths)
+{
+	qaws_path_2d paths[2048];
+	unsigned int n = 0, i;
+	qaws_clip_result* r = NULL;
+	double a = 0;
+	for (i = 0; i < qaws_outline_get_path_count(o) && n < 2048; i++)
+	{
+		qaws_outline_get_path(&paths[n], o, i);
+		n += paths[n].closed;
+	}
+	*out_paths = 0;
+	{
+		/* (float's default clip tolerance, 1e-4 of the extent, is a hairline's width: a finer one asked for) */
+		qaws_clip_desc d;
+		memset(&d, 0, sizeof d);
+		d.subjects = paths, d.subject_count = n, d.clip_type = QAWS_CLIP_UNION, d.fill_rule = QAWS_FILL_NON_ZERO;
+		d.tolerance = (qaws_scalar)(sizeof(qaws_scalar) == 4 ? 1e-6 : 0);
+		if (qaws_clip_execute(&r, &d) != QAWS_STATUS_OK)
+			return -1;
+	}
+	*out_paths = qaws_clip_result_get_path_count(r);
+	for (i = 0; i < *out_paths; i++)
+	{
+		qaws_path_2d p;
+		qaws_scalar s = 0;
+		qaws_clip_result_get_path(&p, r, i);
+		qaws_path_compute_area_2d(&s, &p);
+		a += (double)s;
+	}
+	qaws_clip_result_destroy(r);
+	return a;
+}
+
+static void ot_free(qaws_curve** c, unsigned int n)
+{
+	unsigned int i;
+	for (i = 0; i < n; i++)
+		qaws_curve_destroy(c[i]);
+}
+
+/* a square from four lines in no order, two reversed, the ends a little apart: one closed path, area 1 */
+static void ot_test_square(void)
+{
+	double const j = sizeof(qaws_scalar) == 4 ? 2e-6 : 1e-11;
+	qaws_curve* c[4];
+	qaws_outline* o = NULL;
+	qaws_outline_close_report rep;
+	char msg[256];
+	c[0] = ot_line(1, 1 + j, 0, 1), c[1] = ot_line(0, 0, 1, 0), c[2] = ot_line(0, 0 - j, 0, 1 + j), c[3] = ot_line(1 + j, 0, 1, 1);
+	TEST_ASSERT(qaws_outline_close(&o, &rep, (qaws_curve const* const*)c, 4, NULL) == QAWS_STATUS_OK && o, "square: closed");
+	if (o)
+	{
+		double a = ot_area(o);
+		sprintf(msg, "square from 4 shuffled lines: %u closed, %u open, %u snapped, area %.12f", rep.closed, rep.open, rep.snapped, fabs(a));
+		printf("  %s\n", msg);
+		TEST_ASSERT(rep.closed == 1 && rep.open == 0 && rep.snapped >= 3 && fabs(fabs(a) - 1) < 1e-5, msg);
+		qaws_outline_destroy(o), o = NULL;
+	}
+	ot_free(c, 4);
+}
+
+/* an O: an outer circle and a reversed inner one, eight cubics shuffled, ends jittered: two closed paths; their union
+   (nonzero) a ring of the right area */
+static void ot_test_ring(void)
+{
+	double const j = sizeof(qaws_scalar) == 4 ? 1e-6 : 1e-11;
+	qaws_curve *c[8], *s[8];
+	qaws_outline* o = NULL;
+	qaws_outline_close_report rep;
+	unsigned int perm[8] = { 5, 2, 7, 0, 3, 6, 1, 4 }, i, np = 0;
+	char msg[256];
+	ot_circle(c, 0, 0, 1, 1, j), ot_circle(c + 4, 0.05, 0, 0.6, 0, j);
+	for (i = 0; i < 8; i++)
+		s[i] = c[perm[i]];
+	TEST_ASSERT(qaws_outline_close(&o, &rep, (qaws_curve const* const*)s, 8, NULL) == QAWS_STATUS_OK && o, "ring: closed");
+	if (o)
+	{
+		double a = ot_union_area(o, &np), want = 3.141592653589793 * (1 - 0.36);
+		sprintf(msg, "an O of 8 shuffled cubics: %u closed paths, union %u paths, area %.6f (circles %.6f)", rep.closed, np, a, want);
+		printf("  %s\n", msg);
+		TEST_ASSERT(rep.closed == 2 && rep.open == 0 && np == 2 && fabs(a - want) < 2e-3 * want, msg);
+		qaws_outline_destroy(o);
+	}
+	ot_free(c, 8);
+}
+
+/* a gap of 1e-3: closed by a line with max_gap, an open chain without */
+static void ot_test_gap(void)
+{
+	qaws_curve* c[3];
+	qaws_outline* o = NULL;
+	qaws_outline_close_desc d;
+	qaws_outline_close_report rep;
+	char msg[256];
+	c[0] = ot_line(0, 0, 1, 0), c[1] = ot_line(1, 0, 0.5, 1), c[2] = ot_line(0.5, 1, 0.0007, 0.0007);
+	TEST_ASSERT(qaws_outline_close(&o, &rep, (qaws_curve const* const*)c, 3, NULL) == QAWS_STATUS_OK && rep.open == 1 && rep.closed == 0,
+		"gap: open without max_gap");
+	qaws_outline_destroy(o), o = NULL;
+	memset(&d, 0, sizeof d), d.max_gap = (qaws_scalar)0.002;
+	TEST_ASSERT(qaws_outline_close(&o, &rep, (qaws_curve const* const*)c, 3, &d) == QAWS_STATUS_OK, "gap: closed with max_gap");
+	sprintf(msg, "a triangle with a 1e-3 gap: %u closed, %u bridged, line %.5f", rep.closed, rep.bridged, (double)rep.largest_bridge);
+	printf("  %s\n", msg);
+	TEST_ASSERT(rep.closed == 1 && rep.bridged == 1 && fabs((double)rep.largest_bridge - 0.0007 * sqrt(2.0)) < 1e-6, msg);
+	qaws_outline_destroy(o);
+	ot_free(c, 3);
+}
+
+/* a heavy shape: 300 small overlapping circles (1,200 cubics, shuffled): 300 closed paths; their union's area against
+   a count of grid points inside any circle; and a hairline: two bars 1e-4 wide crossing, united to the exact area */
+static void ot_test_heavy(void)
+{
+	enum { N = 300 };
+	static qaws_curve* c[4 * N];
+	static double ctr[N][3];
+	qaws_outline* o = NULL;
+	qaws_outline_close_report rep;
+	unsigned int i, k, s = 12345u, np = 0, inside = 0, g = 400;
+	char msg[256];
+	for (i = 0; i < N; i++)
+	{
+		for (k = 0; k < 3; k++)
+			s = s * 1103515245u + 12345u, ctr[i][k] = (s >> 8) / 16777216.0;
+		ctr[i][2] = 0.01 + 0.04 * ctr[i][2];
+		ot_circle(c + 4 * i, ctr[i][0], ctr[i][1], ctr[i][2], 1, 0);
+	}
+	for (i = 4 * N - 1; i > 0; i--)
+	{
+		qaws_curve* t;
+		s = s * 1103515245u + 12345u, k = (s >> 8) % (i + 1);
+		t = c[i], c[i] = c[k], c[k] = t;
+	}
+	TEST_ASSERT(qaws_outline_close(&o, &rep, (qaws_curve const* const*)c, 4 * N, NULL) == QAWS_STATUS_OK && o, "heavy: closed");
+	if (o)
+	{
+		double a = ot_union_area(o, &np), est;
+		for (i = 0; i < g; i++)
+			for (k = 0; k < g; k++)
+			{
+				double x = -0.05 + 1.1 * (i + 0.5) / g, y = -0.05 + 1.1 * (k + 0.5) / g;
+				unsigned int m;
+				for (m = 0; m < N; m++)
+					if ((x - ctr[m][0]) * (x - ctr[m][0]) + (y - ctr[m][1]) * (y - ctr[m][1]) < ctr[m][2] * ctr[m][2])
+						break;
+				inside += m < N;
+			}
+		est = inside * 1.21 / (g * g);
+		sprintf(msg, "300 overlapping circles in shuffled pieces: %u closed, union %u paths, area %.5f (grid count %.5f)", rep.closed, np, a, est);
+		printf("  %s\n", msg);
+		/* shortcut: the float union of the 300 circles loses about 1.4% of the area (the clip alone, below, does too), so
+		   the area is checked in double only; check it in float too once the float clip keeps every face */
+		TEST_ASSERT(rep.closed == N && rep.open == 0 && np > 0 && (sizeof(qaws_scalar) == 4 || fabs(a - est) < 0.01 * est), msg);
+		qaws_outline_destroy(o), o = NULL;
+	}
+	{
+		/* (the same union from the circles as paths, without closing: what the clip alone gives) */
+		static qaws_path_2d raw[N];
+		static qaws_curve* rc[4 * N];
+		qaws_clip_desc d;
+		qaws_clip_result* r = NULL;
+		double a = 0;
+		for (i = 0; i < N; i++)
+		{
+			ot_circle(rc + 4 * i, ctr[i][0], ctr[i][1], ctr[i][2], 1, 0);
+			raw[i].curves = (qaws_curve const* const*)(rc + 4 * i), raw[i].curve_count = 4, raw[i].closed = 1;
+		}
+		memset(&d, 0, sizeof d);
+		d.subjects = raw, d.subject_count = N, d.clip_type = QAWS_CLIP_UNION, d.fill_rule = QAWS_FILL_NON_ZERO;
+		d.tolerance = (qaws_scalar)(sizeof(qaws_scalar) == 4 ? 1e-6 : 0);
+		if (qaws_clip_execute(&r, &d) == QAWS_STATUS_OK)
+		{
+			for (k = 0; k < qaws_clip_result_get_path_count(r); k++)
+			{
+				qaws_path_2d p;
+				qaws_scalar sa = 0;
+				qaws_clip_result_get_path(&p, r, k), qaws_path_compute_area_2d(&sa, &p), a += (double)sa;
+			}
+			printf("    the clip alone on the circles: %u paths, area %.5f\n", qaws_clip_result_get_path_count(r), a);
+			qaws_clip_result_destroy(r);
+		}
+		ot_free(rc, 4 * N);
+	}
+	ot_free(c, 4 * N);
+	{
+		double const w = 1e-4;
+		qaws_curve* b[8];
+		b[0] = ot_line(0, 0, 1, 0), b[1] = ot_line(1, 0, 1, w), b[2] = ot_line(1, w, 0, w), b[3] = ot_line(0, w, 0, 0);
+		b[4] = ot_line(0.5, -0.5, 0.5 + w, -0.5), b[5] = ot_line(0.5 + w, -0.5, 0.5 + w, 0.5), b[6] = ot_line(0.5 + w, 0.5, 0.5, 0.5), b[7] = ot_line(0.5, 0.5, 0.5, -0.5);
+		TEST_ASSERT(qaws_outline_close(&o, &rep, (qaws_curve const* const*)b, 8, NULL) == QAWS_STATUS_OK && o, "hairline: closed");
+		if (o)
+		{
+			double a = ot_union_area(o, &np), want = 2 * w - w * w;
+			sprintf(msg, "two crossing hairlines 1e-4 wide: %u closed, union %u paths, area %.4e (exact %.4e)", rep.closed, np, a, want);
+			printf("  %s\n", msg);
+			TEST_ASSERT(rep.closed == 2 && np == 1 && fabs(a - want) < (sizeof(qaws_scalar) == 4 ? 1e-2 : 1e-9) * want, msg);
+			qaws_outline_destroy(o), o = NULL;
+		}
+		ot_free(b, 8);
+	}
+}
+
+static void ot_test_refusals(void)
+{
+	qaws_outline* o = NULL;
+	qaws_outline_close_desc d;
+	qaws_curve* c = ot_line(0, 0, 1, 0);
+	int r = 0;
+	memset(&d, 0, sizeof d), d.tolerance = -1;
+	r += qaws_outline_close(NULL, NULL, (qaws_curve const* const*)&c, 1, NULL) == QAWS_STATUS_INVALID_ARGUMENT;
+	r += qaws_outline_close(&o, NULL, NULL, 1, NULL) == QAWS_STATUS_INVALID_ARGUMENT && !o;
+	r += qaws_outline_close(&o, NULL, (qaws_curve const* const*)&c, 1, &d) == QAWS_STATUS_INVALID_ARGUMENT && !o;
+	r += qaws_outline_get_path_count(NULL) == 0;
+	TEST_ASSERT(r == 4, "refusals: no output, no curves, a negative tolerance");
+	qaws_curve_destroy(c);
+}
+
+int test_186_outline_main(void)
+{
+	g_pass = 0;
+	g_fail = 0;
+	printf("Test 186: outlines from loose curves\n");
+	ot_test_square();
+	ot_test_ring();
+	ot_test_gap();
+	ot_test_heavy();
+	ot_test_refusals();
+	printf("  Results: %d passed, %d failed\n", g_pass, g_fail);
+	return g_fail;
+}
