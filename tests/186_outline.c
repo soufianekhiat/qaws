@@ -683,6 +683,138 @@ static void ot_test_place_modes(void)
 	ot_free(sq, 4), ot_free(in, 4), qaws_curve_destroy(circle), qaws_curve_destroy(turn), qaws_curve_destroy(corner), qaws_curve_destroy(line);
 }
 
+static unsigned int ot_axis(qaws_outline_centerline** out, qaws_path_2d const* p, unsigned int n, double prune)
+{
+	qaws_outline_centerline_desc d;
+	*out = NULL;
+	memset(&d, 0, sizeof d), d.paths = p, d.path_count = n, d.fill_rule = QAWS_FILL_EVEN_ODD, d.prune = (qaws_scalar)prune;
+	return qaws_outline_centerline_create(out, &d) == QAWS_STATUS_OK ? qaws_outline_centerline_get_curve_count(*out) : ~0u;
+}
+
+static void ot_axis_at(double* p, qaws_outline_centerline_curve const* c, double w)
+{
+	qaws_range r = qaws_curve_get_parameter_range(c->curve);
+	qaws_eval_result_3d e;
+	qaws_curve_evaluate_3d(&e, c->curve, (qaws_scalar)(r.min_value + w * (r.max_value - r.min_value)), QAWS_EVAL_FLAG_POSITION);
+	p[0] = e.position.x, p[1] = e.position.y, p[2] = e.position.z;
+}
+
+/* centerlines: a bar's (half its height off its ends), a ring's (one loop at its middle), a square's (a dot), a wedge's
+   (to its tips), a bar's with its corners kept; then wavy rings, every point's radius its distance to the outline */
+static void ot_test_centerline(void)
+{
+	double const tol = sizeof(qaws_scalar) == 4 ? 1e-4 : 1e-7;
+	qaws_curve *a[8], *w[48];
+	qaws_path_2d p[2] = { { (qaws_curve const* const*)a, 4, 1 }, { (qaws_curve const* const*)(a + 4), 4, 1 } };
+	qaws_outline_centerline* C;
+	qaws_outline_centerline_curve g;
+	unsigned int n, i, k, seed;
+	double e[2][3], off, l;
+	char msg[256];
+	memset(&g, 0, sizeof g);
+	ot_rect(a, 0, 0, 3, 1);
+	n = ot_axis(&C, p, 1, 0), off = 1;
+	if (n == 1)
+	{
+		qaws_outline_centerline_get_curve(&g, C, 0), ot_axis_at(e[0], &g, 0), ot_axis_at(e[1], &g, 1);
+		k = e[0][0] > e[1][0];
+		off = fabs(e[k][0] - 0.5) + fabs(e[!k][0] - 2.5) + fabs(e[0][1] - 0.5) + fabs(e[1][1] - 0.5) + fabs(e[0][2] - 0.5) + fabs(e[1][2] - 0.5);
+	}
+	qaws_outline_centerline_destroy(C);
+	i = ot_axis(&C, p, 1, 0.1);
+	sprintf(msg, "a 3 by 1 bar's centerline: %u curve, off by %.1e; %u with its corners (5), %u nodes (6)", n, off, i, qaws_outline_centerline_get_node_count(C));
+	printf("  %s\n", msg);
+	TEST_ASSERT(n == 1 && off < tol && i == 5 && qaws_outline_centerline_get_node_count(C) == 6, msg);
+	qaws_outline_centerline_destroy(C), ot_free(a, 4);
+	/* a ring of radii 1 and 0.6 (circles of 4 cubics, within 3e-4 of round) */
+	ot_circle(a, 0, 0, 1, 1, 0), ot_circle(a + 4, 0, 0, 0.6, 0, 0);
+	n = ot_axis(&C, p, 2, 0), off = 0;
+	for (i = 0; n == 1 && i <= 100; i++)
+		qaws_outline_centerline_get_curve(&g, C, 0), ot_axis_at(e[0], &g, i / 100.0), off = fmax(off, fabs(hypot(e[0][0], e[0][1]) - 0.8) + fabs(e[0][2] - 0.2));
+	sprintf(msg, "a ring's centerline: %u curve, closed %d, off by %.1e", n, n == 1 && g.closed, off);
+	printf("  %s\n", msg);
+	TEST_ASSERT(n == 1 && g.closed && g.start == g.end && off < 1e-3, msg);
+	qaws_outline_centerline_destroy(C), ot_free(a, 8);
+	ot_rect(a, 2, 2, 3, 3);
+	n = ot_axis(&C, p, 1, 0), off = 1;
+	if (n == 1)
+		qaws_outline_centerline_get_curve(&g, C, 0), ot_axis_at(e[0], &g, 0.5), off = fabs(e[0][0] - 2.5) + fabs(e[0][1] - 2.5) + fabs(e[0][2] - 0.5);
+	sprintf(msg, "a square's: %u dot, off by %.1e", n, off);
+	printf("  %s\n", msg);
+	TEST_ASSERT(n == 1 && off < tol && g.start == g.end && !g.closed, msg);
+	qaws_outline_centerline_destroy(C), ot_free(a, 4);
+	/* a wedge from a side of 0.2 to a point 2 away: from its inscribed circle's middle to the tip */
+	a[0] = ot_line(0, -0.1, 2, 0), a[1] = ot_line(2, 0, 0, 0.1), a[2] = ot_line(0, 0.1, 0, -0.1), p[0].curve_count = 3;
+	n = ot_axis(&C, p, 1, 0), off = 1, l = hypot(2, 0.1), l = 0.2 * 2 / (0.2 + 2 * l);
+	if (n == 1)
+	{
+		qaws_outline_centerline_get_curve(&g, C, 0), ot_axis_at(e[0], &g, 0), ot_axis_at(e[1], &g, 1);
+		k = e[0][0] > e[1][0];
+		off = fabs(e[k][0] - l) + fabs(e[k][2] - l) + fabs(e[!k][0] - 2) + fabs(e[!k][2]) + fabs(e[k][1]) + fabs(e[!k][1]);
+	}
+	sprintf(msg, "a wedge's: %u curve to its tip, off by %.1e", n, off);
+	printf("  %s\n", msg);
+	TEST_ASSERT(n == 1 && off < tol, msg);
+	qaws_outline_centerline_destroy(C), ot_free(a, 3);
+	/* wavy rings: the radius against the nearest point of all the outline's curves */
+	off = 0;
+	for (seed = 0; seed < 6; seed++)
+	{
+		qaws_path_2d q[2] = { { (qaws_curve const* const*)w, 24, 1 }, { (qaws_curve const* const*)(w + 24), 24, 1 } };
+		ot_wavy(w, 24, seed, 1, 0), ot_wavy(w + 24, 24, seed + 50, 0.5, 0);
+		n = ot_axis(&C, q, 2, 0);
+		for (i = 0; n != ~0u && i < n; i++)
+			for (k = 0; k <= 200; k++)
+			{
+				qaws_closest_desc cd;
+				qaws_closest_point f;
+				qaws_scalar at[2];
+				qaws_outline_centerline_get_curve(&g, C, i), ot_axis_at(e[0], &g, k / 200.0);
+				at[0] = (qaws_scalar)e[0][0], at[1] = (qaws_scalar)e[0][1];
+				memset(&cd, 0, sizeof cd), cd.curves = (qaws_curve const* const*)w, cd.curve_count = 48, cd.points = at, cd.point_count = 1;
+				if (qaws_curve_batch_find_closest(&f, NULL, &cd) == QAWS_STATUS_OK)
+					off = fmax(off, fabs((double)f.distance - e[0][2]));
+			}
+		if (n == ~0u || !n)
+			off = 1;
+		qaws_outline_centerline_destroy(C), ot_free(w, 48);
+	}
+	sprintf(msg, "wavy rings' centerlines: radii off the distance to the outline by %.1e at most", off);
+	printf("  %s\n", msg);
+	TEST_ASSERT(off < 2e-3, msg);
+	p[0].curve_count = 4, p[0].closed = 0, ot_rect(a, 0, 0, 1, 1);
+	TEST_ASSERT(ot_axis(&C, p, 1, 0) == ~0u && !C, "an open path is refused");
+	ot_free(a, 4);
+}
+
+/* a square whose top side overshoots a corner's side by a straight quadratic and comes back along it: the overlap goes,
+   the square is left, and it can be triangulated */
+static void ot_test_overshoot(void)
+{
+	qaws_scalar q[6] = { 1, 1, (qaws_scalar)-0.6, 1, 0, 1 };
+	qaws_bezier_desc b;
+	qaws_curve* c[4];
+	qaws_path_2d p = { (qaws_curve const* const*)c, 4, 1 };
+	qaws_clip_desc d;
+	qaws_clip_result* r = NULL;
+	qaws_triangulate_desc t;
+	qaws_mesh_2d* m = NULL;
+	unsigned int n;
+	double a;
+	qaws_status st, su;
+	char msg[256];
+	memset(&b, 0, sizeof b), b.dimension = QAWS_DIMENSION_2D, b.degree = 2, b.control_points = q, b.control_point_count = 3;
+	c[0] = ot_line(0, 0, 1, 0), c[1] = ot_line(1, 0, 1, 1), c[3] = ot_line(0, 1, 0, 0), qaws_curve_create_bezier(&c[2], &b);
+	memset(&d, 0, sizeof d), d.subjects = &p, d.subject_count = 1, d.clip_type = QAWS_CLIP_UNION, d.fill_rule = QAWS_FILL_NON_ZERO;
+	st = qaws_clip_execute(&r, &d), a = ot_result_area(r, &n);
+	memset(&t, 0, sizeof t), t.paths = &p, t.path_count = 1, t.fill_rule = QAWS_FILL_NON_ZERO;
+	su = qaws_triangulate_region_2d(&m, &t);
+	sprintf(msg, "a side that overshoots and comes back: area %.9f (1), %u path, %u triangles (2)", a, n, qaws_mesh_2d_get_triangle_count(m));
+	printf("  %s\n", msg);
+	TEST_ASSERT(st == QAWS_STATUS_OK && su == QAWS_STATUS_OK && fabs(a - 1) < 1e-6 && n == 1 && qaws_mesh_2d_get_triangle_count(m) == 2, msg);
+	qaws_clip_result_destroy(r), qaws_mesh_2d_destroy(m), ot_free(c, 4);
+}
+
 static void ot_test_refusals(void)
 {
 	qaws_outline* o = NULL;
@@ -713,6 +845,8 @@ int test_186_outline_main(void)
 	ot_test_far_sliver();
 	ot_test_place();
 	ot_test_place_modes();
+	ot_test_centerline();
+	ot_test_overshoot();
 	ot_test_refusals();
 	printf("  Results: %d passed, %d failed\n", g_pass, g_fail);
 	return g_fail;

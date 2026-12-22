@@ -6,6 +6,7 @@
 
 #include "qaws_platform.h"
 #include "qaws_triangulate.h"
+#include "internal/qaws_internal_triangulate.h"
 #include "internal/qaws_internal_memory.h"
 #include "qaws_clip.h"
 #include "qaws_clip_engine.h"
@@ -1079,8 +1080,8 @@ static int tm_encroaches(qaws_mesh_2d const* m, double const* p, unsigned int a,
 	return (p[0] - A[0]) * (p[0] - B[0]) + (p[1] - A[1]) * (p[1] - B[1]) < 0;
 }
 
-/* split segment seg at its parameter midpoint on its curve */
-static int tm_split_seg(qaws_mesh_2d* m, unsigned int seg)
+/* split segment seg at its parameter midpoint on its curve; the triangles' sides are not marked anew */
+static int tm_halve_seg(qaws_mesh_2d* m, unsigned int seg)
 {
 	tm_seg s = m->sg[seg];
 	double tmid = 0.5 * (s.t0 + s.t1), p[2];
@@ -1108,7 +1109,49 @@ static int tm_split_seg(qaws_mesh_2d* m, unsigned int seg)
 	s2 = tm_seg_add(m, w, s.b, s.curve, tmid, s.t1);
 	if (s1 == TM_NONE || s2 == TM_NONE) return 0;
 	m->sg[s1].kind = m->sg[s2].kind = s.kind;
-	if (!tm_recover(m, s1) || !tm_recover(m, s2)) return 0;
+	return tm_recover(m, s1) && tm_recover(m, s2);
+}
+
+static int tm_split_seg(qaws_mesh_2d* m, unsigned int seg)
+{
+	int r = tm_halve_seg(m, seg);
+	return r == 1 ? tm_classify(m) : r;
+}
+
+#define TM_CORNER_ROUNDS 4
+
+/* boundary segments halved until the vertex across sees each at no more than the angle of this cosine, or they are
+   shorter than hmin: samples as dense as the region is narrow there, none inside. A corner's own triangle looks the same
+   however small, so its two sides are only made alike, then all such halved TM_CORNER_ROUNDS times: enough to see where
+   the corner's reach ends */
+static int tm_sample_local(qaws_mesh_2d* m, double cosine, double hmin, unsigned int max_vertices)
+{
+	unsigned int i, pass, round, n;
+	for (round = 0; round <= TM_CORNER_ROUNDS; round++)
+	{
+		int changed = 1;
+		for (pass = 0; changed && pass < 64; pass++)
+			for (i = 0, changed = 0, n = m->ns; i < (pass ? m->ns : n) && m->nv < max_vertices; i++)
+			{
+				unsigned int t, k, corner;
+				double const *a, *b, *o;
+				double u[2], v[2], l;
+				int r;
+				if (!m->sg[i].alive || !tm_find_edge(m, m->sg[i].a, m->sg[i].b, &t, &k) || (l = tm_len(m, m->sg[i].a, m->sg[i].b)) < hmin)
+					continue;
+				a = m->v[m->sg[i].a].p, b = m->v[m->sg[i].b].p, o = m->v[m->t[t].v[k]].p;
+				u[0] = a[0] - o[0], u[1] = a[1] - o[1], v[0] = b[0] - o[0], v[1] = b[1] - o[1];
+				if (u[0] * v[0] + u[1] * v[1] >= cosine * hypot(u[0], u[1]) * hypot(v[0], v[1]))
+					continue;
+				/* (edge o -> a is across from b, b -> o from a) */
+				corner = !m->t[t].s[(k + 1) % 3] != !m->t[t].s[(k + 2) % 3];
+				if (corner && (pass || !round) && l <= 2 * (m->t[t].s[(k + 1) % 3] ? hypot(v[0], v[1]) : hypot(u[0], u[1])))
+					continue;
+				if (!(r = tm_halve_seg(m, i)))
+					return 0;
+				changed |= r == 1;
+			}
+	}
 	return tm_classify(m);
 }
 
@@ -1394,7 +1437,7 @@ qaws_status qaws_mesh_2d_create(qaws_mesh_2d** out_mesh, qaws_mesh_2d_desc const
 	return QAWS_STATUS_OK;
 }
 
-qaws_status qaws_triangulate_region_2d(qaws_mesh_2d** out, qaws_triangulate_desc const* d)
+static qaws_status tm_triangulate(qaws_mesh_2d** out, qaws_triangulate_desc const* d, double sample_angle, double hmin)
 {
 	qaws_mesh_2d* m;
 	qaws_clip_desc cd;
@@ -1592,10 +1635,25 @@ qaws_status qaws_triangulate_region_2d(qaws_mesh_2d** out, qaws_triangulate_desc
 			return pg.cancelled ? QAWS_STATUS_CANCELLED : QAWS_STATUS_ALLOCATION_FAILURE;
 		}
 	}
+	if (sample_angle > 0 && !tm_sample_local(m, cos(sample_angle), hmin, d->max_vertices ? d->max_vertices : 4000000u))
+	{
+		qaws_mesh_2d_destroy(m);
+		return QAWS_STATUS_ALLOCATION_FAILURE;
+	}
 	if (!tm_compact(m)) { qaws_mesh_2d_destroy(m); return QAWS_STATUS_ALLOCATION_FAILURE; }
 	qaws_pg_end(&pg);
 	*out = m;
 	return QAWS_STATUS_OK;
+}
+
+qaws_status qaws_triangulate_region_2d(qaws_mesh_2d** out, qaws_triangulate_desc const* d)
+{
+	return tm_triangulate(out, d, 0, 0);
+}
+
+qaws_status qaws_internal_triangulate_sampled(qaws_mesh_2d** out, qaws_triangulate_desc const* d, double angle, double hmin)
+{
+	return tm_triangulate(out, d, angle, hmin);
 }
 
 unsigned int qaws_mesh_2d_get_vertex_count(qaws_mesh_2d const* m) { return m ? m->onv : 0; }

@@ -11,6 +11,7 @@
 #include "qaws_triangulate.h"
 #include "internal/qaws_internal_types.h"
 #include "internal/qaws_internal_flatten.h"
+#include "internal/qaws_internal_triangulate.h"
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1199,4 +1200,806 @@ qaws_status qaws_outline_place(qaws_clip_result** out_result, qaws_outline_place
 	qaws_internal_free(g.t), qaws_internal_free(g.s);
 	ol_set_free(&flat), ol_set_free(&bent);
 	return st;
+}
+
+/* ======================================================================== */
+/*  Centerline                                                              */
+/* ======================================================================== */
+
+#define OC_ANGLE 0.35                   /* the boundary's samples: seen from across at most this wide */
+#define OC_FORK 0.5                     /* a branch worth less leaves no point of its own where it was */
+#define OC_HOPS 8                       /* spans a nearest point may slide over from its sample */
+
+struct qaws_outline_centerline
+{
+	qaws_outline_centerline_curve* c;
+	unsigned int n, cap, nodes;
+};
+
+/* a place on the boundary: span s of curve c, parameter t */
+typedef struct oc_foot
+{
+	unsigned int c, s;
+	double t;
+	double p[2];
+	double d;                           /* distance to the point it is the foot of */
+	double u[2];                        /* unit vector from the foot to the point */
+} oc_foot;
+
+/* a point of the axis with its direction and its radius's slope along it */
+typedef struct oc_point
+{
+	double p[3], in[3], out[3];         /* (x, y, r); per unit length, arriving and leaving */
+	oc_foot from[3], to[3];             /* its feet arriving and leaving: left, right, and at a fork the third side's
+	                                       (d = 0: none) */
+} oc_point;
+
+typedef struct oc_axis
+{
+	qaws_mesh_2d* T;
+	unsigned int nv, nt, nc;
+	double* v;
+	unsigned int *t, *nb;               /* per triangle: its vertices; the triangle across edge k -> k + 1, ~0u at the boundary */
+	unsigned char* live;                /* per triangle edge: the axis crosses it */
+	unsigned int *prev, *next;          /* per boundary curve: the ones before and after it on its path */
+	double *at, *loop;                  /* per vertex: length along its loop, the loop's length */
+	unsigned int* ring;                 /* per vertex: its loop */
+	double size;
+} oc_axis;
+
+/* f slid along its span to the nearest point to m (Newton, kept to the span) */
+static void oc_slide(oc_axis const* X, double const* m, oc_foot* f)
+{
+	qaws_curve const* c = qaws_mesh_2d_get_boundary_curve(X->T, f->c);
+	double a = c->span_boundaries[f->s], b = c->span_boundaries[f->s + 1], in = (b - a) * (sizeof(qaws_scalar) == 4 ? 1e-4 : 1e-9), best = HUGE_VAL, keep = f->t;
+	unsigned int i;
+	for (i = 0; i < 20; i++)
+	{
+		qaws_eval_result_2d e;
+		double t = f->t < a + in ? a + in : (f->t > b - in ? b - in : f->t), x, y, g, h, step, d;
+		qaws_curve_evaluate_2d(&e, c, (qaws_scalar)f->t, QAWS_EVAL_FLAG_POSITION);
+		x = e.position.x - m[0], y = e.position.y - m[1], d = hypot(x, y);
+		if (!(d < best))
+			break;
+		best = d, keep = f->t, f->p[0] = e.position.x, f->p[1] = e.position.y;
+		qaws_curve_evaluate_2d(&e, c, (qaws_scalar)t, QAWS_EVAL_FLAG_D1 | QAWS_EVAL_FLAG_D2);
+		g = x * e.d1.x + y * e.d1.y, h = (double)e.d1.x * e.d1.x + (double)e.d1.y * e.d1.y;
+		step = h + x * e.d2.x + y * e.d2.y;
+		step = g / (step > 0.1 * h ? step : h);
+		if (!(h > 0) || !isfinite(step))
+			break;
+		f->t = f->t - step < a ? a : (f->t - step > b ? b : f->t - step);
+		if (f->t == keep)
+			break;
+	}
+	f->t = keep, f->d = best;
+}
+
+/* the nearest boundary point to m near f: over the ends of its span while that brings it nearer */
+static void oc_foot_of(oc_axis const* X, double const* m, oc_foot* f)
+{
+	unsigned int i;
+	oc_slide(X, m, f);
+	for (i = 0; i < OC_HOPS; i++)
+	{
+		qaws_curve const* c = qaws_mesh_2d_get_boundary_curve(X->T, f->c);
+		oc_foot g = *f;
+		if (f->t == c->span_boundaries[f->s])
+		{
+			if (g.s)
+				g.s--;
+			else
+				g.c = X->prev[f->c], g.s = qaws_mesh_2d_get_boundary_curve(X->T, g.c)->span_count - 1;
+			g.t = qaws_mesh_2d_get_boundary_curve(X->T, g.c)->span_boundaries[g.s + 1];
+		}
+		else if (f->t == c->span_boundaries[f->s + 1])
+		{
+			if (g.s + 1 < c->span_count)
+				g.s++;
+			else
+				g.c = X->next[f->c], g.s = 0;
+			g.t = qaws_mesh_2d_get_boundary_curve(X->T, g.c)->span_boundaries[g.s];
+		}
+		else
+			break;
+		oc_slide(X, m, &g);
+		if (!(g.d < f->d * (1 - 1e-12)))
+			break;
+		*f = g;
+	}
+	f->u[0] = f->d > 0 ? (m[0] - f->p[0]) / f->d : 0, f->u[1] = f->d > 0 ? (m[1] - f->p[1]) / f->d : 0;
+}
+
+static void oc_foot_at(oc_axis const* X, unsigned int v, oc_foot* f)
+{
+	qaws_scalar t = 0;
+	qaws_curve const* c;
+	memset(f, 0, sizeof *f);
+	qaws_mesh_2d_get_vertex_source(&f->c, &t, X->T, v);
+	c = qaws_mesh_2d_get_boundary_curve(X->T, f->c);
+	f->t = t;
+	while (f->s + 1 < c->span_count && (double)c->span_boundaries[f->s + 1] <= f->t)
+		f->s++;
+}
+
+/* feet f and g to m slid together from vertices a and b: one that is a corner starts over on its other side */
+static void oc_part(oc_axis const* X, double const* m, unsigned int a, oc_foot* f, unsigned int b, oc_foot* g)
+{
+	unsigned int k;
+	if (hypot(f->p[0] - g->p[0], f->p[1] - g->p[1]) > 1e-7 * X->size)
+		return;
+	for (k = 0; k < 2; k++)
+	{
+		oc_foot h, *o = k ? g : f;
+		qaws_curve const* c;
+		oc_foot_at(X, k ? b : a, &h);
+		c = qaws_mesh_2d_get_boundary_curve(X->T, h.c);
+		if (h.t != c->span_boundaries[h.s])
+			continue;
+		if (h.s)
+			h.s--;
+		else
+			h.c = X->prev[h.c], h.s = qaws_mesh_2d_get_boundary_curve(X->T, h.c)->span_count - 1;
+		h.t = qaws_mesh_2d_get_boundary_curve(X->T, h.c)->span_boundaries[h.s + 1];
+		oc_slide(X, m, &h);
+		if (hypot(h.p[0] - f->p[0], h.p[1] - f->p[1]) > 1e-7 * X->size)
+		{
+			h.u[0] = h.d > 0 ? (m[0] - h.p[0]) / h.d : 0, h.u[1] = h.d > 0 ? (m[1] - h.p[1]) / h.d : 0;
+			*o = h;
+			return;
+		}
+	}
+}
+
+/* triangle i's circumcentre; its radius */
+static double oc_centre(oc_axis const* X, unsigned int i, double* c)
+{
+	double const *A = X->v + 2 * X->t[3 * i], *B = X->v + 2 * X->t[3 * i + 1], *C = X->v + 2 * X->t[3 * i + 2];
+	double bx = B[0] - A[0], by = B[1] - A[1], cx = C[0] - A[0], cy = C[1] - A[1], d = 2 * (bx * cy - by * cx), b2 = bx * bx + by * by, c2 = cx * cx + cy * cy;
+	double x = d != 0 ? (cy * b2 - by * c2) / d : HUGE_VAL, y = d != 0 ? (bx * c2 - cx * b2) / d : HUGE_VAL;
+	c[0] = A[0] + x, c[1] = A[1] + y;
+	return hypot(x, y);
+}
+
+/* the axis's direction where p and q are the feet, with p on its left: along it both fall behind alike. dir[2]: the
+   radius's slope */
+static void oc_direction(oc_foot const* p, oc_foot const* q, double* dir)
+{
+	double x = p->u[0] - q->u[0], y = p->u[1] - q->u[1], l = hypot(x, y);
+	dir[0] = l > 0 ? -y / l : 0, dir[1] = l > 0 ? x / l : 0;
+	dir[2] = dir[0] * p->u[0] + dir[1] * p->u[1];
+}
+
+/* the axis's point across edge k of triangle i, going out of i: from between the circumcentres, moved along the edge to
+   where both sides are equally far */
+static void oc_cross(oc_axis const* X, unsigned int i, unsigned int k, oc_point* o)
+{
+	unsigned int a = X->t[3 * i + k], b = X->t[3 * i + (k + 1) % 3], j = X->nb[3 * i + k], it;
+	double const *A = X->v + 2 * a, *B = X->v + 2 * b;
+	double c[2][2], m[2] = { 0.5 * (A[0] + B[0]), 0.5 * (A[1] + B[1]) }, e[2] = { B[0] - A[0], B[1] - A[1] }, l = hypot(e[0], e[1]), h[2], s;
+	oc_foot p, q;
+	oc_foot_at(X, a, &p), oc_foot_at(X, b, &q);
+	oc_centre(X, i, c[0]), oc_centre(X, j, c[1]);
+	/* (both on the edge's bisector: the middle of what they span, as far off the edge as the edge is long at most) */
+	for (it = 0; it < 2; it++)
+	{
+		h[it] = ((c[it][0] - m[0]) * -e[1] + (c[it][1] - m[1]) * e[0]) / l;
+		h[it] = !(h[it] < l) ? l : (!(h[it] > -l) ? -l : h[it]);
+	}
+	s = 0.5 * (h[0] + h[1]) / l;
+	m[0] -= s * e[1], m[1] += s * e[0];
+	e[0] /= l, e[1] /= l;
+	for (it = 0; it < 12; it++)
+	{
+		double g, d;
+		oc_foot_of(X, m, &p), oc_foot_of(X, m, &q), oc_part(X, m, a, &p, b, &q);
+		g = p.d - q.d, d = e[0] * (p.u[0] - q.u[0]) + e[1] * (p.u[1] - q.u[1]);
+		if (!(fabs(d) > 1e-3) || fabs(g) <= 1e-14 * X->size)
+			break;
+		g = g / d, g = g > 0.25 * l ? 0.25 * l : (g < -0.25 * l ? -0.25 * l : g);
+		m[0] -= g * e[0], m[1] -= g * e[1];
+	}
+	/* (out of i across a -> b, which runs with i on its left: b is on the way's left) */
+	o->p[0] = m[0], o->p[1] = m[1], o->p[2] = 0.5 * (p.d + q.d);
+	oc_direction(&q, &p, o->out);
+	memcpy(o->in, o->out, sizeof o->in);
+	o->from[0] = o->to[0] = q, o->from[1] = o->to[1] = p;
+	memset(&o->from[2], 0, sizeof o->from[2]), memset(&o->to[2], 0, sizeof o->to[2]);
+}
+
+/* the point equally far from the three sides of triangle i, its feet by vertex */
+static void oc_fork(oc_axis const* X, unsigned int i, double* m, oc_foot* f)
+{
+	double r = oc_centre(X, i, m), start[2];
+	unsigned int k, it;
+	memcpy(start, m, sizeof start);
+	for (k = 0; k < 3; k++)
+		oc_foot_at(X, X->t[3 * i + k], &f[k]);
+	for (it = 0; it < 12; it++)
+	{
+		double a[2], b[2], g, h, d, x, y;
+		for (k = 0; k < 3; k++)
+			oc_foot_of(X, m, &f[k]);
+		for (k = 0; k < 3; k++)
+			oc_part(X, m, X->t[3 * i + k], &f[k], X->t[3 * i + (k + 1) % 3], &f[(k + 1) % 3]);
+		a[0] = f[0].u[0] - f[1].u[0], a[1] = f[0].u[1] - f[1].u[1], b[0] = f[0].u[0] - f[2].u[0], b[1] = f[0].u[1] - f[2].u[1];
+		g = f[0].d - f[1].d, h = f[0].d - f[2].d, d = a[0] * b[1] - a[1] * b[0];
+		if (!(fabs(d) > 1e-6) || fmax(fabs(g), fabs(h)) <= 1e-14 * X->size)
+			break;
+		x = (g * b[1] - h * a[1]) / d, y = (a[0] * h - b[0] * g) / d;
+		if (!(hypot(m[0] - x - start[0], m[1] - y - start[1]) <= 0.5 * r))
+			break;
+		m[0] -= x, m[1] -= y;
+	}
+}
+
+static int oc_cmp_edge(void const* a, void const* b)
+{
+	unsigned int const *p = (unsigned int const*)a, *q = (unsigned int const*)b;
+	return p[0] != q[0] ? (p[0] < q[0] ? -1 : 1) : p[1] != q[1] ? (p[1] < q[1] ? -1 : 1) : 0;
+}
+
+/* the triangles, who is across each edge, the boundary's loops with lengths along them, and the paths of its curves */
+static qaws_status oc_make(oc_axis* X)
+{
+	unsigned int i, k, *E, *go, loops = 0;
+	qaws_status st = QAWS_STATUS_ALLOCATION_FAILURE;
+	X->nv = qaws_mesh_2d_get_vertex_count(X->T), X->nt = qaws_mesh_2d_get_triangle_count(X->T), X->nc = qaws_mesh_2d_get_boundary_curve_count(X->T);
+	X->v = (double*)qaws_internal_malloc(qaws_internal_mul3(sizeof(double), 2, (size_t)X->nv + 1));
+	X->t = (unsigned int*)qaws_internal_malloc(qaws_internal_mul3(sizeof(unsigned int), 3, (size_t)X->nt + 1));
+	X->nb = (unsigned int*)qaws_internal_malloc(qaws_internal_mul3(sizeof(unsigned int), 3, (size_t)X->nt + 1));
+	X->live = (unsigned char*)qaws_internal_malloc(qaws_internal_mul2(3, (size_t)X->nt + 1));
+	X->prev = (unsigned int*)qaws_internal_malloc(qaws_internal_mul2(sizeof(unsigned int), (size_t)X->nc + 1));
+	X->next = (unsigned int*)qaws_internal_malloc(qaws_internal_mul2(sizeof(unsigned int), (size_t)X->nc + 1));
+	X->at = (double*)qaws_internal_zalloc((size_t)X->nv + 1, sizeof(double));
+	X->loop = (double*)qaws_internal_zalloc((size_t)X->nv + 1, sizeof(double));
+	X->ring = (unsigned int*)qaws_internal_malloc(qaws_internal_mul2(sizeof(unsigned int), (size_t)X->nv + 1));
+	E = (unsigned int*)qaws_internal_malloc(qaws_internal_mul3(sizeof(unsigned int), 9, (size_t)X->nt + 1));
+	go = (unsigned int*)qaws_internal_malloc(qaws_internal_mul2(sizeof(unsigned int), (size_t)X->nv + 1));
+	if (!X->v || !X->t || !X->nb || !X->live || !X->prev || !X->next || !X->at || !X->loop || !X->ring || !E || !go)
+		goto done;
+	st = QAWS_STATUS_OK;
+	for (i = 0; i < X->nv; i++)
+	{
+		qaws_vec2 p = qaws_mesh_2d_get_vertex(X->T, i);
+		X->v[2 * i] = p.x, X->v[2 * i + 1] = p.y, X->ring[i] = go[i] = ~0u;
+	}
+	for (i = 0; i < X->nt; i++)
+	{
+		qaws_mesh_2d_get_triangle(X->t + 3 * i, X->T, i);
+		for (k = 0; k < 3; k++)
+		{
+			unsigned int a = X->t[3 * i + k], b = X->t[3 * i + (k + 1) % 3], *e = E + 3 * (3 * i + k);
+			e[0] = a < b ? a : b, e[1] = a < b ? b : a, e[2] = 3 * i + k;
+		}
+	}
+	qsort(E, 3 * (size_t)X->nt, 3 * sizeof *E, oc_cmp_edge);
+	for (i = 0; i < 3 * X->nt; i++)
+	{
+		int pair = i + 1 < 3 * X->nt && E[3 * i] == E[3 * i + 3] && E[3 * i + 1] == E[3 * i + 4];
+		unsigned int e = E[3 * i + 2];
+		X->nb[e] = pair ? E[3 * i + 5] / 3 : ~0u, X->live[e] = (unsigned char)pair;
+		if (pair)
+			X->nb[E[3 * i + 5]] = e / 3, X->live[E[3 * i + 5]] = 1, i++;
+		else
+			go[X->t[e]] = X->t[e % 3 == 2 ? e - 2 : e + 1];
+	}
+	/* (where two loops touch at a vertex, go keeps one way: their lengths run together) */
+	for (i = 0; i < X->nv; i++)
+	{
+		unsigned int a = i;
+		double l = 0;
+		if (X->ring[i] != ~0u)
+			continue;
+		for (; a != ~0u && X->ring[a] == ~0u; a = go[a])
+		{
+			X->ring[a] = loops, X->at[a] = l;
+			if (go[a] != ~0u)
+				l += hypot(X->v[2 * go[a]] - X->v[2 * a], X->v[2 * go[a] + 1] - X->v[2 * a + 1]);
+		}
+		for (a = i; a != ~0u && X->ring[a] == loops && !(X->loop[a] > 0) && l > 0; a = go[a])
+			X->loop[a] = l;
+		loops++;
+	}
+	/* the curves come path after path: each path ends where it comes back to its start */
+	for (i = 0; i < X->nc;)
+	{
+		qaws_curve const* c = qaws_mesh_2d_get_boundary_curve(X->T, i);
+		qaws_eval_result_2d a, b;
+		unsigned int first = i;
+		qaws_curve_evaluate_2d(&a, c, qaws_curve_get_parameter_range(c).min_value, QAWS_EVAL_FLAG_POSITION);
+		for (; i < X->nc; i++)
+		{
+			c = qaws_mesh_2d_get_boundary_curve(X->T, i);
+			X->prev[i] = i ? i - 1 : 0, X->next[i] = i + 1;
+			qaws_curve_evaluate_2d(&b, c, qaws_curve_get_parameter_range(c).max_value, QAWS_EVAL_FLAG_POSITION);
+			if (hypot((double)b.position.x - a.position.x, (double)b.position.y - a.position.y) <= (sizeof(qaws_scalar) == 4 ? 1e-6 : 1e-12) * X->size)
+			{
+				i++;
+				break;
+			}
+		}
+		X->prev[first] = i - 1, X->next[i - 1] = first;
+	}
+done:
+	qaws_internal_free(E), qaws_internal_free(go);
+	return st;
+}
+
+/* how much longer the boundary between the ends of edge e is than the edge, over the radius of its triangle: how much of
+   a branch the axis beyond it is */
+static double oc_worth(oc_axis const* X, unsigned int e)
+{
+	unsigned int a = X->t[e], b = X->t[e % 3 == 2 ? e - 2 : e + 1];
+	double l, r, c[2];
+	if (X->ring[a] != X->ring[b])
+		return HUGE_VAL;
+	l = fabs(X->at[a] - X->at[b]), l = fmin(l, X->loop[a] - l);
+	r = fmin(oc_centre(X, e / 3, c), X->nb[e] != ~0u ? oc_centre(X, X->nb[e], c) : HUGE_VAL);
+	return (l - hypot(X->v[2 * a] - X->v[2 * b], X->v[2 * a + 1] - X->v[2 * b + 1])) / fmax(r, 1e-300);
+}
+
+static unsigned int oc_live(oc_axis const* X, unsigned int i)
+{
+	return X->live[3 * i] + X->live[3 * i + 1] + X->live[3 * i + 2];
+}
+
+static unsigned int oc_back(oc_axis const* X, unsigned int i, unsigned int from)
+{
+	return X->nb[3 * i] == from && X->live[3 * i] ? 0u : (X->nb[3 * i + 1] == from && X->live[3 * i + 1] ? 1u : 2u);
+}
+
+/* end branches taken off, triangle by triangle from their tips, while they are worth less than prune; a part they all go
+   from (a dot) leaves its last triangle marked in whole */
+static void oc_prune(oc_axis* X, double prune, unsigned char* whole)
+{
+	unsigned int i, k;
+	for (i = 0; i < X->nt; i++)
+	{
+		unsigned int j = i;
+		while (oc_live(X, j) == 1)
+		{
+			unsigned int n;
+			k = X->live[3 * j] ? 0u : (X->live[3 * j + 1] ? 1u : 2u);
+			if (!(oc_worth(X, 3 * j + k) < prune))
+				break;
+			n = X->nb[3 * j + k];
+			X->live[3 * n + oc_back(X, n, j)] = 0, X->live[3 * j + k] = 0;
+			j = n;
+		}
+		if (j != i && !oc_live(X, j))
+			whole[j] = 1;
+	}
+}
+
+/* the cubic from a to b at w: position with Hermite ends over their distance */
+static void oc_hermite(oc_point const* a, oc_point const* b, double q[4][3])
+{
+	double l = hypot(b->p[0] - a->p[0], b->p[1] - a->p[1]) / 3;
+	unsigned int k;
+	for (k = 0; k < 3; k++)
+		q[0][k] = a->p[k], q[1][k] = a->p[k] + l * a->out[k], q[2][k] = b->p[k] - l * b->in[k], q[3][k] = b->p[k];
+}
+
+/* do the points between a and b lie on the cubic from a to b, within tol? (each against its nearest of 32 samples'
+   chords) */
+static int oc_fits(oc_point const* P, unsigned int a, unsigned int b, double tol)
+{
+	double q[4][3], c[33][3];
+	unsigned int i, j, k, at = 0;
+	oc_hermite(P + a, P + b, q);
+	for (j = 0; j <= 32; j++)
+	{
+		double w = j / 32.0, v = 1 - w;
+		for (k = 0; k < 3; k++)
+			c[j][k] = v * v * v * q[0][k] + 3 * v * v * w * q[1][k] + 3 * v * w * w * q[2][k] + w * w * w * q[3][k];
+	}
+	for (i = a + 1; i < b; i++)
+	{
+		double best = HUGE_VAL;
+		for (j = at; j < 32; j++)
+		{
+			double e[3], f[3], l = 0, s = 0, d = 0;
+			for (k = 0; k < 3; k++)
+				e[k] = c[j + 1][k] - c[j][k], f[k] = P[i].p[k] - c[j][k], l += e[k] * e[k], s += e[k] * f[k];
+			s = l > 0 ? s / l : 0, s = s < 0 ? 0 : (s > 1 ? 1 : s);
+			for (k = 0; k < 3; k++)
+				d += (f[k] - s * e[k]) * (f[k] - s * e[k]);
+			if (d < best)
+				best = d, at = j;
+		}
+		/* (the chords' own distance from the cubic is under a thousandth of the piece's) */
+		if (!(sqrt(best) <= tol))
+			return 0;
+	}
+	return 1;
+}
+
+typedef struct oc_points
+{
+	oc_point* p;
+	unsigned int n, cap;
+} oc_points;
+
+static qaws_status oc_push(oc_points* Q, oc_point const* p)
+{
+	if (Q->n == Q->cap)
+	{
+		unsigned int cap = qaws_internal_grow(Q->cap, (size_t)Q->n + 1, 256);
+		oc_point* m = cap ? (oc_point*)qaws_internal_realloc(Q->p, qaws_internal_mul2(sizeof *m, cap)) : NULL;
+		if (!m)
+			return QAWS_STATUS_ALLOCATION_FAILURE;
+		Q->p = m, Q->cap = cap;
+	}
+	Q->p[Q->n++] = *p;
+	return QAWS_STATUS_OK;
+}
+
+/* b and what lies between a and b, onto Q: where the cubic from a to b has its middle off the axis (which bends anew
+   wherever a foot passes from one curve to the next), the axis's own point there comes between */
+static qaws_status oc_between(oc_axis const* X, oc_points* Q, oc_point const* a, oc_point const* b, double tol, unsigned int depth)
+{
+	double q[4][3], m[3];
+	oc_point o;
+	unsigned int k, i, it;
+	qaws_status st;
+	oc_hermite(a, b, q);
+	for (k = 0; k < 3; k++)
+		m[k] = 0.125 * (q[0][k] + q[3][k]) + 0.375 * (q[1][k] + q[2][k]);
+	if (depth && (a->to[0].d > 0 || b->from[0].d > 0) && hypot(a->p[0] - b->p[0], a->p[1] - b->p[1]) > tol)
+	{
+		double w[2] = { m[0], m[1] };
+		memset(&o, 0, sizeof o);
+		for (it = 0; it < 12; it++)
+		{
+			double x, y, l, g, d;
+			for (i = 0; i < 2; i++)
+			{
+				/* (from the feet of both ends, the nearer) */
+				oc_foot f = a->to[i], h = b->from[i];
+				if (f.d > 0)
+					oc_foot_of(X, w, &f);
+				if (h.d > 0)
+					oc_foot_of(X, w, &h);
+				o.to[i] = !(h.d > 0) || (f.d > 0 && f.d <= h.d) ? f : h;
+			}
+			x = o.to[1].u[0] - o.to[0].u[0], y = o.to[1].u[1] - o.to[0].u[1], l = hypot(x, y), g = o.to[1].d - o.to[0].d;
+			if (!(l > 1e-3) || fabs(g) <= 1e-14 * X->size)
+				break;
+			d = g / l, w[0] -= d * x / l, w[1] -= d * y / l;
+		}
+		o.p[0] = w[0], o.p[1] = w[1], o.p[2] = 0.5 * (o.to[0].d + o.to[1].d);
+		oc_direction(&o.to[0], &o.to[1], o.out);
+		memcpy(o.in, o.out, sizeof o.in), memcpy(o.from, o.to, sizeof o.from);
+		if (sqrt((w[0] - m[0]) * (w[0] - m[0]) + (w[1] - m[1]) * (w[1] - m[1]) + (o.p[2] - m[2]) * (o.p[2] - m[2])) > 0.5 * tol &&
+			hypot(w[0] - m[0], w[1] - m[1]) < 0.5 * hypot(a->p[0] - b->p[0], a->p[1] - b->p[1]))
+		{
+			st = oc_between(X, Q, a, &o, tol, depth - 1);
+			return st == QAWS_STATUS_OK ? oc_between(X, Q, &o, b, tol, depth - 1) : st;
+		}
+	}
+	return oc_push(Q, b);
+}
+
+/* the points as one 3D curve, as few cubics as keep within tol, added between two nodes */
+static qaws_status oc_add(qaws_outline_centerline* C, oc_point const* P, unsigned int n, double tol, unsigned int start, unsigned int end, int closed)
+{
+	qaws_scalar *cp = (qaws_scalar*)qaws_internal_malloc(qaws_internal_mul3(sizeof(qaws_scalar), 9, (size_t)n + 1)), *kn;
+	unsigned int a = 0, m = 0, i, k;
+	qaws_curve* c = NULL;
+	qaws_status st;
+	kn = (qaws_scalar*)qaws_internal_malloc(qaws_internal_mul3(sizeof(qaws_scalar), 3, (size_t)n + 2));
+	if (!cp || !kn)
+	{
+		qaws_internal_free(cp), qaws_internal_free(kn);
+		return QAWS_STATUS_ALLOCATION_FAILURE;
+	}
+	while (a + 1 < n)
+	{
+		unsigned int good = a + 1, step = 1;
+		double q[4][3];
+		while (good + step < n && oc_fits(P, a, good + step, tol))
+			good += step, step *= 2;
+		for (; step; step /= 2)
+			if (good + step < n && oc_fits(P, a, good + step, tol))
+				good += step;
+		oc_hermite(P + a, P + good, q);
+		for (i = m ? 1 : 0; i < 4; i++)
+			for (k = 0; k < 3; k++)
+				cp[3 * (3 * m + i) + k] = (qaws_scalar)q[i][k];
+		m++, a = good;
+	}
+	for (i = 0; i < 3 * m + 5; i++)
+		kn[i] = (qaws_scalar)(i == 0 ? 0 : (i == 3 * m + 4 ? m : (i - 1) / 3));
+	{
+		qaws_bspline_desc d;
+		memset(&d, 0, sizeof d);
+		d.dimension = QAWS_DIMENSION_3D, d.degree = 3, d.control_points = cp, d.control_point_count = 3 * m + 1, d.knots = kn, d.knot_count = 3 * m + 5;
+		st = qaws_curve_create_bspline(&c, &d);
+	}
+	qaws_internal_free(cp), qaws_internal_free(kn);
+	if (st == QAWS_STATUS_OK && C->n == C->cap)
+	{
+		unsigned int cap = qaws_internal_grow(C->cap, (size_t)C->n + 1, 16);
+		qaws_outline_centerline_curve* g = cap ? (qaws_outline_centerline_curve*)qaws_internal_realloc(C->c, qaws_internal_mul2(sizeof *g, cap)) : NULL;
+		if (!g)
+		{
+			qaws_curve_destroy(c);
+			return QAWS_STATUS_ALLOCATION_FAILURE;
+		}
+		C->c = g, C->cap = cap;
+	}
+	if (st == QAWS_STATUS_OK)
+		C->c[C->n].curve = c, C->c[C->n].start = start, C->c[C->n].end = end, C->c[C->n].closed = closed, C->n++;
+	return st;
+}
+
+/* the point of triangle i, passed from edge in (~0u: starting there) to edge out (~0u: ending); 0 when it has none of its
+   own (a boundary edge: nothing meets there) */
+static int oc_through(oc_axis const* X, unsigned int i, unsigned int in, unsigned int out, oc_point* o)
+{
+	oc_foot f[3];
+	unsigned int k;
+	for (k = 0; k < 3; k++)
+		if (X->nb[3 * i + k] == ~0u)
+			break;
+	/* (a branch of nothing taken off on the way: two of the three sides are one, and there is no fork to solve) */
+	if (k == 3 && in != ~0u && out != ~0u && oc_worth(X, 3 * i + 3 - in - out) < OC_FORK)
+		return 0;
+	if (k == 3)
+	{
+		memset(o, 0, sizeof *o);
+		oc_fork(X, i, o->p, f);
+		o->p[2] = (f[0].d + f[1].d + f[2].d) / 3;
+		/* (in across a -> b: a on the way's left; out across it: b) */
+		if (in != ~0u)
+			o->from[0] = f[in], o->from[1] = f[(in + 1) % 3], o->from[2] = f[(in + 2) % 3], oc_direction(&o->from[0], &o->from[1], o->in);
+		if (out != ~0u)
+			o->to[0] = f[(out + 1) % 3], o->to[1] = f[out], o->to[2] = f[(out + 2) % 3], oc_direction(&o->to[0], &o->to[1], o->out);
+		if (in == ~0u)
+			memcpy(o->in, o->out, sizeof o->in), memcpy(o->from, o->to, sizeof o->from);
+		if (out == ~0u)
+			memcpy(o->out, o->in, sizeof o->out), memcpy(o->to, o->from, sizeof o->to);
+		return 1;
+	}
+	/* a tip in a corner of the boundary: the corner itself, at radius 0 */
+	k = in != ~0u ? in : out;
+	if ((in == ~0u) != (out == ~0u) && X->nb[3 * i + (k + 1) % 3] == ~0u && X->nb[3 * i + (k + 2) % 3] == ~0u)
+	{
+		double const *c = X->v + 2 * X->t[3 * i + (k + 2) % 3], *a = X->v + 2 * X->t[3 * i + k], *b = X->v + 2 * X->t[3 * i + (k + 1) % 3];
+		double x = a[0] - c[0], y = a[1] - c[1], u = b[0] - c[0], v = b[1] - c[1], l = hypot(x, y), g = hypot(u, v), s;
+		if (!(l > 0 && g > 0) || !(x * u + y * v > 0))
+			return 0;
+		x = x / l + u / g, y = y / l + v / g, l = hypot(x, y);
+		s = fabs(x * v - y * u) / (l * g) * (in != ~0u ? -1 : 1);
+		x = x / l * (in != ~0u ? -1 : 1), y = y / l * (in != ~0u ? -1 : 1);
+		memset(o, 0, sizeof *o);
+		o->p[0] = c[0], o->p[1] = c[1];
+		o->in[0] = o->out[0] = x, o->in[1] = o->out[1] = y, o->in[2] = o->out[2] = s;
+		return 1;
+	}
+	return 0;
+}
+
+/* is p past a fork: nearer to the fork's third side than to its own two? */
+static int oc_past(oc_axis const* X, oc_point const* p, oc_foot const* third)
+{
+	oc_foot f = *third;
+	if (!(f.d > 0) || p->from[2].d > 0 || !(p->from[0].d > 0))
+		return 0;
+	oc_foot_of(X, p->p, &f);
+	return f.d < p->p[2] * (1 - 1e-9);
+}
+
+/* the points past the forks next to them taken out */
+static unsigned int oc_trim(oc_axis const* X, oc_point* P, unsigned int n)
+{
+	unsigned int i, m = 0;
+	for (i = 0; i < n; i++)
+	{
+		/* (behind: those kept already, back from a fork; ahead: on from the last fork kept) */
+		if (P[i].from[2].d > 0)
+			while (m && oc_past(X, &P[m - 1], &P[i].from[2]))
+				m--;
+		P[m++] = P[i];
+		if (P[m - 1].to[2].d > 0)
+			while (i + 1 < n && oc_past(X, &P[i + 1], &P[m - 1].to[2]))
+				i++;
+	}
+	return m;
+}
+
+/* the live edges walked from every end and fork, then the loops left */
+static qaws_status oc_trace(qaws_outline_centerline* C, oc_axis* X, double tol, unsigned char const* whole)
+{
+	oc_point* P = (oc_point*)qaws_internal_malloc(qaws_internal_mul3(sizeof *P, 2, (size_t)X->nt + 2));
+	unsigned int* node = (unsigned int*)qaws_internal_malloc(qaws_internal_mul2(sizeof *node, (size_t)X->nt + 1));
+	unsigned char* deg = (unsigned char*)qaws_internal_malloc((size_t)X->nt + 1);
+	oc_points Q = { NULL, 0, 0 };
+	unsigned int i, k, pass;
+	qaws_status st = P && node && deg ? QAWS_STATUS_OK : QAWS_STATUS_ALLOCATION_FAILURE;
+	for (i = 0; i < X->nt && st == QAWS_STATUS_OK; i++)
+		node[i] = ~0u, deg[i] = (unsigned char)oc_live(X, i);
+	for (i = 0; i < X->nt && st == QAWS_STATUS_OK; i++)
+		if (whole[i])
+		{
+			/* a dot: the middle of its last triangle's sides, twice */
+			oc_foot f[3];
+			memset(&P[0], 0, sizeof P[0]);
+			oc_fork(X, i, P[0].p, f);
+			P[0].p[2] = fmin(f[0].d, fmin(f[1].d, f[2].d)), P[1] = P[0];
+			st = oc_add(C, P, 2, tol, C->nodes, C->nodes, 0), C->nodes++;
+		}
+	for (pass = 0; pass < 2; pass++)
+		for (i = 0; i < X->nt && st == QAWS_STATUS_OK; i++)
+			for (k = 0; k < 3 && st == QAWS_STATUS_OK && (pass || (deg[i] && deg[i] != 2)); k++)
+			{
+				unsigned int j = i, out = k, n = 0, in;
+				int closed = 0;
+				if (!X->live[3 * i + k])
+					continue;
+				if (node[i] == ~0u)
+					node[i] = C->nodes++;
+				if (!pass)
+					n += (unsigned int)oc_through(X, i, ~0u, k, &P[n]);
+				for (;;)
+				{
+					unsigned int g = X->nb[3 * j + out];
+					oc_cross(X, j, out, &P[n++]);
+					in = oc_back(X, g, j);
+					X->live[3 * j + out] = X->live[3 * g + in] = 0;
+					j = g;
+					if (j == i || deg[j] != 2)
+						break;
+					out = X->live[3 * j] ? 0u : (X->live[3 * j + 1] ? 1u : 2u);
+					n += (unsigned int)oc_through(X, j, in, out, &P[n]);
+				}
+				if (pass)
+				{
+					/* a loop: through where it began and on to its first point */
+					closed = 1;
+					n += (unsigned int)oc_through(X, i, in, k, &P[n]);
+					P[n++] = P[0];
+				}
+				else
+					n += (unsigned int)oc_through(X, j, in, ~0u, &P[n]);
+				if (node[j] == ~0u)
+					node[j] = C->nodes++;
+				n = oc_trim(X, P, n);
+				if (closed)
+					P[n - 1] = P[0];
+				/* points on top of each other are one */
+				{
+					unsigned int a, b = 1;
+					for (a = 1; a < n; a++)
+						if (hypot(P[a].p[0] - P[b - 1].p[0], P[a].p[1] - P[b - 1].p[1]) > 1e-9 * X->size)
+							P[b++] = P[a];
+						else
+							memcpy(P[b - 1].out, P[a].out, sizeof P[a].out), memcpy(P[b - 1].to, P[a].to, sizeof P[a].to);
+					n = b;
+				}
+				if (n == 1 && node[i] != node[j])
+				{
+					/* its two ends are one place: one node (a dot when nothing else meets there) */
+					unsigned int a, gone = node[j], kept = node[i];
+					for (a = 0; a < X->nt; a++)
+						node[a] = node[a] == gone ? kept : node[a];
+					for (a = 0; a < C->n; a++)
+						C->c[a].start = C->c[a].start == gone ? kept : C->c[a].start, C->c[a].end = C->c[a].end == gone ? kept : C->c[a].end;
+					if (deg[i] == 1 && deg[j] == 1)
+						P[1] = P[0], st = oc_add(C, P, 2, tol, kept, kept, 0);
+				}
+				if (n > 1)
+				{
+					unsigned int a;
+					Q.n = 0, st = oc_push(&Q, &P[0]);
+					for (a = 1; a < n && st == QAWS_STATUS_OK; a++)
+						st = oc_between(X, &Q, &P[a - 1], &P[a], tol, 12);
+					if (st == QAWS_STATUS_OK)
+						st = oc_add(C, Q.p, Q.n, tol, node[i], node[j], closed);
+				}
+			}
+	/* the nodes in use numbered on */
+	if (st == QAWS_STATUS_OK && C->nodes)
+	{
+		unsigned int* map = (unsigned int*)qaws_internal_malloc(qaws_internal_mul2(sizeof *map, C->nodes));
+		if (!map)
+			st = QAWS_STATUS_ALLOCATION_FAILURE;
+		else
+		{
+			memset(map, 0xff, sizeof *map * C->nodes);
+			for (i = 0, k = 0; i < C->n; i++)
+			{
+				unsigned int *a = &C->c[i].start, *b = &C->c[i].end;
+				map[*a] = map[*a] == ~0u ? k++ : map[*a], *a = map[*a];
+				map[*b] = map[*b] == ~0u ? k++ : map[*b], *b = map[*b];
+			}
+			C->nodes = k;
+			qaws_internal_free(map);
+		}
+	}
+	qaws_internal_free(P), qaws_internal_free(node), qaws_internal_free(deg), qaws_internal_free(Q.p);
+	return st;
+}
+
+qaws_status qaws_outline_centerline_create(qaws_outline_centerline** out_centerline, qaws_outline_centerline_desc const* desc)
+{
+	qaws_outline_centerline* C;
+	qaws_triangulate_desc td;
+	oc_axis X;
+	double lo[2] = { HUGE_VAL, HUGE_VAL }, hi[2] = { -HUGE_VAL, -HUGE_VAL };
+	unsigned int i;
+	qaws_status st = QAWS_STATUS_OK;
+	if (out_centerline)
+		*out_centerline = NULL;
+	if (!out_centerline || !desc || (desc->path_count && !desc->paths) || !(desc->prune >= 0) || !isfinite((double)desc->prune) || !(desc->tolerance >= 0) ||
+		!isfinite((double)desc->tolerance))
+		return QAWS_STATUS_INVALID_ARGUMENT;
+	for (i = 0; i < desc->path_count; i++)
+	{
+		qaws_vec2 a, b;
+		if (!desc->paths[i].closed)
+			return QAWS_STATUS_INVALID_ARGUMENT;
+		if (desc->paths[i].curve_count && qaws_path_compute_bounds_2d(&a, &b, &desc->paths[i]) == QAWS_STATUS_OK)
+			lo[0] = fmin(lo[0], a.x), lo[1] = fmin(lo[1], a.y), hi[0] = fmax(hi[0], b.x), hi[1] = fmax(hi[1], b.y);
+	}
+	C = (qaws_outline_centerline*)qaws_internal_zalloc(1, sizeof *C);
+	if (!C)
+		return QAWS_STATUS_ALLOCATION_FAILURE;
+	memset(&X, 0, sizeof X);
+	X.size = hypot(hi[0] - lo[0], hi[1] - lo[1]);
+	if (hi[0] > lo[0] && hi[1] > lo[1])
+	{
+		memset(&td, 0, sizeof td);
+		td.paths = desc->paths, td.path_count = desc->path_count, td.fill_rule = desc->fill_rule, td.tolerance = (qaws_scalar)(1e-5 * X.size);
+		st = qaws_internal_triangulate_sampled(&X.T, &td, OC_ANGLE, (sizeof(qaws_scalar) == 4 ? 1e-4 : 1e-5) * X.size);
+		if (st == QAWS_STATUS_OK)
+			st = oc_make(&X);
+		if (st == QAWS_STATUS_OK)
+		{
+			unsigned char* whole = (unsigned char*)qaws_internal_zalloc((size_t)X.nt + 1, 1);
+			if (whole)
+				oc_prune(&X, desc->prune > 0 ? (double)desc->prune : 1, whole);
+			st = whole ? oc_trace(C, &X, desc->tolerance > 0 ? (double)desc->tolerance : 1e-5 * X.size, whole) : QAWS_STATUS_ALLOCATION_FAILURE;
+			qaws_internal_free(whole);
+		}
+	}
+	qaws_mesh_2d_destroy(X.T);
+	qaws_internal_free(X.v), qaws_internal_free(X.t), qaws_internal_free(X.nb), qaws_internal_free(X.live), qaws_internal_free(X.prev), qaws_internal_free(X.next);
+	qaws_internal_free(X.at), qaws_internal_free(X.loop), qaws_internal_free(X.ring);
+	if (st != QAWS_STATUS_OK)
+	{
+		qaws_outline_centerline_destroy(C);
+		return st;
+	}
+	*out_centerline = C;
+	return QAWS_STATUS_OK;
+}
+
+void qaws_outline_centerline_destroy(qaws_outline_centerline* C)
+{
+	unsigned int i;
+	if (!C)
+		return;
+	for (i = 0; i < C->n; i++)
+		qaws_curve_destroy((qaws_curve*)C->c[i].curve);
+	qaws_internal_free(C->c), qaws_internal_free(C);
+}
+
+unsigned int qaws_outline_centerline_get_curve_count(qaws_outline_centerline const* C)
+{
+	return C ? C->n : 0;
+}
+
+qaws_status qaws_outline_centerline_get_curve(qaws_outline_centerline_curve* out_curve, qaws_outline_centerline const* C, unsigned int index)
+{
+	if (!out_curve || !C || index >= C->n)
+		return QAWS_STATUS_INVALID_ARGUMENT;
+	*out_curve = C->c[index];
+	return QAWS_STATUS_OK;
+}
+
+unsigned int qaws_outline_centerline_get_node_count(qaws_outline_centerline const* C)
+{
+	return C ? C->nodes : 0;
 }

@@ -133,7 +133,8 @@ the result and stay valid until `qaws_clip_result_destroy`.
 ## Outlines
 
 `qaws_outline.h` makes closed paths of loose curves (pieces in any order and direction, small gaps bridged) and lays
-shapes out in a row or along a guide curve (carried whole, morphed, or as rigid as possible), united into one region. Signatures:
+shapes out in a row or along a guide curve (carried whole, morphed, or as rigid as possible), united into one region. It also finds a
+shape's centerline: smooth curves down the middle of its strokes, each with its radius. Signatures:
 [api/outline.md](api/outline.md).
 
 ## Offsets

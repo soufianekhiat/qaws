@@ -93,7 +93,7 @@ For concepts and design, start at [../index.md](../index.md).
 | [clip_engine.md](clip_engine.md) | `qaws_clip_engine.h` (Booleans on regions of curves, float) |
 | [clip_int.md](clip_int.md) | `qaws_clip_int.h` (exact Booleans on int64 polygons) |
 | [rectclip.md](rectclip.md) | `qaws_rectclip.h` (rectangle clipping, Minkowski sums) |
-| [outline.md](outline.md) | `qaws_outline.h` (closed shapes from loose curves, laid out along a guide) |
+| [outline.md](outline.md) | `qaws_outline.h` (closed shapes from loose curves, laid out along a guide, their centerlines) |
 | [offset.md](offset.md) | `qaws_offset.h` (offsets of curve paths and int64 polygons) |
 | [triangulate.md](triangulate.md) | `qaws_triangulate.h` (meshing regions of curves: `qaws_mesh_2d`) |
 | [boolean_2d.md](boolean_2d.md) | `qaws_boolean_2d.h` |

@@ -1,8 +1,9 @@
-# qaws_outline.h: closed shapes from loose curves, laid out
+# qaws_outline.h: closed shapes from loose curves, laid out, and their centerlines
 
 Outlines of icons, cut paths and lettering come as pieces in any order, with ends that meet only roughly.
 `qaws_outline_close` joins them into closed paths; `qaws_outline_place` lays shapes out in a row or along a guide curve
-and unites them into one region (a `qaws_clip_result`, see [clip.md](clip.md)).
+and unites them into one region (a `qaws_clip_result`, see [clip.md](clip.md)). `qaws_outline_centerline_create` finds the
+curves that run down the middle of a shape's strokes, with the half width along them.
 
 Declared for both precisions (see core.md). Thread-safe on immutable curves.
 
@@ -97,6 +98,45 @@ typedef struct qaws_outline_place_desc
    for a missing argument, a placement of no shape, an open path, a guide not 2D or of no length, a negative stiffness, a
    number not finite. */
 qaws_status qaws_outline_place(qaws_clip_result** out_result, qaws_outline_place_desc const* desc);
+
+/*
+ * The centerline of a region: the points with two nearest boundary points, each with its distance to them (the medial
+ * axis), as smooth curves between ends and forks. Branches into corners and small bumps are pruned.
+ *
+ * The boundary is sampled as densely as the region is narrow and triangulated (constrained Delaunay); the triangles'
+ * neighbours give the axis's shape, and each of its points is then put where the two boundary curves themselves are
+ * equally far, the curves between them within the tolerance. Where four sides and more are almost equally far (the middle
+ * of a jagged blob), forks may join in another order than the true axis's, off by a few hundredths of the radius there.
+ */
+typedef struct qaws_outline_centerline qaws_outline_centerline;
+
+typedef struct qaws_outline_centerline_desc
+{
+	qaws_path_2d const* paths;          /* closed paths */
+	unsigned int path_count;
+	qaws_fill_rule fill_rule;
+	qaws_scalar prune;                  /* an end branch goes while the boundary round it is longer than its chord by less than
+	                                       this times the radius there; 0: 1, which drops corners wider than about 75 degrees
+	                                       and keeps tapers and stroke ends. Larger drops serifs and short strokes */
+	qaws_scalar tolerance;              /* of the curves and radii between the points; 0: 1e-5 of the extent */
+} qaws_outline_centerline_desc;
+
+typedef struct qaws_outline_centerline_curve
+{
+	qaws_curve const* curve;            /* 3D: x, y and the radius (distance to the boundary) as z; owned by the centerline */
+	unsigned int start, end;            /* its nodes: curves that meet share them */
+	int closed;                         /* a loop with no fork: start and end are one node */
+	                                    /* (a dot, all of whose branches are pruned, is a curve of one point: its middle and
+	                                       radius; start and end are one node, not closed) */
+} qaws_outline_centerline_curve;
+
+/* A region too thin to hold any point off its boundary has no curves. INVALID_ARGUMENT for a missing argument, an open
+   path, a negative or not finite setting. */
+qaws_status qaws_outline_centerline_create(qaws_outline_centerline** out_centerline, qaws_outline_centerline_desc const* desc);
+void qaws_outline_centerline_destroy(qaws_outline_centerline* centerline);
+unsigned int qaws_outline_centerline_get_curve_count(qaws_outline_centerline const* centerline);
+qaws_status qaws_outline_centerline_get_curve(qaws_outline_centerline_curve* out_curve, qaws_outline_centerline const* centerline, unsigned int index);
+unsigned int qaws_outline_centerline_get_node_count(qaws_outline_centerline const* centerline);
 ```
 
 ## The three ways along a guide
