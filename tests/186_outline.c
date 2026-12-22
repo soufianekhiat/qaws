@@ -324,6 +324,83 @@ static void ot_test_near_coincident(void)
 	ot_free(a, na), ot_free(b, nb);
 }
 
+/* a wavy closed curve of n quadratics (each corner of a star-like polygon rounded between its sides' middles), turned
+   by ang about the origin */
+static void ot_wavy(qaws_curve** out, unsigned int n, unsigned int seed, double r, double ang)
+{
+	unsigned int i, j;
+	double c = cos(ang), s = sin(ang);
+	for (i = 0; i < n; i++)
+	{
+		double q[3][2];
+		qaws_vec2 cp[3];
+		qaws_bezier_desc d;
+		for (j = 0; j < 3; j++)
+		{
+			unsigned int k = (i + j) % n;
+			double t = 2 * 3.141592653589793 * k / n, w = r * (1 + 0.3 * sin(12.9898 * (k + 1) + 78.233 * seed));
+			q[j][0] = 0.1 + w * cos(t), q[j][1] = w * sin(t);
+		}
+		for (j = 0; j < 2; j++)
+			q[0][j] = 0.5 * (q[0][j] + q[1][j]), q[2][j] = 0.5 * (q[1][j] + q[2][j]);
+		for (j = 0; j < 3; j++)
+			cp[j].x = (qaws_scalar)(c * q[j][0] - s * q[j][1]), cp[j].y = (qaws_scalar)(s * q[j][0] + c * q[j][1]);
+		memset(&d, 0, sizeof d), d.dimension = QAWS_DIMENSION_2D, d.degree = 2, d.control_points = cp, d.control_point_count = 3;
+		qaws_curve_create_bezier(&out[i], &d);
+	}
+}
+
+/* wavy rings against their copies turned by next to nothing up to a tenth of a degree: crossings at angles down to
+   1e-9, lenses thinner than the tolerance and just above it; |A| + |B| = |A u B| + |A n B| all the way */
+static void ot_test_small_turns(void)
+{
+	unsigned int const n = 24;
+	int const f32 = sizeof(qaws_scalar) == 4;
+	double worst = 0, worst_ang = 0, ang;
+	unsigned int seed, runs = 0, i, k;
+	char msg[256];
+	for (seed = 0; seed < 12; seed++)
+		for (ang = 1e-7; ang < 0.2; ang *= 1.9)
+		{
+			qaws_curve *a[48], *b[48];
+			qaws_path_2d pa[2] = { { (qaws_curve const* const*)a, 24, 1 }, { (qaws_curve const* const*)(a + 24), 24, 1 } };
+			qaws_path_2d pb[2] = { { (qaws_curve const* const*)b, 24, 1 }, { (qaws_curve const* const*)(b + 24), 24, 1 } };
+			double got[2] = { 0, 0 }, whole = 0, e;
+			ot_wavy(a, n, seed, 1, 0), ot_wavy(a + n, n, seed + 50, 0.5, 0);
+			ot_wavy(b, n, seed, 1, ang * 3.141592653589793 / 180), ot_wavy(b + n, n, seed + 50, 0.5, ang * 3.141592653589793 / 180);
+			for (k = 0; k < 2; k++)
+			{
+				qaws_scalar s[2] = { 0, 0 };
+				qaws_path_compute_area_2d(&s[0], k ? &pb[0] : &pa[0]), qaws_path_compute_area_2d(&s[1], k ? &pb[1] : &pa[1]);
+				whole += (double)s[0] - (double)s[1];
+			}
+			for (k = 0; k < 2; k++)
+			{
+				qaws_clip_desc d;
+				qaws_clip_result* r = NULL;
+				memset(&d, 0, sizeof d);
+				d.subjects = pa, d.subject_count = 2, d.clips = pb, d.clip_count = 2, d.fill_rule = QAWS_FILL_EVEN_ODD;
+				d.clip_type = k ? QAWS_CLIP_UNION : QAWS_CLIP_INTERSECTION, d.tolerance = (qaws_scalar)(f32 ? 1e-5 : 1e-9);
+				if (qaws_clip_execute(&r, &d) == QAWS_STATUS_OK)
+					for (i = 0; i < qaws_clip_result_get_path_count(r); i++)
+					{
+						qaws_path_2d p;
+						qaws_scalar s = 0;
+						qaws_clip_result_get_path(&p, r, i), qaws_path_compute_area_2d(&s, &p), got[k] += (double)s;
+					}
+				qaws_clip_result_destroy(r);
+			}
+			e = fmax(fabs(got[0] + got[1] - whole), fabs(got[0] - 0.5 * whole) - 0.05 * ang) / whole;
+			runs++;
+			if (!(e <= worst))
+				worst = e, worst_ang = ang;
+			ot_free(a, 48), ot_free(b, 48);
+		}
+	sprintf(msg, "wavy rings and their turned copies: %u pairs, areas off by %.2e at most (at %.2e degree)", runs, worst, worst_ang);
+	printf("  %s\n", msg);
+	TEST_ASSERT(worst < (f32 ? 1e-3 : 1e-7), msg);
+}
+
 /* a thin lens of two rational arcs, at the origin and 1000 away: the same area, at once (the integral of x dy rounds
    with how far the path lies, and a tolerance from its size alone halved it 24 times deep) */
 static void ot_test_far_sliver(void)
@@ -391,6 +468,7 @@ int test_186_outline_main(void)
 	ot_test_gap();
 	ot_test_heavy();
 	ot_test_near_coincident();
+	ot_test_small_turns();
 	ot_test_far_sliver();
 	ot_test_refusals();
 	printf("  Results: %d passed, %d failed\n", g_pass, g_fail);

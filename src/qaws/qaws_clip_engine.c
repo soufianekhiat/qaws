@@ -7,7 +7,7 @@
  *   2. hits: one batched intersection of all sources, self-intersections
  *      included; crossings, touches and shared stretches
  *   3. vertices: curve ends and hits, clustered within the tolerance; a
- *      vertex within the tolerance of a line cuts it there (snap rounding)
+ *      vertex within the tolerance of a source cuts it there (snap rounding)
  *   4. edges: each source cut at its vertices; edges of closed operands that
  *      run along each other merged, their winding steps summed; edges whose
  *      steps cancel dropped
@@ -511,12 +511,17 @@ static qaws_status cl_line_hits(cl_ctx* x)
 	return s;
 }
 
-/* snap rounding: a vertex within the tolerance of a line's inside cuts the
-   line there, so no line passes a vertex that clustering moved onto it */
+static double cl_project(cl_ctx const* x, unsigned int src, double const* q, double t);
+
+/* snap rounding: a vertex within the tolerance of a source's inside cuts the
+   source there, so none passes a vertex that clustering moved onto it, and
+   sources along each other share their vertices (and so their edges) */
 typedef struct cl_vsnap
 {
 	cl_ctx* x;
-	unsigned int const* line_src;
+	unsigned int const* line_src;   /* boxes [0, nline): lines; then the curves' flat pieces */
+	unsigned int nline;
+	qaws_flat_seg const* segs;
 	unsigned int v;
 	qaws_status s;
 } cl_vsnap;
@@ -525,11 +530,35 @@ static void cl_snap_visit(void* user, unsigned int item)
 {
 	cl_vsnap* sn = (cl_vsnap*)user;
 	cl_ctx* x = sn->x;
-	unsigned int src = sn->line_src[item];
-	qaws_scalar const* cp = ((qaws_bezier_impl const*)x->src[src].c->impl)->control_points;
+	unsigned int src;
+	qaws_scalar const* cp;
 	double a[4];
 	double const* q = x->v[sn->v].p;
 	double d[2], l, t, c;
+	if (item >= sn->nline)
+	{
+		qaws_flat_seg const* g = &sn->segs[item - sn->nline];
+		double p[2], g0[2], u;
+		if (sn->s != QAWS_STATUS_OK || q[0] < g->lo[0] - x->tol || q[0] > g->hi[0] + x->tol || q[1] < g->lo[1] - x->tol || q[1] > g->hi[1] + x->tol)
+			return;
+		g0[0] = g->p0[0]; g0[1] = g->p0[1];
+		d[0] = g->p1[0] - g0[0]; d[1] = g->p1[1] - g0[1];
+		l = d[0] * d[0] + d[1] * d[1];
+		u = l > 0 ? ((q[0] - g0[0]) * d[0] + (q[1] - g0[1]) * d[1]) / l : 0;
+		u = u < 0 ? 0 : (u > 1 ? 1 : u);
+		if (hypot(q[0] - g0[0] - u * d[0], q[1] - g0[1] - u * d[1]) > g->r + x->tol)
+			return;
+		t = cl_project(x, g->owner, q, g->t0 + u * (g->t1 - g->t0));
+		cl_eval(x->src[g->owner].c, t, p, NULL);
+		if (!(t > cl_tmin(x->src[g->owner].c) && t < cl_tmax(x->src[g->owner].c)) || hypot(p[0] - q[0], p[1] - q[1]) > x->tol)
+			return;
+		sn->s = cl_point_add(x, q, g->owner, t, CL_NONE, 0);
+		if (sn->s == QAWS_STATUS_OK)
+			x->pts[x->npts - 1].parent = sn->v;
+		return;
+	}
+	src = sn->line_src[item];
+	cp = ((qaws_bezier_impl const*)x->src[src].c->impl)->control_points;
 	a[0] = cp[0]; a[1] = cp[1]; a[2] = cp[2]; a[3] = cp[3];
 	d[0] = a[2] - a[0]; d[1] = a[3] - a[1];
 	l = d[0] * d[0] + d[1] * d[1];
@@ -546,17 +575,24 @@ static void cl_snap_visit(void* user, unsigned int item)
 		x->pts[x->npts - 1].parent = sn->v;
 }
 
-static qaws_status cl_snap_lines(cl_ctx* x)
+static qaws_status cl_snap(cl_ctx* x)
 {
-	unsigned int n = 0, i;
+	unsigned int n = 0, i, k, nseg = 0, capseg = 0;
 	unsigned int* line_src = (unsigned int*)qaws_internal_malloc(qaws_internal_mul2(sizeof(unsigned int), (x->nsrc ? x->nsrc : 1)));
-	qaws_bp_box* boxes = (qaws_bp_box*)qaws_internal_scratch_malloc(qaws_internal_mul2(sizeof(qaws_bp_box), (x->nsrc ? x->nsrc : 1)));
+	qaws_flat_seg* segs = NULL;
+	qaws_bp_box* boxes = NULL;
 	qaws_bp_grid* grid = NULL;
 	cl_vsnap sn;
-	if (!line_src || !boxes)
+	qaws_status s = line_src ? QAWS_STATUS_OK : QAWS_STATUS_ALLOCATION_FAILURE;
+	for (i = 0; i < x->nsrc && s == QAWS_STATUS_OK; i++)
+		if (!cl_is_line_src(x, i))
+			s = qaws_internal_flatten_curve(&segs, &nseg, &capseg, x->src[i].c, 2, (qaws_scalar)(x->ext / 1024), i);
+	if (s == QAWS_STATUS_OK)
+		boxes = (qaws_bp_box*)qaws_internal_malloc(qaws_internal_mul2(sizeof(qaws_bp_box), qaws_internal_add2(x->nsrc, (size_t)nseg + 1)));
+	if (!boxes)
 	{
-		qaws_internal_free(line_src); qaws_internal_free(boxes);
-		return QAWS_STATUS_ALLOCATION_FAILURE;
+		qaws_internal_free(line_src); qaws_internal_free(segs);
+		return s == QAWS_STATUS_OK ? QAWS_STATUS_ALLOCATION_FAILURE : s;
 	}
 	for (i = 0; i < x->nsrc; i++)
 	{
@@ -570,6 +606,17 @@ static qaws_status cl_snap_lines(cl_ctx* x)
 		boxes[n].hi[1] = (a[1] < a[3] ? a[3] : a[1]) + x->tol;
 		boxes[n].lo[2] = boxes[n].hi[2] = 0;
 		line_src[n++] = i;
+	}
+	sn.nline = n;
+	sn.segs = segs;
+	for (i = 0; i < nseg; i++, n++)
+	{
+		for (k = 0; k < 2; k++)
+		{
+			boxes[n].lo[k] = segs[i].lo[k] - x->tol;
+			boxes[n].hi[k] = segs[i].hi[k] + x->tol;
+		}
+		boxes[n].lo[2] = boxes[n].hi[2] = 0;
 	}
 	sn.x = x;
 	sn.line_src = line_src;
@@ -585,7 +632,7 @@ static qaws_status cl_snap_lines(cl_ctx* x)
 		}
 		qaws_internal_grid_destroy(grid);
 	}
-	qaws_internal_free(line_src); qaws_internal_free(boxes);
+	qaws_internal_free(line_src); qaws_internal_free(boxes); qaws_internal_free(segs);
 	return sn.s;
 }
 
@@ -597,7 +644,7 @@ static double cl_project(cl_ctx const* x, unsigned int src, double const* q, dou
 	unsigned int it;
 	for (it = 0; it < 30; it++)
 	{
-		double dd, step;
+		double dd, step, was = t;
 		cl_eval(c, t, p, d);
 		dd = d[0] * d[0] + d[1] * d[1];
 		if (!(dd > 0))
@@ -606,7 +653,7 @@ static double cl_project(cl_ctx const* x, unsigned int src, double const* q, dou
 		t -= step;
 		if (t < lo) t = lo;
 		if (t > hi) t = hi;
-		if (fabs(step) <= (hi - lo) * 1e-15)
+		if (fabs(step) <= (hi - lo) * 1e-15 || t == was)
 			break;
 	}
 	return t;
@@ -749,7 +796,7 @@ static qaws_status cl_hits(cl_ctx* x, qaws_progress const* cancel)
 	qaws_internal_free(fam);
 	if (s == QAWS_STATUS_OK)
 		s = cl_cluster(x);
-	return s == QAWS_STATUS_OK ? cl_snap_lines(x) : s;
+	return s == QAWS_STATUS_OK ? cl_snap(x) : s;
 }
 
 /* ======================================================================== */
@@ -1129,8 +1176,34 @@ static void cl_half_angle(cl_ctx* x, unsigned int h)
 		hh->ang += 2 * CL_PI;
 }
 
+/* which side of half-edge b half-edge a (the shorter) leaves to, both from one vertex: a signed distance, left positive.
+   Curves almost along each other part by less than the tolerance the vertex moved them by for a long way: probed farther
+   out until they are clearly apart, else as they are at a's middle (the same seen from its other end) */
+static double cl_side(cl_ctx const* x, unsigned int a, unsigned int b)
+{
+	cl_edge const* eb = &x->e[b >> 1];
+	qaws_curve const* c = x->src[eb->src].c;
+	double len = x->h[a].len, s = CL_PROBE_REL * len;
+	if (!(s > 0)) s = 1e-6 * x->ext;
+	for (;; s *= 4)
+	{
+		double q[2], p[2], d[2], t = (b & 1) ? eb->t1 : eb->t0, n, side;
+		cl_probe(x, a, s, q);
+		cl_eval(c, t, p, d);
+		n = hypot(d[0], d[1]);
+		t += (b & 1 ? -1 : 1) * fmin(n > 0 ? s / n : 0, 0.5 * (eb->t1 - eb->t0));
+		t = cl_project(x, eb->src, q, t);
+		cl_eval(c, t, p, d);
+		n = hypot(d[0], d[1]);
+		side = n > 0 ? cl_cross(d[0], d[1], q[0] - p[0], q[1] - p[1]) / n : 0;
+		if (b & 1) side = -side;
+		if (fabs(side) > 4 * x->tol || !(s < len))
+			return side;
+	}
+}
+
 /* CCW order of half-edges leaving one vertex: by tangent angle; tangent ties
-   by where the curves are a short way along (the one bending left first) */
+   by where the curves are a way along (the one bending left last) */
 static int cl_before(cl_ctx const* x, unsigned int a, unsigned int b)
 {
 	cl_half const* ha = &x->h[a];
@@ -1138,6 +1211,11 @@ static int cl_before(cl_ctx const* x, unsigned int a, unsigned int b)
 	double da = ha->ang - hb->ang;
 	if (fabs(da) > CL_ANG_TIE)
 		return da < 0;
+	if (!cl_is_line_src(x, x->e[a >> 1].src) || !cl_is_line_src(x, x->e[b >> 1].src))
+	{
+		double side = ha->len <= hb->len ? cl_side(x, a, b) : -cl_side(x, b, a);
+		return side != 0 ? side < 0 : a < b;
+	}
 	{
 		double s = CL_PROBE_REL * (ha->len < hb->len ? ha->len : hb->len), qa[2], qb[2], o[2], ca, cb;
 		unsigned int v = cl_origin(x, a);

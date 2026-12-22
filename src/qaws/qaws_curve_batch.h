@@ -47,9 +47,9 @@ typedef struct qaws_curve_batch_desc
 	qaws_scalar flatness;           /* chord deviation bound; 0 = 2^-10 of the scene extent */
 	qaws_batch_executor const* executor;   /* optional: runs the work in parallel */
 	qaws_progress const* progress;          /* optional: cancel and progress reports (qaws_progress.h) */
-	qaws_scalar tolerance;          /* points this close are one hit, two hits between which the curves stay within 16 times
-	                                   it one contact, and a stretch within it shared; 0 = 2e-5 of the scene extent (1e-10 in
-	                                   double), shared stretches then within 16 times that */
+	qaws_scalar tolerance;          /* points this close are one hit, hits between which the curves stay within it one contact,
+	                                   and a stretch within it shared; 0 = 2e-5 of the scene extent (1e-10 in double), contacts
+	                                   and shared stretches then within 16 times that */
 } qaws_curve_batch_desc;
 
 /* Hit kinds. A CROSSING passes from one side to the other (transversal, or
