@@ -116,11 +116,33 @@ static int os_push_elem(os_elems* q, os_elem const* e)
 	return 1;
 }
 
+/* the speed below rounding at p: the curve stops there, its derivative has no direction */
+static int os_stops(double const* p, double const* d)
+{
+	return !(hypot(d[0], d[1]) > (sizeof(qaws_scalar) == 4 ? 1e-5 : 1e-13) * (fabs(p[0]) + fabs(p[1]) + 1));
+}
+
+/* the direction d at an end p of a piece whose derivative vanishes there (a cusp, or a control point on the end): the
+   second derivative's (into the piece at its start, out of it at its end: way 1 and -1), else a nearby point's */
+static void os_end_direction(qaws_curve const* c, double t, int side, int way, double step, double const* p, double* d)
+{
+	double q[2], d1[2], d2[2];
+	if (!os_stops(p, d))
+		return;
+	os_eval_side(c, t, side, q, d1, d2);
+	if (os_stops(p, d2))
+	{
+		os_eval(c, t + step, q, NULL, NULL);
+		d2[0] = q[0] - p[0]; d2[1] = q[1] - p[1];
+	}
+	d[0] = way * d2[0]; d[1] = way * d2[1];
+}
+
 /* a piece from t0 to t1 of c, with its ends and tangents */
 static qaws_status os_elem_make(qaws_curve const* c, double t0, double t1, int line, int arc, os_elems* q)
 {
 	os_elem e;
-	double dd[2], step = (t1 - t0) * 1e-7;
+	double step = (t1 - t0) * 1e-7;
 	memset(&e, 0, sizeof(e));
 	e.c = c; e.t0 = t0; e.t1 = t1; e.line = line; e.arc = arc;
 	os_eval_side(c, t0, t1 >= t0 ? 1 : -1, e.p0, e.d0, NULL);
@@ -130,17 +152,8 @@ static qaws_status os_elem_make(qaws_curve const* c, double t0, double t1, int l
 		e.d0[0] = -e.d0[0]; e.d0[1] = -e.d0[1];
 		e.d1[0] = -e.d1[0]; e.d1[1] = -e.d1[1];
 	}
-	/* a vanishing derivative at an end (a cusp): the direction of a nearby point */
-	if (!(hypot(e.d0[0], e.d0[1]) > 0))
-	{
-		os_eval(c, t0 + step, dd, NULL, NULL);
-		e.d0[0] = dd[0] - e.p0[0]; e.d0[1] = dd[1] - e.p0[1];
-	}
-	if (!(hypot(e.d1[0], e.d1[1]) > 0))
-	{
-		os_eval(c, t1 - step, dd, NULL, NULL);
-		e.d1[0] = e.p1[0] - dd[0]; e.d1[1] = e.p1[1] - dd[1];
-	}
+	os_end_direction(c, t0, t1 >= t0 ? 1 : -1, 1, step, e.p0, e.d0);
+	os_end_direction(c, t1, t1 >= t0 ? -1 : 1, -1, -step, e.p1, e.d1);
 	if (line)
 	{
 		/* a line's direction is its chord (an evaluator at a knot may hand
@@ -1217,6 +1230,105 @@ static unsigned int os_source_cusps(os_run const* r, double es_tol, double* out,
 	return n;
 }
 
+/* Is a (rational) polynomial element straight, to rounding? degree + 1 points on one line put a whole span on it. dir:
+   its unit direction. */
+static int os_elem_straight(os_elem const* e, double* dir)
+{
+	qaws_curve const* c = e->c;
+	unsigned int n = c->degree, k, i, pass;
+	double far = 0, lim = (sizeof(qaws_scalar) == 4 ? 1e-6 : 1e-14) * (fabs(e->p0[0]) + fabs(e->p0[1]));
+	if (c->kind != QAWS_CURVE_KIND_BEZIER && c->kind != QAWS_CURVE_KIND_RATIONAL_BEZIER && c->kind != QAWS_CURVE_KIND_BSPLINE &&
+		c->kind != QAWS_CURVE_KIND_NURBS)
+		return 0;
+	/* the farthest point from the start gives the direction, then every point is held against it */
+	for (pass = 0; pass < 2; pass++)
+	{
+		for (k = 0; k < c->span_count; k++)
+			for (i = 0; i <= n; i++)
+			{
+				double a = c->span_boundaries[k], p[2];
+				os_eval(c, a + (c->span_boundaries[k + 1] - a) * i / n, p, NULL, NULL);
+				p[0] -= e->p0[0]; p[1] -= e->p0[1];
+				if (pass)
+				{
+					if (fabs(dir[0] * p[1] - dir[1] * p[0]) > lim)
+						return 0;
+				}
+				else if (hypot(p[0], p[1]) > far)
+				{
+					far = hypot(p[0], p[1]);
+					dir[0] = p[0] / far; dir[1] = p[1] / far;
+				}
+			}
+		lim += (sizeof(qaws_scalar) == 4 ? 1e-6 : 1e-14) * far;
+		if (!(far > lim))
+			return 0;
+	}
+	return 1;
+}
+
+/* the offset of a straight element: a line per stretch between its turns back (each a round join, the true offset
+   there). Its curvature is rounding over a speed that vanishes at the turns: nothing to fit. */
+static qaws_status os_straight_elem(os_ctx* x, os_elem const* e, double delta, double const* dir)
+{
+	qaws_curve const* c = e->c;
+	unsigned int m = 4 * c->degree, n = c->span_count * m, i, k;
+	double from[2] = { e->p0[0], e->p0[1] }, was = e->t0, travel = e->t1 >= e->t0 ? 1 : -1, o[2], a[2], b[2], u[2];
+	double last = e->d0[0] * dir[0] + e->d0[1] * dir[1];
+	qaws_status s;
+	/* the way it goes in the middle of each of the spans' m parts, along travel, then at its end */
+	for (i = 0; i <= n; i++)
+	{
+		double t = e->t1, p[2], q[2], v[2], d[2], w = e->d1[0] * dir[0] + e->d1[1] * dir[1], lo = was;
+		if (i < n)
+		{
+			unsigned int h = travel > 0 ? i : n - 1 - i;
+			double g = c->span_boundaries[h / m];
+			t = g + (c->span_boundaries[h / m + 1] - g) * (h % m + 0.5) / m;
+			os_eval(c, t, p, d, NULL);
+			w = (d[0] * dir[0] + d[1] * dir[1]) * travel;
+		}
+		if (w == 0 || (w < 0) == (last < 0))
+		{
+			was = t;
+			continue;
+		}
+		was = t;
+		for (k = 0; k < 60; k++)
+		{
+			double mid = 0.5 * (lo + t);
+			os_eval(c, mid, p, d, NULL);
+			if (((d[0] * dir[0] + d[1] * dir[1]) * travel < 0) == (last < 0)) lo = mid;
+			else t = mid;
+		}
+		os_eval(c, t, p, NULL, NULL);
+		u[0] = last < 0 ? -dir[0] : dir[0]; u[1] = last < 0 ? -dir[1] : dir[1];
+		v[0] = -u[0]; v[1] = -u[1];
+		os_right(u, o);
+		for (k = 0; k < 2; k++)
+		{
+			a[k] = from[k] + delta * o[k];
+			b[k] = p[k] + delta * o[k];
+			q[k] = p[k] - delta * o[k];
+			from[k] = p[k];
+		}
+		s = os_line(x, a, b);
+		if (s == QAWS_STATUS_OK)
+			s = os_join(x, QAWS_JOIN_ROUND, p, u, v, b, q, delta);
+		if (s != QAWS_STATUS_OK)
+			return s;
+		last = w;
+	}
+	u[0] = last < 0 ? -dir[0] : dir[0]; u[1] = last < 0 ? -dir[1] : dir[1];
+	os_right(u, o);
+	for (k = 0; k < 2; k++)
+	{
+		a[k] = from[k] + delta * o[k];
+		b[k] = e->p1[k] + delta * o[k];
+	}
+	return os_line(x, a, b);
+}
+
 /* the offset of a curve element at a constant delta: one chain per run of
    smooth pieces; a corner between spans gets the join, a cusp of the curve
    (its tangent turning back) a round join, the true offset there */
@@ -1228,6 +1340,9 @@ static qaws_status os_curve_elem(os_ctx* x, os_elem const* e, double delta, qaws
 	double last_o[2] = { 0, 0 }, last_t[2] = { 0, 0 }, last_p[2] = { 0, 0 };
 	unsigned int n, started = 0, at_cusp = 0;
 	qaws_status st = QAWS_STATUS_OK;
+	double dir[2];
+	if (os_elem_straight(e, dir))
+		return os_straight_elem(x, e, delta, dir);
 	memset(&f, 0, sizeof(f));
 	f.status = QAWS_STATUS_OK;
 	for (n = 0; n < e->c->span_count && st == QAWS_STATUS_OK; n++)

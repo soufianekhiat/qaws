@@ -309,6 +309,63 @@ static void test_near_straight(void)
 /* progress (qaws_progress): 40 squares in a row grown by 1.5 (round joins, merging) report their stages in order and
    make the same area as without; cancelled at the first poll, a quarter, half and the last of their polls:
    QAWS_STATUS_CANCELLED and no result */
+/* a square whose top side carries straight quadratics that stop or turn back: a control point on an end, a spike out and
+   back (its ends one point). Their curvature is rounding over a speed that
+   vanishes: the fit took 140000 curves for one of them. Turned by several angles, so that straight holds to rounding. */
+static void test_straight_folds(void)
+{
+	double const pi = 3.14159265358979323846, d = 0.02;
+	unsigned int k, i, j, curves = 0;
+	double worst = 0;
+	char msg[256];
+	for (k = 0; k < 24; k++)
+	{
+		/* (0,0) (1,0) (1,1), then the top from (1,1) to (0,1): a stop at 0.7 and at 0.25, a spike of 0.1 up from (0.5, 1) */
+		double const top[5][6] = { { 1, 1, 0.7, 1, 0.7, 1 }, { 0.7, 1, 0.6, 1, 0.5, 1 }, { 0.5, 1, 0.5, 1.2, 0.5, 1 },
+			{ 0.5, 1, 0.25, 1, 0.25, 1 }, { 0.25, 1, 0.1, 1, 0, 1 } };
+		double const side[3][4] = { { 0, 0, 1, 0 }, { 1, 0, 1, 1 }, { 0, 1, 0, 0 } };
+		double a = k * pi / 12, c = cos(a), s = sin(a), want;
+		qaws_curve* cv[8];
+		qaws_path_2d p;
+		qaws_clip_result* r = NULL;
+		for (i = 0; i < 8; i++)
+		{
+			int line = i < 2 || i == 7;
+			double const* q = line ? side[i == 7 ? 2 : i] : top[i - 2];
+			qaws_scalar cp[6];
+			qaws_bezier_desc bd;
+			for (j = 0; j < (line ? 2u : 3u); j++)
+			{
+				cp[2 * j] = (qaws_scalar)(c * q[2 * j] - s * q[2 * j + 1]);
+				cp[2 * j + 1] = (qaws_scalar)(s * q[2 * j] + c * q[2 * j + 1]);
+			}
+			memset(&bd, 0, sizeof bd);
+			bd.dimension = QAWS_DIMENSION_2D, bd.degree = line ? 1 : 2, bd.control_points = cp, bd.control_point_count = line ? 2 : 3;
+			qaws_curve_create_bezier(&cv[i], &bd);
+		}
+		p.curves = (qaws_curve const* const*)cv, p.curve_count = 8, p.closed = 1;
+		/* the square grown, its corners rounded; the spike a capsule of half width d standing on it */
+		want = 1 + 4 * d + pi * d * d + 2 * d * (0.1 - d) + pi * d * d / 2;
+		if (qaws_offset_paths(&r, &p, 1, (qaws_scalar)d, QAWS_JOIN_ROUND, QAWS_END_POLYGON) != QAWS_STATUS_OK)
+			worst = 1;
+		else
+		{
+			worst = fmax(worst, fabs(ost_area(r) - want));
+			for (i = 0, j = 0; i < qaws_clip_result_get_path_count(r); i++)
+			{
+				qaws_path_2d q;
+				qaws_clip_result_get_path(&q, r, i), j += q.curve_count;
+			}
+			if (j > curves) curves = j;
+		}
+		qaws_clip_result_destroy(r);
+		for (i = 0; i < 8; i++) qaws_curve_destroy(cv[i]);
+	}
+	sprintf(msg, "straight sides that stop and turn back, 24 turns: area off by %.2e at most, %u curves at most", worst, curves);
+	printf("  %s\n", msg);
+	TEST_ASSERT(worst < (sizeof(qaws_scalar) == 4 ? 2e-4 : 1e-7) && curves < 60, msg);
+}
+
 static void test_progress(void)
 {
 	qaws_curve* c[40];
@@ -373,6 +430,7 @@ int test_87_offset_main(void)
 	test_curves();
 	test_miter_and_callback();
 	test_near_straight();
+	test_straight_folds();
 	test_progress();
 	printf("  Results: %d passed, %d failed\n", g_pass, g_fail);
 	return g_fail;

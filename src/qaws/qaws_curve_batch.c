@@ -6,6 +6,7 @@
 #include "internal/qaws_internal_types.h"
 #include "internal/qaws_internal_broadphase.h"
 #include "internal/qaws_internal_flatten.h"
+#include "internal/qaws_internal_span.h"
 #include "internal/qaws_internal_batch.h"
 #include "internal/qaws_internal_parallel.h"
 #include "internal/qaws_internal_progress.h"
@@ -33,9 +34,8 @@
  *      whose boxes overlap. A pair is handled only in the cell holding the
  *      low corner of the two boxes' overlap, so it is seen once.
  *   4. refine: chords closer than their two inflations seed Newton on the
- *      true curves (least squares in 3D); a bent piece running along the
- *      other within its deviation (a line through a shallow arc, two
- *      crossings in one pair) is seeded again from the segment ends.
+ *      true curves (least squares in 3D); a pair that bends enough to meet
+ *      twice, or whose Newton left its pieces, is halved until it can not.
  *   5. merge: hits of one curve pair that coincide are kept once; output is
  *      sorted by (curve_a, curve_b, parameter_a).
  */
@@ -636,9 +636,8 @@ qaws_status qaws_curve_set_find_closest_ex(
  *      whose boxes overlap. A pair is handled only in the cell holding the
  *      low corner of the two boxes' overlap, so it is seen once.
  *   4. refine: chords closer than their two inflations seed Newton on the
- *      true curves (least squares in 3D); a bent piece running along the
- *      other within its deviation (a line through a shallow arc, two
- *      crossings in one pair) is seeded again from the segment ends.
+ *      true curves (least squares in 3D); a pair that bends enough to meet
+ *      twice, or whose Newton left its pieces, is halved until it can not.
  *   5. merge: hits of one curve pair that coincide are kept once; output is
  *      sorted by (curve_a, curve_b, parameter_a).
  */
@@ -724,14 +723,34 @@ static qaws_scalar cb_chords(qaws_flat_seg const* A, qaws_flat_seg const* B, qaw
 	return (qaws_scalar)sqrt(cb_dot(w, w));
 }
 
+/* the parameters of a flat piece, just off a boundary between spans: the evaluator takes the next span's derivatives
+   there, which may turn away from the piece */
+static void cb_piece_range(qaws_curve const* c, qaws_flat_seg const* S, qaws_scalar* lo, qaws_scalar* hi)
+{
+	qaws_scalar e = (S->t1 - S->t0) * CB_PAR_REL, local;
+	*lo = S->t0;
+	*hi = S->t1;
+	qaws_internal_find_span(&local, c, S->t1);
+	if (local <= 0)
+		*hi -= e;
+}
+
 /* Newton on C_a(ta) = C_b(tb); in 3D the 3x2 system by its normal equations.
-   *sin2 receives the squared sine of the angle between the tangents. */
-static int cb_newton(cb_ctx* x, qaws_curve const* ca, qaws_curve const* cb, qaws_scalar* ta, qaws_scalar* tb, qaws_scalar* pos,
-	qaws_scalar* sin2)
+   *sin2 receives the squared sine of the angle between the tangents. A, B: held on these pieces (NULL: anywhere on the
+   curves). */
+static int cb_newton(cb_ctx* x, qaws_curve const* ca, qaws_curve const* cb, qaws_flat_seg const* A, qaws_flat_seg const* B,
+	qaws_scalar* ta, qaws_scalar* tb, qaws_scalar* pos, qaws_scalar* sin2)
 {
 	qaws_scalar amin = ca->parameter_range.min_value, amax = ca->parameter_range.max_value;
 	qaws_scalar bmin = cb->parameter_range.min_value, bmax = cb->parameter_range.max_value;
 	unsigned int it, polish = 0;
+	if (A)
+	{
+		cb_piece_range(ca, A, &amin, &amax);
+		cb_piece_range(cb, B, &bmin, &bmax);
+		if (*ta > amax) *ta = amax;
+		if (*tb > bmax) *tb = bmax;
+	}
 	for (it = 0; it < CB_NEWTON_ITERS; it++)
 	{
 		qaws_scalar pa[3], da[3], pb[3], db[3], f[3], m00, m01, m11, g0, g1, det, dta, dtb;
@@ -943,13 +962,19 @@ static qaws_scalar cb_side_at(cb_ctx const* x, qaws_curve const* ca, qaws_curve 
 /* Two pieces running along each other may cross at an angle Newton cannot solve (its system is singular as the sine
    goes to 0): the signed distance between them keeps its precision at any angle, so each change of its sign along the
    stretch they share is a crossing, found by bisection. 2D. */
-static qaws_status cb_pair_shallow(cb_ctx* x, qaws_flat_seg const* A, qaws_flat_seg const* B, qaws_scalar const* da, qaws_scalar const* db,
-	qaws_scalar na, qaws_scalar nb)
+static qaws_status cb_pair_shallow(cb_ctx* x, qaws_flat_seg const* A, qaws_flat_seg const* B)
 {
 	qaws_curve const* ca = x->desc->curves[A->owner];
 	qaws_curve const* cb = x->desc->curves[B->owner];
-	qaws_scalar a[2], b[2], f0 = 0, t0 = 0, noise = CB_NOISE_REL * x->ext;
+	qaws_scalar a[2], b[2], f0 = 0, t0 = 0, noise = CB_NOISE_REL * x->ext, da[3], db[3], na2, nb2;
 	unsigned int e, i, k;
+	for (k = 0; k < 3; k++)
+	{
+		da[k] = A->p1[k] - A->p0[k];
+		db[k] = B->p1[k] - B->p0[k];
+	}
+	na2 = cb_dot(da, da);
+	nb2 = cb_dot(db, db);
 	/* the stretch: A's ends, or B's where they come first */
 	for (e = 0; e < 2; e++)
 	{
@@ -959,7 +984,7 @@ static qaws_status cb_pair_shallow(cb_ctx* x, qaws_flat_seg const* A, qaws_flat_
 		qaws_scalar w[3], u, v;
 		for (k = 0; k < 3; k++)
 			w[k] = q[k] - B->p0[k];
-		u = cb_dot(w, db) / (nb * nb);
+		u = cb_dot(w, db) / nb2;
 		a[e] = e ? A->t1 : A->t0;
 		b[e] = B->t0 + u * (B->t1 - B->t0);
 		if (u >= 0 && u <= 1)
@@ -967,7 +992,7 @@ static qaws_status cb_pair_shallow(cb_ctx* x, qaws_flat_seg const* A, qaws_flat_
 		b[e] = e != (unsigned int)flip ? B->t1 : B->t0;
 		for (k = 0; k < 3; k++)
 			w[k] = r[k] - A->p0[k];
-		v = cb_dot(w, da) / (na * na);
+		v = cb_dot(w, da) / na2;
 		if (!(v >= 0 && v <= 1))
 			return QAWS_STATUS_OK;
 		a[e] = A->t0 + v * (A->t1 - A->t0);
@@ -1012,17 +1037,43 @@ static qaws_status cb_pair_shallow(cb_ctx* x, qaws_flat_seg const* A, qaws_flat_
 	return QAWS_STATUS_OK;
 }
 
-/* A bent piece running along the other within its deviation may meet it
-   twice inside one pair of segments (a line through a shallow arc): Newton
-   once more from each segment end; the merge keeps coinciding hits once. */
-static qaws_status cb_pair_more(cb_ctx* x, qaws_flat_seg const* A, qaws_flat_seg const* B)
+/* half h of a flat piece, its inflation measured anew (twice the deviation at its middle and quarters) */
+static int cb_half(cb_ctx const* x, qaws_flat_seg const* S, unsigned int h, qaws_flat_seg* out)
 {
-	qaws_curve const* ca = x->desc->curves[A->owner];
-	qaws_curve const* cb = x->desc->curves[B->owner];
-	qaws_scalar da[3], db[3], cr[3], na, nb, lmin;
-	unsigned int k, e;
-	if (!(A->r > 0 || B->r > 0))
-		return QAWS_STATUS_OK;
+	qaws_curve const* c = x->desc->curves[S->owner];
+	qaws_scalar tm = (S->t0 + S->t1) / 2, d[3], n;
+	unsigned int i, k;
+	*out = *S;
+	if (h) out->t0 = tm;
+	else out->t1 = tm;
+	if (qaws_internal_curve_point(h ? out->p0 : out->p1, NULL, c, x->dim, tm, QAWS_EVAL_FLAG_POSITION) != QAWS_STATUS_OK)
+		return 0;
+	for (k = 0; k < 3; k++)
+		d[k] = out->p1[k] - out->p0[k];
+	n = cb_dot(d, d);
+	out->r = 0;
+	for (i = 1; i < 4 && S->r > 0; i++)
+	{
+		qaws_scalar q[3], u, e;
+		if (qaws_internal_curve_point(q, NULL, c, x->dim, out->t0 + (out->t1 - out->t0) * (qaws_scalar)i / 4, QAWS_EVAL_FLAG_POSITION) != QAWS_STATUS_OK)
+			return 0;
+		for (k = 0; k < 3; k++)
+			q[k] -= out->p0[k];
+		u = n > 0 ? cb_dot(q, d) / n : 0;
+		u = u < 0 ? 0 : (u > 1 ? 1 : u);
+		for (k = 0; k < 3; k++)
+			q[k] -= u * d[k];
+		e = 2 * (qaws_scalar)sqrt(cb_dot(q, q));
+		if (e > out->r) out->r = e;
+	}
+	return 1;
+}
+
+/* may two pieces meet more than once? no when their chords, at an angle, part faster than the pieces bend */
+static int cb_may_meet_twice(qaws_flat_seg const* A, qaws_flat_seg const* B)
+{
+	qaws_scalar da[3], db[3], cr[3], na, nb;
+	unsigned int k;
 	for (k = 0; k < 3; k++)
 	{
 		da[k] = A->p1[k] - A->p0[k];
@@ -1033,43 +1084,71 @@ static qaws_status cb_pair_more(cb_ctx* x, qaws_flat_seg const* A, qaws_flat_seg
 	cr[2] = da[0] * db[1] - da[1] * db[0];
 	na = (qaws_scalar)sqrt(cb_dot(da, da));
 	nb = (qaws_scalar)sqrt(cb_dot(db, db));
-	if (!(na > 0 && nb > 0))
+	return na > 0 && nb > 0 && (qaws_scalar)sqrt(cb_dot(cr, cr)) / (na * nb) * (na < nb ? na : nb) <= 4 * (A->r + B->r);
+}
+
+/* is t at an end of the range Newton is held to on S? */
+static int cb_at_end(qaws_flat_seg const* S, qaws_scalar t)
+{
+	qaws_scalar e = 2 * CB_PAR_REL * (S->t1 - S->t0);
+	return t <= S->t0 + e || t >= S->t1 - e;
+}
+
+/* Crossings that Newton from the pieces' chords passed by (a line through a shallow arc twice, a step over a corner
+   between spans or round a tight bend): both pieces halved, Newton held on each pair of halves within reach, until the
+   halves can meet only once and Newton finds where. The merge keeps coinciding hits once.
+   shortcut: 8 halvings, crossings closer than about 1/256 of a piece may stay one; deeper where lenses that small matter */
+static qaws_status cb_pair_split(cb_ctx* x, qaws_flat_seg const* A, qaws_flat_seg const* B, unsigned int depth)
+{
+	qaws_curve const* ca = x->desc->curves[A->owner];
+	qaws_curve const* cb = x->desc->curves[B->owner];
+	qaws_flat_seg a[2], b[2];
+	unsigned int i, k;
+	if (depth == 8 || !cb_half(x, A, 0, &a[0]) || !cb_half(x, A, 1, &a[1]) || !cb_half(x, B, 0, &b[0]) || !cb_half(x, B, 1, &b[1]))
 		return QAWS_STATUS_OK;
-	lmin = na < nb ? na : nb;
-	/* crossing at an angle, the chords part faster than the pieces bend */
-	if ((qaws_scalar)sqrt(cb_dot(cr, cr)) / (na * nb) * lmin > 4 * (A->r + B->r))
-		return QAWS_STATUS_OK;
-	for (e = 0; e < 4; e++)
+	for (i = 0; i < 4; i++)
 	{
-		qaws_flat_seg const* S = e < 2 ? A : B;
-		qaws_flat_seg const* O = e < 2 ? B : A;
-		qaws_scalar const* q = (e & 1) ? S->p1 : S->p0;
-		qaws_scalar const* dd = e < 2 ? db : da;
-		qaws_scalar w[3], u, ts, to, ta, tb, pos[3], s2 = 0, nn = e < 2 ? nb * nb : na * na;
-		qaws_status st;
-		for (k = 0; k < 3; k++)
-			w[k] = q[k] - O->p0[k];
-		u = cb_dot(w, dd) / nn;
-		u = u < 0 ? 0 : (u > 1 ? 1 : u);
-		ts = (e & 1) ? S->t1 : S->t0;
-		to = O->t0 + u * (O->t1 - O->t0);
-		ta = e < 2 ? ts : to;
-		tb = e < 2 ? to : ts;
+		qaws_flat_seg const* P = &a[i & 1];
+		qaws_flat_seg const* Q = &b[i >> 1];
+		qaws_scalar u, v, ta, tb, pos[3], s2 = 0;
+		qaws_status st = QAWS_STATUS_OK;
+		int found;
+		if (cb_chords(P, Q, &u, &v) > P->r + Q->r + x->pos_tol)
+			continue;
+		ta = P->t0 + u * (P->t1 - P->t0);
+		tb = Q->t0 + v * (Q->t1 - Q->t0);
 		x->stats.newton_count++;
-		if (!cb_newton(x, ca, cb, &ta, &tb, pos, &s2))
-			continue;
-		if (A->owner == B->owner && fabs(ta - tb) <= 64 * cb_par_tol(ca))
-			continue;
-		/* curves running along each other meet anywhere on their stretch:
-		   only clear crossings */
-		if (!(s2 > CB_MORE_SIN2))
-			continue;
-		st = cb_push(x, A->owner, B->owner, QAWS_CURVE_HIT_CROSSING, ta, tb, ta, tb, pos);
+		found = cb_newton(x, ca, cb, P, Q, &ta, &tb, pos, &s2);
+		if (found && (cb_at_end(P, ta) || cb_at_end(Q, tb)))
+		{
+			/* held at an end of its piece within the tolerance of the crossing, which may lie just past it */
+			qaws_scalar fa = ta, fb = tb, fp[3], f2 = s2, e = 0;
+			if (cb_newton(x, ca, cb, NULL, NULL, &fa, &fb, fp, &f2))
+			{
+				for (k = 0; k < 3; k++)
+					e += (fp[k] - pos[k]) * (fp[k] - pos[k]);
+				if (sqrt(e) <= 16 * x->pos_tol || (fabs(fa - ta) <= 4 * CB_PAR_REL * (P->t1 - P->t0) && fabs(fb - tb) <= 4 * CB_PAR_REL * (Q->t1 - Q->t0)))
+				{
+					ta = fa; tb = fb; s2 = f2;
+					for (k = 0; k < 3; k++)
+						pos[k] = fp[k];
+				}
+			}
+		}
+		/* curves running along each other meet anywhere on their stretch: only clear crossings */
+		if (found && s2 > CB_MORE_SIN2 && !(A->owner == B->owner && fabs(ta - tb) <= 64 * cb_par_tol(ca)))
+		{
+			st = cb_push(x, A->owner, B->owner, QAWS_CURVE_HIT_CROSSING, ta, tb, ta, tb, pos);
+			if (st == QAWS_STATUS_OK)
+				x->hits[x->nhit - 1].s2 = s2;
+		}
+		/* (nor halved to the end for one that is not there: cb_pair_shallow has the rest) */
+		if (st == QAWS_STATUS_OK && P->r + Q->r > x->pos_tol && (depth < 2 || s2 > CB_MORE_SIN2) && (!found || cb_may_meet_twice(P, Q)))
+			st = cb_pair_split(x, P, Q, depth + 1);
 		if (st != QAWS_STATUS_OK)
 			return st;
-		x->hits[x->nhit - 1].s2 = s2;
 	}
-	return x->dim == 2 && A->owner != B->owner ? cb_pair_shallow(x, A, B, da, db, na, nb) : QAWS_STATUS_OK;
+	return QAWS_STATUS_OK;
 }
 
 static qaws_status cb_pair(cb_ctx* x, qaws_flat_seg const* A, qaws_flat_seg const* B)
@@ -1078,6 +1157,7 @@ static qaws_status cb_pair(cb_ctx* x, qaws_flat_seg const* A, qaws_flat_seg cons
 	qaws_curve const* cb = x->desc->curves[B->owner];
 	qaws_scalar u, v, ta, tb, pos[3], s2 = 0;
 	qaws_status st = QAWS_STATUS_OK;
+	int found, twice;
 	if (cb_chords(A, B, &u, &v) > A->r + B->r + x->pos_tol)
 		return QAWS_STATUS_OK;
 	if (cb_overlap(x, A, B, &st))
@@ -1085,17 +1165,20 @@ static qaws_status cb_pair(cb_ctx* x, qaws_flat_seg const* A, qaws_flat_seg cons
 	x->stats.newton_count++;
 	ta = A->t0 + u * (A->t1 - A->t0);
 	tb = B->t0 + v * (B->t1 - B->t0);
-	if (!cb_newton(x, ca, cb, &ta, &tb, pos, &s2))
-		return cb_pair_more(x, A, B);
-	/* a curve meets itself trivially at ta == tb */
-	if (A->owner == B->owner && fabs(ta - tb) <= 64 * cb_par_tol(ca))
-		return QAWS_STATUS_OK;
-	st = cb_push(x, A->owner, B->owner, QAWS_CURVE_HIT_CROSSING, ta, tb, ta, tb, pos);
-	if (st == QAWS_STATUS_OK)
-		x->hits[x->nhit - 1].s2 = s2;
-	if (st == QAWS_STATUS_OK)
-		st = cb_pair_more(x, A, B);
-	return st;
+	found = cb_newton(x, ca, cb, NULL, NULL, &ta, &tb, pos, &s2);
+	/* (a curve meets itself trivially at ta == tb) */
+	if (found && !(A->owner == B->owner && fabs(ta - tb) <= 64 * cb_par_tol(ca)))
+	{
+		st = cb_push(x, A->owner, B->owner, QAWS_CURVE_HIT_CROSSING, ta, tb, ta, tb, pos);
+		if (st == QAWS_STATUS_OK)
+			x->hits[x->nhit - 1].s2 = s2;
+	}
+	if (st != QAWS_STATUS_OK || !(A->r > 0 || B->r > 0))
+		return st;
+	twice = cb_may_meet_twice(A, B);
+	if (twice || !found || ta < A->t0 || ta > A->t1 || tb < B->t0 || tb > B->t1)
+		st = cb_pair_split(x, A, B, 0);
+	return st == QAWS_STATUS_OK && twice && x->dim == 2 && A->owner != B->owner ? cb_pair_shallow(x, A, B) : st;
 }
 /* may segments i and j meet as a pair to report? */
 static int cb_allowed(cb_ctx const* x, qaws_flat_seg const* A, qaws_flat_seg const* B)

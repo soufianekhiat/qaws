@@ -401,6 +401,39 @@ static void ot_test_small_turns(void)
 	TEST_ASSERT(worst < (f32 ? 1e-3 : 1e-7), msg);
 }
 
+/* a curve with a sharp corner between its two spans, crossed just before the corner and again after it by an arc: both
+   found whatever the flat pieces' size (Newton from the coarse pieces stepped over the corner to the other crossing) */
+static void ot_test_corner_crossings(void)
+{
+	qaws_scalar a[14] = { (qaws_scalar)0.221097, (qaws_scalar)0.147961, (qaws_scalar)0.222543, (qaws_scalar)0.146996, (qaws_scalar)0.2243, (qaws_scalar)0.145619,
+		(qaws_scalar)0.226366, (qaws_scalar)0.143651, (qaws_scalar)0.22637, (qaws_scalar)0.143655, (qaws_scalar)0.2266, (qaws_scalar)0.143895, (qaws_scalar)0.22719, (qaws_scalar)0.144338 };
+	qaws_scalar b[8] = { (qaws_scalar)0.22548, (qaws_scalar)0.143188, (qaws_scalar)0.226837, (qaws_scalar)0.144002, (qaws_scalar)0.22857, (qaws_scalar)0.144841, (qaws_scalar)0.230797, (qaws_scalar)0.145583 };
+	qaws_scalar kn[11] = { 0, 0, 0, 0, 1, 1, 1, 2, 2, 2, 2 };
+	qaws_curve* c[2];
+	qaws_bspline_desc d;
+	qaws_bezier_desc e;
+	unsigned int k, n, few = 9;
+	char msg[256];
+	memset(&d, 0, sizeof d), d.dimension = QAWS_DIMENSION_2D, d.degree = 3, d.control_points = a, d.control_point_count = 7, d.knots = kn, d.knot_count = 11;
+	memset(&e, 0, sizeof e), e.dimension = QAWS_DIMENSION_2D, e.degree = 3, e.control_points = b, e.control_point_count = 4;
+	qaws_curve_create_bspline(&c[0], &d), qaws_curve_create_bezier(&c[1], &e);
+	for (k = 0; k < 8; k++)
+	{
+		qaws_curve_batch_desc bd;
+		qaws_curve_batch_hit_2d h[16];
+		memset(&bd, 0, sizeof bd);
+		bd.curves = (qaws_curve const* const*)c, bd.curve_count = 2, bd.flatness = (qaws_scalar)ldexp(1e-5, (int)k);
+		n = 0;
+		qaws_curve_batch_find_intersections_2d(h, &n, NULL, 16, &bd);
+		if (n < few) few = n;
+		if (n > 2) few = 0;
+	}
+	sprintf(msg, "an arc across a corner between spans, flat pieces of 8 sizes: %u crossings at least (2)", few);
+	printf("  %s\n", msg);
+	TEST_ASSERT(few == 2, msg);
+	ot_free(c, 2);
+}
+
 /* a thin lens of two rational arcs, at the origin and 1000 away: the same area, at once (the integral of x dy rounds
    with how far the path lies, and a tolerance from its size alone halved it 24 times deep) */
 static void ot_test_far_sliver(void)
@@ -469,6 +502,7 @@ int test_186_outline_main(void)
 	ot_test_heavy();
 	ot_test_near_coincident();
 	ot_test_small_turns();
+	ot_test_corner_crossings();
 	ot_test_far_sliver();
 	ot_test_refusals();
 	printf("  Results: %d passed, %d failed\n", g_pass, g_fail);

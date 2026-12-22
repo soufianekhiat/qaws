@@ -42,6 +42,7 @@
 #include "qaws_composite.h"
 #include "internal/qaws_internal_types.h"
 #include "internal/qaws_internal_flatten.h"
+#include "internal/qaws_internal_span.h"
 #include "internal/qaws_internal_path.h"
 #include "internal/qaws_internal_broadphase.h"
 #include "internal/qaws_internal_progress.h"
@@ -73,6 +74,7 @@ typedef struct cl_cut
 {
 	double t;
 	unsigned int v;
+	double leave;   /* once cuts of one vertex are one, t the first: a corner of the curve among them, or t: where it leaves */
 } cl_cut;
 
 typedef struct cl_loop_curve
@@ -699,6 +701,67 @@ static void cl_tangent_snap(cl_ctx const* x, unsigned int sa, unsigned int sb, d
 	}
 }
 
+/* the derivative of c along the piece that ends (side < 0) or starts at t: at a boundary between spans it is read a
+   little off it, on the piece's own span (the evaluator takes the next span's there, and at a cusp it vanishes) */
+static void cl_eval_side(qaws_curve const* c, double t, int side, double* p, double* d)
+{
+	unsigned int k;
+	cl_eval(c, t, p, d);
+	for (k = 1; k < c->span_count; k++)
+		if (c->span_boundaries[k] == (qaws_scalar)t)
+		{
+			double q[2];
+			cl_eval(c, t + (c->span_boundaries[side < 0 ? k - 1 : k + 1] - t) * CL_SIDE_STEP, q, d);
+			break;
+		}
+}
+
+/* does c turn away at boundary k between its spans (a corner, a cusp)? */
+static int cl_corner(qaws_curve const* c, unsigned int k)
+{
+	double u = c->span_boundaries[k], p[2], d0[2], d1[2];
+	cl_eval_side(c, u, -1, p, d0);
+	cl_eval_side(c, u, 1, p, d1);
+	return !(d0[0] * d1[0] + d0[1] * d1[1] > 0) ||
+		fabs(cl_cross(d0[0], d0[1], d1[0], d1[1])) > CL_TANGENT_SIN * hypot(d0[0], d0[1]) * hypot(d1[0], d1[1]);
+}
+
+/* a hit p at t on source i within the tolerance of a corner between the curve's spans: the corner is a point too, so
+   that the edges there leave along what follows it */
+static qaws_status cl_span_corner(cl_ctx* x, unsigned int i, double t, double const* p)
+{
+	qaws_curve const* c = x->src[i].c;
+	unsigned int k, e;
+	qaws_scalar local;
+	if (c->span_count < 2)
+		return QAWS_STATUS_OK;
+	k = qaws_internal_find_span(&local, c, (qaws_scalar)t);
+	for (e = k; e <= k + 1; e++)
+	{
+		double o[2];
+		qaws_status s;
+		if (e == 0 || e >= c->span_count)
+			continue;
+		cl_eval(c, c->span_boundaries[e], o, NULL);
+		if (hypot(o[0] - p[0], o[1] - p[1]) > x->tol || !cl_corner(c, e))
+			continue;
+		s = cl_point_add(x, o, i, c->span_boundaries[e], CL_NONE, 0);
+		if (s != QAWS_STATUS_OK)
+			return s;
+	}
+	return QAWS_STATUS_OK;
+}
+
+/* is t a corner between c's spans? */
+static int cl_at_corner(qaws_curve const* c, double t)
+{
+	unsigned int k;
+	for (k = 1; k < c->span_count; k++)
+		if (c->span_boundaries[k] == (qaws_scalar)t)
+			return cl_corner(c, k);
+	return 0;
+}
+
 static qaws_status cl_hits(cl_ctx* x, qaws_progress const* cancel)
 {
 	qaws_curve const** curves = (qaws_curve const**)qaws_internal_malloc(qaws_internal_mul2(sizeof(qaws_curve*), (x->nsrc ? x->nsrc : 1)));
@@ -789,6 +852,12 @@ static qaws_status cl_hits(cl_ctx* x, qaws_progress const* cancel)
 		{
 			cl_eval(x->src[h->curve_a].c, h->parameter_a_end, p, NULL);
 			s = cl_point_add(x, p, h->curve_a, h->parameter_a_end, h->curve_b, h->parameter_b_end);
+		}
+		else if (s == QAWS_STATUS_OK)
+		{
+			s = cl_span_corner(x, h->curve_a, ta, p);
+			if (s == QAWS_STATUS_OK)
+				s = cl_span_corner(x, h->curve_b, tb, p);
 		}
 	}
 	qaws_internal_free(hits);
@@ -936,8 +1005,13 @@ static qaws_status cl_edges(cl_ctx* x)
 				double mid[2];
 				cl_eval(x->src[s].c, 0.5 * (c[m - 1].t + c[k].t), mid, NULL);
 				if (hypot(mid[0] - x->v[c[k].v].p[0], mid[1] - x->v[c[k].v].p[1]) <= 2 * x->tol)
+				{
+					if (cl_at_corner(x->src[s].c, c[k].t))
+						c[m - 1].leave = c[k].t;
 					continue;
+				}
 			}
+			c[k].leave = c[k].t;
 			c[m++] = c[k];
 		}
 		for (k = 0; k + 1 < m; k++)
@@ -945,7 +1019,8 @@ static qaws_status cl_edges(cl_ctx* x)
 			cl_edge e;
 			memset(&e, 0, sizeof(e));
 			e.src = s;
-			e.t0 = c[k].t; e.t1 = c[k + 1].t;
+			/* (two vertices at one parameter: from the first cut, or no edge joins them) */
+			e.t0 = c[k].leave < c[k + 1].t ? c[k].leave : c[k].t; e.t1 = c[k + 1].t;
 			e.v0 = c[k].v; e.v1 = c[k + 1].v;
 			e.ds = x->src[s].operand == 0 ? 1 : 0;
 			e.dc = x->src[s].operand == 1 ? 1 : 0;
@@ -1135,7 +1210,7 @@ static void cl_half_setup(cl_ctx* x, unsigned int h)
 	}
 	else
 	{
-		cl_eval(c, (h & 1) ? e->t1 : e->t0, p, d);
+		cl_eval_side(c, (h & 1) ? e->t1 : e->t0, (h & 1) ? -1 : 1, p, d);
 		if (h & 1) { d[0] = -d[0]; d[1] = -d[1]; }
 		cl_eval(c, (h & 1) ? e->t0 : e->t1, q, NULL);
 	}

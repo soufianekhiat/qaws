@@ -318,6 +318,19 @@ static unsigned int cl_line_corners(qaws_curve const* c, double ta, double tb, d
 	return m;
 }
 
+/* does piece b go on where a ends, along their source? their cuts at the vertex between may part within it (not round a
+   loop back to it) */
+static int cl_runs_on(cl_ctx const* x, cl_piece const* a, cl_piece const* b)
+{
+	double m[2];
+	if (a->tb == b->ta)
+		return 1;
+	if (a->vb != b->va)
+		return 0;
+	cl_eval(x->src[a->src].c, 0.5 * (a->tb + b->ta), m, NULL);
+	return hypot(m[0] - x->v[a->vb].p[0], m[1] - x->v[a->vb].p[1]) <= 2 * x->tol;
+}
+
 /* the pieces of one output path as curves: runs of one source with
    contiguous parameters fused into one extract; runs of lines joined into
    one polyline (corners kept, or collinear ones dropped) */
@@ -446,7 +459,7 @@ qaws_status cl_emit_pieces(cl_ctx* x, cl_piece const* pc, unsigned int n, int cl
 			unsigned int j = i + 1;
 			qaws_curve* e = NULL;
 			qaws_clip_vertex vr;
-			while (j < n && pc[j].src == pc[i].src && pc[j].ta == pc[j - 1].tb &&
+			while (j < n && pc[j].src == pc[i].src && cl_runs_on(x, &pc[j - 1], &pc[j]) &&
 				((pc[i].tb > pc[i].ta) == (pc[j].tb > pc[j].ta)))
 				j++;
 			cl_vertex_record(x, pc[i].va, &vr);
