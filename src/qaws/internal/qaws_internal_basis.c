@@ -168,9 +168,10 @@ void qaws_internal_bspline_basis(
 #endif
 
 /* Basis functions and their derivatives (The NURBS Book, A2.3) into ndu ((p + 1)^2 scalars); inlined
-   per degree below, so the loops unroll with the operations and their order unchanged */
+   per degree below, so the loops unroll with the operations and their order unchanged. unit: every knot difference is
+   exactly 1 (qb_unit_bezier), so the divisions are left out, with the same result to the last bit */
 QB_ALWAYS_INLINE void qb_basis_derivs(qaws_scalar* out_ders, qaws_scalar const* knots, unsigned int p, unsigned int span,
-	qaws_scalar t, unsigned int k, qaws_scalar* ndu)
+	qaws_scalar t, unsigned int k, qaws_scalar* ndu, int unit)
 {
 	unsigned int order = p + 1;
 
@@ -187,7 +188,7 @@ QB_ALWAYS_INLINE void qb_basis_derivs(qaws_scalar* out_ders, qaws_scalar const* 
 
 		for (unsigned int r = 0; r < j; r++) {
 			ndu[j * order + r] = right_arr[r + 1] + left_arr[j - r];
-			qaws_scalar temp = ndu[r * order + (j - 1)] / ndu[j * order + r];
+			qaws_scalar temp = unit ? ndu[r * order + (j - 1)] : ndu[r * order + (j - 1)] / ndu[j * order + r];
 
 			ndu[r * order + j] = saved + right_arr[r + 1] * temp;
 			saved = left_arr[j - r] * temp;
@@ -211,7 +212,7 @@ QB_ALWAYS_INLINE void qb_basis_derivs(qaws_scalar* out_ders, qaws_scalar const* 
 			int pk = (int)p - (int)d;
 
 			if (rj >= 0) {
-				a[s2][0] = a[s1][0] / ndu[(pk + 1) * order + rj];
+				a[s2][0] = unit ? a[s1][0] : a[s1][0] / ndu[(pk + 1) * order + rj];
 				dd = a[s2][0] * ndu[rj * order + pk];
 			}
 
@@ -219,12 +220,12 @@ QB_ALWAYS_INLINE void qb_basis_derivs(qaws_scalar* out_ders, qaws_scalar const* 
 			int j2 = ((int)r - 1 <= pk) ? ((int)d - 1) : ((int)p - (int)r);
 
 			for (int j = j1; j <= j2; j++) {
-				a[s2][j] = (a[s1][j] - a[s1][j - 1]) / ndu[(pk + 1) * order + (rj + j)];
+				a[s2][j] = unit ? a[s1][j] - a[s1][j - 1] : (a[s1][j] - a[s1][j - 1]) / ndu[(pk + 1) * order + (rj + j)];
 				dd += a[s2][j] * ndu[(rj + j) * order + pk];
 			}
 
 			if ((int)r <= pk) {
-				a[s2][d] = -a[s1][d - 1] / ndu[(pk + 1) * order + r];
+				a[s2][d] = unit ? -a[s1][d - 1] : -a[s1][d - 1] / ndu[(pk + 1) * order + r];
 				dd += a[s2][d] * ndu[r * order + pk];
 			}
 
@@ -243,6 +244,19 @@ QB_ALWAYS_INLINE void qb_basis_derivs(qaws_scalar* out_ders, qaws_scalar const* 
 	}
 }
 
+/* a span whose p knots on each side are one (a Bezier piece), its length 1 to the last bit at t */
+QB_ALWAYS_INLINE int qb_unit_bezier(qaws_scalar const* knots, unsigned int p, unsigned int span, qaws_scalar t)
+{
+	qaws_scalar const lo = knots[span], hi = knots[span + 1];
+	unsigned int j;
+	if ((hi - t) + (t - lo) != QAWS_ONE)
+		return 0;
+	for (j = 1; j < p; j++)
+		if (knots[span - j] != lo || knots[span + 1 + j] != hi)
+			return 0;
+	return 1;
+}
+
 void qaws_internal_bspline_basis_derivs(
 	qaws_scalar* out_ders,
 	qaws_scalar const* knots,
@@ -254,12 +268,26 @@ void qaws_internal_bspline_basis_derivs(
 {
 	(void)knot_count;
 	switch (degree) {
-	case 1: { qaws_scalar ndu[4]; qb_basis_derivs(out_ders, knots, 1, span, t, k, ndu); return; }
-	case 2: { qaws_scalar ndu[9]; qb_basis_derivs(out_ders, knots, 2, span, t, k, ndu); return; }
-	case 3: { qaws_scalar ndu[16]; qb_basis_derivs(out_ders, knots, 3, span, t, k, ndu); return; }
-	case 4: { qaws_scalar ndu[25]; qb_basis_derivs(out_ders, knots, 4, span, t, k, ndu); return; }
-	case 5: { qaws_scalar ndu[36]; qb_basis_derivs(out_ders, knots, 5, span, t, k, ndu); return; }
-	default: { qaws_scalar ndu[1024]; /* max (32*32) */ qb_basis_derivs(out_ders, knots, degree, span, t, k, ndu); return; }
+	case 1: { qaws_scalar ndu[4]; qb_basis_derivs(out_ders, knots, 1, span, t, k, ndu, 0); return; }
+	case 2: {
+		qaws_scalar ndu[9];
+		if (qb_unit_bezier(knots, 2, span, t))
+			qb_basis_derivs(out_ders, knots, 2, span, t, k, ndu, 1);
+		else
+			qb_basis_derivs(out_ders, knots, 2, span, t, k, ndu, 0);
+		return;
+	}
+	case 3: {
+		qaws_scalar ndu[16];
+		if (qb_unit_bezier(knots, 3, span, t))
+			qb_basis_derivs(out_ders, knots, 3, span, t, k, ndu, 1);
+		else
+			qb_basis_derivs(out_ders, knots, 3, span, t, k, ndu, 0);
+		return;
+	}
+	case 4: { qaws_scalar ndu[25]; qb_basis_derivs(out_ders, knots, 4, span, t, k, ndu, 0); return; }
+	case 5: { qaws_scalar ndu[36]; qb_basis_derivs(out_ders, knots, 5, span, t, k, ndu, 0); return; }
+	default: { qaws_scalar ndu[1024]; /* max (32*32) */ qb_basis_derivs(out_ders, knots, degree, span, t, k, ndu, 0); return; }
 	}
 }
 

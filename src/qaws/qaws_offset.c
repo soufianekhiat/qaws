@@ -525,6 +525,7 @@ static qaws_status os_fit_elem(os_ctx* x, os_elem const* e, double delta)
 
 #define OS_ES_DEPTH 22          /* finest Euler cut: 2^-22 of a span */
 #define OS_FIT_SAMPLES 10       /* least-squares samples per cubic */
+#define OS_FIT_ENOUGH 0.1       /* a fit is refined until this share of the tolerance */
 
 typedef struct os_run
 {
@@ -850,9 +851,11 @@ static double os_bez_project(double const* b, double const* q, double u, unsigne
 		num = (p[0] - q[0]) * d[0] + (p[1] - q[1]) * d[1];
 		den = d[0] * d[0] + d[1] * d[1] + (p[0] - q[0]) * dd[0] + (p[1] - q[1]) * dd[1];
 		if (!(den > 0)) break;
-		u -= num / den;
+		num /= den;
+		u -= num;
 		if (u < 0) u = 0;
 		if (u > 1) u = 1;
+		if (fabs(num) < 1e-9) break;    /* (the next step would be its square) */
 	}
 	return u;
 }
@@ -980,7 +983,7 @@ static void os_g1(os_ctx const* x, os_run const* r, int mode, double sgn, double
 	   (samples and probes, in order) to the cubic */
 	{
 		double X[2 * OS_FIT_SAMPLES][2], ux[2 * OS_FIT_SAMPLES], uh[2 * OS_FIT_SAMPLES];
-		double r0[2 * OS_FIT_SAMPLES], ra[2 * OS_FIT_SAMPLES], rb[2 * OS_FIT_SAMPLES], cost, h = 1e-7 * (L + acc) + 1e-300;
+		double r0[2 * OS_FIT_SAMPLES], ra[2 * OS_FIT_SAMPLES], cost;
 		unsigned int nx = 0, k;
 		U[m] = 1;
 		for (j = 0; j < m; j++)
@@ -1009,18 +1012,20 @@ static void os_g1(os_ctx const* x, os_run const* r, int mode, double sgn, double
 		}
 		for (it = 0; it < 12; it++)
 		{
-			double c[8], jaa = 0, jab = 0, jbb = 0, ga = 0, gb = 0, det, da, db, step = 1;
-			memcpy(c, b, sizeof(c));
-			c[2] = P0[0] + (al + h) * D0[0]; c[3] = P0[1] + (al + h) * D0[1];
-			memcpy(uh, ux, sizeof(double) * nx);
-			os_bez_resid(c, X, uh, nx, ra);
-			memcpy(c, b, sizeof(c));
-			c[4] = P3[0] - (be + h) * D3[0]; c[5] = P3[1] - (be + h) * D3[1];
-			memcpy(uh, ux, sizeof(double) * nx);
-			os_bez_resid(c, X, uh, nx, rb);
+			double c[8], jaa = 0, jab = 0, jbb = 0, ga = 0, gb = 0, det, da, db, step = 1, was = cost;
+			/* a fit well inside the tolerance is good enough */
+			for (k = 0; k < nx && fabs(r0[k]) <= OS_FIT_ENOUGH * x->tol; k++)
+				;
+			if (k == nx) break;
+			/* the distances' slopes in the two arms: the feet's own moves run along the cubic and do not count */
 			for (k = 0; k < nx; k++)
 			{
-				double a1 = (ra[k] - r0[k]) / h, b1 = (rb[k] - r0[k]) / h;
+				double u = ux[k], v = 1 - u, p[2], d[2], l, a1, b1;
+				os_bez(b, u, p, d);
+				l = hypot(d[0], d[1]);
+				if (!(l > 0)) continue;
+				a1 = 3 * u * v * v * (D0[0] * d[1] - D0[1] * d[0]) / l;
+				b1 = -3 * u * u * v * (D3[0] * d[1] - D3[1] * d[0]) / l;
 				jaa += a1 * a1; jab += a1 * b1; jbb += b1 * b1;
 				ga += a1 * r0[k]; gb += b1 * r0[k];
 			}
@@ -1046,7 +1051,7 @@ static void os_g1(os_ctx const* x, os_run const* r, int mode, double sgn, double
 					break;
 				}
 			}
-			if (k == 6 || fabs(step * da) + fabs(step * db) < 1e-13 * (L + acc)) break;
+			if (k == 6 || cost > 0.99 * was) break;
 		}
 		for (k = 0; k < nx; k++)
 			if (fabs(r0[k]) > err) err = fabs(r0[k]);
@@ -1618,7 +1623,7 @@ static qaws_status os_path(os_ctx* x, qaws_path_2d const* p, double delta, qaws_
 	}
 	else if (s == QAWS_STATUS_OK && q.n)
 	{
-		if (et == QAWS_END_POLYGON && hypot(q.e[q.n - 1].p1[0] - q.e[0].p0[0], q.e[q.n - 1].p1[1] - q.e[0].p0[1]) > x->tol)
+		if ((et == QAWS_END_POLYGON || (et == QAWS_END_JOINED && p->closed)) && hypot(q.e[q.n - 1].p1[0] - q.e[0].p0[0], q.e[q.n - 1].p1[1] - q.e[0].p0[1]) > x->tol)
 		{
 			/* a closed path whose curves do not come back to its start (past the tolerance: not a loop's end rounded): the
 			   closing line (a line element reads only its ends) */
@@ -1658,7 +1663,14 @@ static qaws_status os_path(os_ctx* x, qaws_path_2d const* p, double delta, qaws_
 				r.d1[0] = -q.e[i].d0[0]; r.d1[1] = -q.e[i].d0[1];
 				if (!os_push_elem(&both, &r)) s = QAWS_STATUS_ALLOCATION_FAILURE;
 			}
-			if (s == QAWS_STATUS_OK)
+			/* a closed path: a ring, each side a loop of its own (its start is a corner as any other) */
+			if (s == QAWS_STATUS_OK && p->closed)
+			{
+				s = os_closed_loop(x, both.e, q.n, fabs(delta), jt);
+				if (s == QAWS_STATUS_OK)
+					s = os_closed_loop(x, both.e + q.n, both.n - q.n, fabs(delta), jt);
+			}
+			else if (s == QAWS_STATUS_OK)
 				s = os_closed_loop(x, both.e, both.n, fabs(delta), jt);
 			qaws_internal_free(both.e);
 		}

@@ -61,7 +61,7 @@ typedef enum qaws_join_type
 typedef enum qaws_end_type
 {
 	QAWS_END_POLYGON = 0,   /* closed path, offset on one side */
-	QAWS_END_JOINED,        /* open path offset on both sides, ends joined with the join type */
+	QAWS_END_JOINED,        /* path offset on both sides: an open one's ends joined with the join type, a closed one a ring */
 	QAWS_END_BUTT,          /* open path, ends cut square at the end points */
 	QAWS_END_SQUARE,        /* open path, ends extended by |delta| and cut square */
 	QAWS_END_ROUND          /* open path, half circles at the ends */
