@@ -1036,6 +1036,100 @@ static void test_freeform(void)
 	}
 }
 
+static qaws_curve* skt_quad(double x0, double y0, double x1, double y1, double x2, double y2)
+{
+	qaws_scalar cp[6];
+	qaws_bezier_desc d;
+	qaws_curve* c = NULL;
+	cp[0] = (qaws_scalar)x0; cp[1] = (qaws_scalar)y0; cp[2] = (qaws_scalar)x1; cp[3] = (qaws_scalar)y1; cp[4] = (qaws_scalar)x2; cp[5] = (qaws_scalar)y2;
+	memset(&d, 0, sizeof(d));
+	d.dimension = QAWS_DIMENSION_2D; d.degree = 2; d.control_points = cp; d.control_point_count = 3;
+	qaws_curve_create_bezier(&c, &d);
+	return c;
+}
+
+/* a closed path from n points: a control point where on[] is 0 */
+static void skt_outline(qaws_curve** cs, qaws_curve const** cv, unsigned int* nc, qaws_path_2d* p, double const* xy, char const* on, unsigned int n, double scale)
+{
+	unsigned int i, first = *nc;
+	for (i = 0; i < n; i++)
+	{
+		double const *a = xy + 2 * i, *b = xy + 2 * ((i + 1) % n), *c = xy + 2 * ((i + 2) % n);
+		if (on[i] == '0')
+			continue;
+		if (on[(i + 1) % n] == '0')
+			cs[*nc] = skt_quad(a[0] * scale, a[1] * scale, b[0] * scale, b[1] * scale, c[0] * scale, c[1] * scale);
+		else
+		{
+			qaws_scalar q[4];
+			q[0] = (qaws_scalar)(a[0] * scale); q[1] = (qaws_scalar)(a[1] * scale); q[2] = (qaws_scalar)(b[0] * scale); q[3] = (qaws_scalar)(b[1] * scale);
+			cs[*nc] = NULL;
+			qaws_curve_create_polyline_2d(&cs[*nc], q, 2, 0);
+		}
+		cv[*nc] = cs[*nc];
+		(*nc)++;
+	}
+	p->curves = cv + first; p->curve_count = *nc - first; p->closed = 1;
+}
+
+static qaws_curve* skt_arc_curve(double cx, double cy, double r, double a0, double a1);
+
+/* the medial axis where many things happen at one distance, or loops touch */
+static void test_axis_hard(void)
+{
+	qaws_curve* cs[64];
+	qaws_curve const* cv[64];
+	qaws_path_2d p[3];
+	unsigned int nc, i, k;
+	/* a ring of quadratics as wide all round: the two fronts meet everywhere at nearly one time */
+	{
+		double o[32], h[32];
+		for (nc = k = 0; k < 2; k++)
+			for (i = 0; i < 16; i++)
+			{
+				double a = SKT_PI * i / 8 * (k ? -1 : 1), r = (k ? 0.7 : 1) * (i & 1 ? 1 / cos(SKT_PI / 8) : 1);
+				(k ? h : o)[2 * i] = 1.3 * r * cos(a) - (k ? 0.09 * cos(a) : 0);
+				(k ? h : o)[2 * i + 1] = r * sin(a);
+			}
+		skt_outline(cs, cv, &nc, &p[0], o, "1010101010101010", 16, 1);
+		skt_outline(cs, cv, &nc, &p[1], h, "1010101010101010", 16, 1);
+		skt_check_freeform("a ring of quadratics", cs, nc, p, 2, SKT_PI);
+		for (i = 0; i < nc; i++) qaws_curve_destroy(cs[i]);
+	}
+	/* two circles round one centre: every point of the axis at once */
+	{
+		cs[0] = skt_arc_curve(0, 0, 1, 0, 2 * SKT_PI);
+		cs[1] = skt_arc_curve(0, 0, 0.6, 2 * SKT_PI, 0);
+		for (i = 0; i < 2; i++) cv[i] = cs[i], p[i].curves = cv + i, p[i].curve_count = 1, p[i].closed = 1;
+		skt_check_freeform("concentric circles", cs, 2, p, 2, SKT_PI);
+		for (i = 0; i < 2; i++) qaws_curve_destroy(cs[i]);
+	}
+	/* holes that touch each other at a corner, then one whose corner is on the outer edge */
+	{
+		static double const o[8] = { 0, 0, 8, 0, 8, 6, 0, 6 };
+		static double const h[2][8] = { { 2, 2, 2, 4, 4, 3, 3, 2 }, { 4, 3, 5, 5, 6, 3, 5, 2 } }, t[6] = { 3, 0, 2, 2, 5, 3 };
+		nc = 0;
+		skt_outline(cs, cv, &nc, &p[0], o, "1111", 4, 0.25);
+		skt_outline(cs, cv, &nc, &p[1], h[0], "1111", 4, 0.25);
+		skt_outline(cs, cv, &nc, &p[2], h[1], "1111", 4, 0.25);
+		skt_check_freeform("holes touching at a corner", cs, nc, p, 3, SKT_PI);
+		for (i = 0; i < nc; i++) qaws_curve_destroy(cs[i]);
+		nc = 0;
+		skt_outline(cs, cv, &nc, &p[0], o, "1111", 4, 0.25);
+		skt_outline(cs, cv, &nc, &p[1], t, "111", 3, 0.25);
+		skt_check_freeform("a hole's corner on an edge", cs, nc, p, 2, SKT_PI);
+		for (i = 0; i < nc; i++) qaws_curve_destroy(cs[i]);
+	}
+	/* two curves that share a cusp and cross again next to it, by 1e-6 of the size */
+	{
+		static double const o[14] = { 115, 0, 86, 6, 86, 31, 86, 15, 95, 207, 300, 207, 300, 0 };
+		nc = 0;
+		skt_outline(cs, cv, &nc, &p[0], o, "1010111", 7, 0.01);
+		skt_check_freeform("a cusp that crosses itself", cs, nc, p, 1, SKT_PI);
+		for (i = 0; i < nc; i++) qaws_curve_destroy(cs[i]);
+	}
+}
+
 /* ------------------------------------------------------------------------ */
 /*  Random curved regions                                                   */
 /* ------------------------------------------------------------------------ */
@@ -1394,6 +1488,7 @@ int test_99_skeleton_main(void)
 	test_shapes();
 	test_curved();
 	test_freeform();
+	test_axis_hard();
 	test_random_curved();
 	test_roof();
 	test_lots();

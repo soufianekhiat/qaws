@@ -39,13 +39,26 @@ skeleton.
   The chains, sorted by angle round the point, are joined last edge to the
   next chain's first. Edges that meet along a stretch (a corridor of
   constant width closing all at once) collapse along it.
+- **The medial axis by discs.** With every weight 1 and sigma = pi no events
+  are played: the axis is the centres of the largest discs in the region
+  (Aichholzer, Aigner, Aurenhammer, Hackl, Juttler, Rabl, CAD 2009). The
+  largest disc at a boundary point has a closed form against each other
+  edge and cuts the region in two; discs at the edges' joints, then where
+  three edges are as near, leave cells between two edges, whose discs run
+  along one bisector. Shapes of even width, letters above all, where a
+  moving front closes everywhere at nearly one time, are no harder than
+  others, and loops may touch at points. Where that fails (the discs are
+  checked against the boundary's corners) free-form curves are fitted 8
+  times finer, up to 3 times, then the events are played.
 - **Input.** The region is the paths united under the fill rule
   (`qaws_clip`), so outer boundaries run counter-clockwise and holes
   clockwise. Lines (degree 1 Beziers or B-splines, polylines) and circular
   arcs (`qaws_curve_create_arc`) are taken exactly. Any other curve
   (Beziers, NURBS, ellipses, ...) is taken as a G1 arc spline: equal-tangent
   biarcs, halved until within the curve tolerance, whose smooth joints
-  carry no skeleton. The skeleton is then exact for that spline.
+  carry no skeleton. The skeleton is then exact for that spline. Where two
+  of them meet in a cusp and cross again beside it, closer than the union
+  tells apart, the tip past the crossing is left out.
 - **Weights** (lines and arcs) must be > 0. A circle opened at a reflex
   vertex moves at the faster of its two edges' speeds, so at sigma = pi the
   result is the weighted medial axis (each edge's distance over its
@@ -223,8 +236,9 @@ qaws_status qaws_skeleton_offset(qaws_clip_result** out_result, qaws_skeleton co
 The wavefront at time t >= 0: the inward offset by t, mitered or round by
 the splice angle, weighted. Its loops of lines and arcs (outer
 counter-clockwise, holes clockwise) come as a new `qaws_clip_result`, freed
-with `qaws_clip_result_destroy`; empty past the max time. It reruns the
-events up to t.
+with `qaws_clip_result_destroy`; empty past the max time. A medial axis with
+every weight 1 gives it straight from its arcs; the others rerun the events
+up to t.
 
 `progress` (NULL: none): one stage, events (done of the events up to t),
 cancel polled through it: `QAWS_STATUS_CANCELLED`, no result.

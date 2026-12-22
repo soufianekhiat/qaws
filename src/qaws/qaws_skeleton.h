@@ -54,13 +54,27 @@
  * Edges that meet along a stretch (a corridor of constant width closing all
  * at once) collapse along it.
  *
+ * The medial axis with every weight 1 (sigma = pi) needs no events: it is
+ * the centres of the largest discs in the region (Aichholzer, Aigner,
+ * Aurenhammer, Hackl, Juttler, Rabl, CAD 2009). The largest disc at a
+ * boundary point has a closed form against each other edge and cuts the
+ * region in two; discs at the edges' joints, then where three edges are as
+ * near, leave cells between two edges, whose discs run along one bisector.
+ * Shapes of even width, letters above all, where a moving front closes
+ * everywhere at nearly one time, are no harder than others. Loops may touch
+ * at points. Its offsets are read off its arcs. Where that fails (the discs
+ * are checked against the boundary's corners) free-form curves are fitted
+ * 8 times finer, up to 3 times, then the events are played.
+ *
  * The region is the paths united under the fill rule (qaws_clip), so outer
  * boundaries run counter-clockwise and holes clockwise. Lines (degree 1
  * Beziers or B-splines, polylines) and circular arcs (qaws_curve_create_arc)
  * are taken exactly; any other curve (Beziers, NURBS, ellipses, ...) as a G1
  * arc spline: equal-tangent biarcs, halved until within the curve tolerance,
  * whose smooth joints carry no skeleton. The skeleton is then exact for
- * that spline. Weights (lines and arcs) must be > 0. A circle opened at a
+ * that spline. (Where two of them meet in a cusp and cross again beside it,
+ * closer than the union tells apart, the tip past the crossing is left out.)
+ * Weights (lines and arcs) must be > 0. A circle opened at a
  * reflex vertex moves at the faster of its two edges' speeds, so at sigma =
  * pi the result is the weighted medial axis (each edge's distance over its
  * weight); a smooth joint whose edges part (the faster drawing away) opens
