@@ -3,7 +3,9 @@
 #include "internal/qaws_internal_memory.h"
 #include "qaws_eval.h"
 #include "qaws_inspect.h"
+#include "qaws_arc.h"
 #include "internal/qaws_internal_types.h"
+#include "internal/qaws_internal_kinds.h"
 #include "internal/qaws_internal_broadphase.h"
 #include "internal/qaws_internal_flatten.h"
 #include "internal/qaws_internal_span.h"
@@ -1213,16 +1215,105 @@ static qaws_status cb_pair_split(cb_ctx* x, qaws_flat_seg const* A, qaws_flat_se
 	return QAWS_STATUS_OK;
 }
 
+/* the circle a piece of a 2D arc curve lies on, and the span it is of */
+static qaws_arc_segment const* cb_circle(qaws_curve const* c, qaws_flat_seg const* S, unsigned int* span)
+{
+	qaws_scalar local;
+	if (c->kind != QAWS_CURVE_KIND_ARC || c->dimension != QAWS_DIMENSION_2D)
+		return NULL;
+	*span = qaws_internal_find_span(&local, c, (S->t0 + S->t1) / 2);
+	return &((qaws_arc_impl const*)c->impl)->segments[*span];
+}
+
+/* where direction w from its circle's center is on piece S's curve, the turn nearest the piece's middle taken */
+static double cb_circle_at(qaws_curve const* c, qaws_arc_segment const* g, unsigned int span, qaws_flat_seg const* S, double const* w)
+{
+	double const turn = 6.283185307179586;
+	double t0 = c->span_boundaries[span], len = c->span_boundaries[span + 1] - t0, sweep = (double)g->angle_end - (double)g->angle_start;
+	double mid = (double)g->angle_start + sweep * (0.5 * ((double)S->t0 + (double)S->t1) - t0) / len, a = atan2(w[1], w[0]);
+	a += turn * floor((mid - a) / turn + 0.5);
+	return t0 + len * (a - (double)g->angle_start) / sweep;
+}
+
+enum { CB_CIRCLES_APART = 1, CB_CIRCLES_CROSS };
+
+/* Pieces of two circles in closed form: APART when the circles come nowhere within the contact zone of each other, CROSS
+   when they cross clearly, p then the two points from A's center and s2 the squared sine there. 0: neither, a tangency or
+   the same circle within some tolerances, which the general search tells apart */
+static int cb_circles(cb_ctx const* x, qaws_arc_segment const* g, qaws_arc_segment const* h, double p[2][2], double* s2)
+{
+	double dx = (double)h->center[0] - (double)g->center[0], dy = (double)h->center[1] - (double)g->center[1];
+	double d = sqrt(dx * dx + dy * dy), r = g->radius, q = h->radius, zone = 4 * (double)cb_zone(x), a, l, c;
+	if (d > r + q + zone || d < fabs(r - q) - zone)
+		return CB_CIRCLES_APART;
+	if (d > r + q - 16 * zone || d < fabs(r - q) + 16 * zone)
+		return 0;
+	a = (r * r - q * q + d * d) / (2 * d), l = sqrt(fmax(r * r - a * a, 0));
+	p[0][0] = (a * dx - l * dy) / d, p[0][1] = (a * dy + l * dx) / d;
+	p[1][0] = (a * dx + l * dy) / d, p[1][1] = (a * dy - l * dx) / d;
+	c = (r * r + q * q - d * d) / (2 * r * q), *s2 = fmax(1 - c * c, 0);
+	return CB_CIRCLES_CROSS;
+}
+
+/* the crossings of clearly crossing circles that are on both pieces; 0 when one is at the end of a curve, give or take the
+   contact zone, for the general search to settle */
+static int cb_circles_push(cb_ctx* x, qaws_flat_seg const* A, qaws_flat_seg const* B, qaws_arc_segment const* g, qaws_arc_segment const* h,
+	unsigned int sa, unsigned int sb, double p[2][2], double s2, qaws_status* st)
+{
+	qaws_curve const* c[2];
+	double t[2][2], pad = 4 * (double)cb_zone(x) / sqrt(s2);
+	int on[2], i, k;
+	c[0] = x->desc->curves[A->owner], c[1] = x->desc->curves[B->owner];
+	for (i = 0; i < 2; i++)
+	{
+		double w[2];
+		w[0] = p[i][0] + (double)g->center[0] - (double)h->center[0], w[1] = p[i][1] + (double)g->center[1] - (double)h->center[1];
+		t[i][0] = cb_circle_at(c[0], g, sa, A, p[i]), t[i][1] = cb_circle_at(c[1], h, sb, B, w);
+		on[i] = 1;
+		/* (an arc's parameter is its length) */
+		for (k = 0; k < 2; k++)
+		{
+			qaws_flat_seg const* S = k ? B : A;
+			on[i] = on[i] && t[i][k] >= (double)S->t0 - pad && t[i][k] <= (double)S->t1 + pad;
+		}
+		for (k = 0; k < 2 && on[i]; k++)
+			if (t[i][k] < (double)c[k]->parameter_range.min_value + pad || t[i][k] > (double)c[k]->parameter_range.max_value - pad)
+				return 0;
+	}
+	for (i = 0; i < 2 && *st == QAWS_STATUS_OK; i++)
+		if (on[i])
+		{
+			qaws_scalar q[3];
+			q[0] = (qaws_scalar)(p[i][0] + (double)g->center[0]), q[1] = (qaws_scalar)(p[i][1] + (double)g->center[1]), q[2] = 0;
+			*st = cb_push(x, A->owner, B->owner, QAWS_CURVE_HIT_CROSSING, (qaws_scalar)t[i][0], (qaws_scalar)t[i][1], (qaws_scalar)t[i][0], (qaws_scalar)t[i][1], q);
+			if (*st == QAWS_STATUS_OK)
+				x->hits[x->nhit - 1].s2 = (qaws_scalar)s2;
+		}
+	return 1;
+}
+
 static qaws_status cb_pair(cb_ctx* x, qaws_flat_seg const* A, qaws_flat_seg const* B)
 {
 	qaws_curve const* ca = x->desc->curves[A->owner];
 	qaws_curve const* cb = x->desc->curves[B->owner];
 	qaws_scalar u, v, ta, tb, pos[3], s2 = 0;
 	qaws_status st = QAWS_STATUS_OK;
-	int found, twice;
+	int found, twice, circles = 0;
+	unsigned int sa = 0, sb = 0;
+	qaws_arc_segment const* g;
+	qaws_arc_segment const* h;
+	double p[2][2] = { { 0, 0 }, { 0, 0 } }, sine2 = 0;
 	if (cb_chords(A, B, &u, &v) > A->r + B->r + x->pos_tol)
 		return QAWS_STATUS_OK;
+	g = A->owner != B->owner ? cb_circle(ca, A, &sa) : NULL;
+	h = g ? cb_circle(cb, B, &sb) : NULL;
+	if (h)
+		circles = cb_circles(x, g, h, p, &sine2);
+	if (circles == CB_CIRCLES_APART)
+		return QAWS_STATUS_OK;
 	if (cb_overlap(x, A, B, &st))
+		return st;
+	if (circles && cb_circles_push(x, A, B, g, h, sa, sb, p, sine2, &st))
 		return st;
 	x->stats.newton_count++;
 	ta = A->t0 + u * (A->t1 - A->t0);

@@ -843,6 +843,46 @@ static void test_shallow_cap(void)
 	qaws_curve_destroy(circle);
 }
 
+/* two circles, from far apart to one inside the other, their crossings against the closed form; the last ones cut each
+   other a hair past touching, their two crossings close together */
+static void test_circles(void)
+{
+	double const hair = sizeof(qaws_scalar) == 4 ? 1e-2 : 1e-4;   /* (float takes closer ones for one contact) */
+	double const at[] = { 2.2, 1.7, 1.1, 0.6, 0.41, 0.39, 0.1, 1.6 - hair, 0.4 + hair };
+	unsigned int k, i, bad = 0;
+	double worst = 0;
+	char msg[200];
+	for (k = 0; k < sizeof at / sizeof at[0]; k++)
+	{
+		double const r = 1, q = 0.6, d = at[k], turn = 0.7 + k;
+		unsigned int const want = d < r + q && d > r - q ? 2 : 0;
+		double const a = (r * r - q * q + d * d) / (2 * d);
+		qaws_curve const* c[2];
+		qaws_curve_batch_desc bd;
+		qaws_curve_batch_hit_2d h[8];
+		unsigned int n = 0;
+		c[0] = cbt_circle(0, 0, 1), c[1] = cbt_circle(d * cos(turn), d * sin(turn), q);
+		memset(&bd, 0, sizeof bd);
+		bd.curves = c, bd.curve_count = 2;
+		qaws_curve_batch_find_intersections_2d(h, &n, NULL, 8, &bd);
+		bad += n != want;
+		for (i = 0; i < n && n == want; i++)
+		{
+			double x = h[i].position.x * cos(turn) + h[i].position.y * sin(turn), y = h[i].position.y * cos(turn) - h[i].position.x * sin(turn);
+			double e = hypot(x - a, fabs(y) - sqrt(1 - a * a));
+			qaws_eval_result_2d p, s;
+			qaws_curve_evaluate_2d(&p, c[0], h[i].parameter_a, QAWS_EVAL_FLAG_POSITION);
+			qaws_curve_evaluate_2d(&s, c[1], h[i].parameter_b, QAWS_EVAL_FLAG_POSITION);
+			e = fmax(e, hypot(p.position.x - s.position.x, p.position.y - s.position.y));
+			worst = fmax(worst, e);
+			bad += h[i].kind != QAWS_CURVE_HIT_CROSSING;
+		}
+		qaws_curve_destroy((qaws_curve*)c[0]), qaws_curve_destroy((qaws_curve*)c[1]);
+	}
+	sprintf(msg, "two circles crossing, apart and nested: hits as the closed form has them (%u wrong), within %.1e", bad, worst);
+	TEST_ASSERT(bad == 0 && worst < (sizeof(qaws_scalar) == 4 ? 2e-4 : 1e-9), msg);
+}
+
 /* the batch under progress (the desc's qaws_progress), the level crossings, and a set against itself (the _ex form) */
 typedef struct cbt_pg
 {
@@ -1068,6 +1108,7 @@ int test_79_curve_batch_main(void)
 	test_closest();
 	test_kinds();
 	test_shallow_cap();
+	test_circles();
 	test_progress();
 	test_surface_progress();
 	printf("  Results: %d passed, %d failed\n", g_pass, g_fail);
