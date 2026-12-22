@@ -124,7 +124,67 @@ static qaws_status cl_line(cl_ctx* x, double const* a, double const* b, qaws_cur
 	return s;
 }
 
-/* A source curve. Polylines (degree-1 B-splines) are split into one line
+qaws_status cl_eval(qaws_curve const* c, double t, double* p, double* d);
+
+#define CL_FOLDS 8
+
+/* the parameters where a straight curve (all of it on one line, to rounding) turns back along itself, at most CL_FOLDS;
+   0 for any other. Such a curve lies on itself, which no crossing of two sources shows. */
+static unsigned int cl_folds(qaws_curve const* c, double* at)
+{
+	double const eps = sizeof(qaws_scalar) == 4 ? 1e-6 : 1e-14;
+	unsigned int n = c->degree, k, i, turns = 0, pass;
+	double o[2], dir[2] = { 0, 0 }, far = 0, lim, was = 0, last = 0;
+	if (n < 2 || (c->kind != QAWS_CURVE_KIND_BEZIER && c->kind != QAWS_CURVE_KIND_RATIONAL_BEZIER && c->kind != QAWS_CURVE_KIND_BSPLINE &&
+		c->kind != QAWS_CURVE_KIND_NURBS))
+		return 0;
+	cl_eval(c, cl_tmin(c), o, NULL);
+	/* degree + 1 points on the line put a whole span on it: the farthest gives its direction, then all are held against it */
+	lim = eps * (fabs(o[0]) + fabs(o[1]));
+	for (pass = 0; pass < 2; pass++)
+	{
+		for (k = 0; k < c->span_count; k++)
+			for (i = 0; i <= n; i++)
+			{
+				double a = c->span_boundaries[k], p[2];
+				cl_eval(c, a + (c->span_boundaries[k + 1] - a) * i / n, p, NULL);
+				p[0] -= o[0], p[1] -= o[1];
+				if (pass && fabs(dir[0] * p[1] - dir[1] * p[0]) > lim)
+					return 0;
+				if (!pass && hypot(p[0], p[1]) > far)
+					far = hypot(p[0], p[1]), dir[0] = p[0] / far, dir[1] = p[1] / far;
+			}
+		lim += eps * far;
+		if (!(far > lim))
+			return 0;
+	}
+	/* where its way along the line changes, between the middles of 4 parts per degree */
+	for (i = 0; i < 4 * n * c->span_count; i++)
+	{
+		double a = c->span_boundaries[i / (4 * n)], t = a + (c->span_boundaries[i / (4 * n) + 1] - a) * (i % (4 * n) + 0.5) / (4 * n), p[2], d[2], w;
+		cl_eval(c, t, p, d);
+		w = d[0] * dir[0] + d[1] * dir[1];
+		if (w == 0)
+			continue;
+		if (last != 0 && (w < 0) != (last < 0) && turns < CL_FOLDS)
+		{
+			double lo = was, hi = t;
+			for (k = 0; k < 60; k++)
+			{
+				double m = 0.5 * (lo + hi);
+				cl_eval(c, m, p, d);
+				if ((d[0] * dir[0] + d[1] * dir[1] < 0) == (last < 0)) lo = m;
+				else hi = m;
+			}
+			at[turns++] = hi;
+		}
+		last = w, was = t;
+	}
+	return turns;
+}
+
+/* A source curve. A straight one that turns back is taken as the lines between its turns (parameters along them in
+   proportion). Polylines (degree-1 B-splines) are split into one line
    per segment and composites into their segments, so every corner is a
    vertex and a path doubling back on itself meets itself as two sources;
    (base, scale) maps a source's parameter back to the input curve's. */
@@ -166,6 +226,28 @@ static qaws_status cl_add_curve(cl_ctx* x, qaws_curve const* c, unsigned int ope
 				return s;
 		}
 		return QAWS_STATUS_OK;
+	}
+	if (operand < 2)
+	{
+		double at[CL_FOLDS + 2];
+		unsigned int k, n = cl_folds(c, at + 1);
+		at[0] = cl_tmin(c), at[n + 1] = cl_tmax(c);
+		for (k = 0; k <= n && n; k++)
+		{
+			double a[2], b[2];
+			qaws_curve* line = NULL;
+			qaws_status s;
+			cl_eval(c, at[k], a, NULL), cl_eval(c, at[k + 1], b, NULL);
+			if (a[0] == b[0] && a[1] == b[1])
+				continue;
+			s = cl_line(x, a, b, &line);
+			if (s == QAWS_STATUS_OK)
+				s = cl_add_curve(x, line, operand, path, curve, base + scale * at[k], scale * (at[k + 1] - at[k]));
+			if (s != QAWS_STATUS_OK)
+				return s;
+		}
+		if (n)
+			return QAWS_STATUS_OK;
 	}
 	CL_GROW(x->src, x->nsrc, x->capsrc, cl_src);
 	x->src[x->nsrc].c = c;
