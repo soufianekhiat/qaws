@@ -476,6 +476,138 @@ static void ot_test_far_sliver(void)
 	TEST_ASSERT(fabs(area[0]) > 0 && fabs(area[1] - area[0]) < (sizeof(qaws_scalar) == 4 ? 1e-2 : 1e-6) * fabs(area[0]) + 1e-12 && worst < 0.5, msg);
 }
 
+static double ot_result_area(qaws_clip_result const* r, unsigned int* paths)
+{
+	double a = 0;
+	unsigned int i;
+	*paths = r ? qaws_clip_result_get_path_count(r) : 0;
+	for (i = 0; i < *paths; i++)
+	{
+		qaws_path_2d p;
+		qaws_scalar s = 0;
+		qaws_clip_result_get_path(&p, r, i), qaws_path_compute_area_2d(&s, &p), a += (double)s;
+	}
+	return a;
+}
+
+/* a rectangle from (x0, y0) to (x1, y1), counter-clockwise */
+static void ot_rect(qaws_curve** out, double x0, double y0, double x1, double y1)
+{
+	out[0] = ot_line(x0, y0, x1, y0), out[1] = ot_line(x1, y0, x1, y1), out[2] = ot_line(x1, y1, x0, y1), out[3] = ot_line(x0, y1, x0, y0);
+}
+
+/* shapes laid out: overlapping and mirrored in a row, bent round a circle (a sector, across the guide's seam, then the
+   whole ring), carried round it, past an open guide's end; every area known */
+static void ot_test_place(void)
+{
+	double const pi = 3.141592653589793, R = 2, tol = sizeof(qaws_scalar) == 4 ? 2e-4 : 1e-7;
+	qaws_curve *sq[4], *in[4], *band[4], *circle = NULL, *turn = NULL;
+	qaws_path_2d p[3] = { { (qaws_curve const* const*)sq, 4, 1 }, { (qaws_curve const* const*)in, 4, 1 }, { (qaws_curve const* const*)band, 4, 1 } };
+	qaws_outline_shape shapes[3] = { { &p[0], 1 }, { &p[0], 2 }, { &p[2], 1 } };
+	qaws_outline_placement q[16];
+	qaws_outline_place_desc d;
+	qaws_clip_result* r = NULL;
+	qaws_status st;
+	unsigned int n, i;
+	double a, want;
+	char msg[256];
+	ot_rect(sq, 0, 0, 1, 1), ot_rect(in, 0.25, 0.25, 0.75, 0.75), ot_rect(band, 0, 0.1, 1, 0.5);
+	/* (clockwise from the top: what stands left of it stands outside) */
+	qaws_curve_create_ellipse_2d(&circle, 0, 0, (qaws_scalar)R, (qaws_scalar)R, (qaws_scalar)(pi / 2));
+	qaws_curve_reverse(&turn, circle);
+	memset(&d, 0, sizeof d), memset(q, 0, sizeof q);
+	d.shapes = shapes, d.shape_count = 3, d.placements = q, d.fill_rule = QAWS_FILL_EVEN_ODD, d.tolerance = (qaws_scalar)(sizeof(qaws_scalar) == 4 ? 1e-5 : 1e-9);
+	/* a frame at 0, a mirrored one over its right half, a square twice as large far right: the holes covered where another
+	   shape lies on them */
+	q[0].shape = 1, q[0].m[0] = q[0].m[4] = 1;
+	q[1].shape = 1, q[1].m[0] = -1, q[1].m[4] = 1, q[1].m[2] = (qaws_scalar)1.5;
+	q[2].shape = 0, q[2].m[0] = q[2].m[4] = 2, q[2].m[2] = 5;
+	d.placement_count = 3;
+	st = qaws_outline_place(&r, &d), a = ot_result_area(r, &n), qaws_clip_result_destroy(r);
+	/* (the frames' union: 1.5 by 1 less the parts of the holes [0.25, 0.75] and [0.75, 1.25] the other does not cover, a
+	   quarter wide each) */
+	want = 1.5 - 2 * 0.25 * 0.5 + 4;
+	sprintf(msg, "placed in a row, one mirrored: area %.9f (%.9f), %u paths (4)", a, want, n);
+	printf("  %s\n", msg);
+	TEST_ASSERT(st == QAWS_STATUS_OK && fabs(a - want) < tol && n == 4, msg);
+	/* a band bent outside the circle from arc length -0.5 to 1.5 */
+	q[0].shape = 2, q[0].m[0] = 2, q[0].m[4] = 1, q[0].m[2] = 0;
+	d.placement_count = 1, d.guide = turn, d.guide_start = (qaws_scalar)-0.5, d.bend = 1, r = NULL;
+	st = qaws_outline_place(&r, &d), a = ot_result_area(r, &n), qaws_clip_result_destroy(r);
+	want = 2 / R * ((R + 0.5) * (R + 0.5) - (R + 0.1) * (R + 0.1)) / 2;
+	sprintf(msg, "a band bent round a circle, across its seam: area %.9f (%.9f), %u path", a, want, n);
+	printf("  %s\n", msg);
+	TEST_ASSERT(st == QAWS_STATUS_OK && fabs(a - want) < tol && n == 1, msg);
+	/* two bands of a little over half the way each: a ring */
+	q[1] = q[0], q[0].m[0] = q[1].m[0] = (qaws_scalar)(pi * R + 0.1), q[1].m[2] = (qaws_scalar)(pi * R);
+	d.placement_count = 2, r = NULL;
+	st = qaws_outline_place(&r, &d), a = ot_result_area(r, &n), qaws_clip_result_destroy(r);
+	want = pi * ((R + 0.5) * (R + 0.5) - (R + 0.1) * (R + 0.1));
+	sprintf(msg, "two bands bent all the way round: a ring, area %.9f (%.9f), %u paths (2)", a, want, n);
+	printf("  %s\n", msg);
+	TEST_ASSERT(st == QAWS_STATUS_OK && fabs(a - want) < tol && n == 2, msg);
+	/* eight squares carried round, whole: each stands on the circle by its middle, its middle at R + 0.25 */
+	{
+		double off = 0;
+		for (i = 0; i < 8; i++)
+			q[i].shape = 0, q[i].m[0] = q[i].m[4] = (qaws_scalar)0.5, q[i].m[1] = q[i].m[3] = q[i].m[5] = 0,
+			q[i].m[2] = (qaws_scalar)(2 * pi * R * i / 8), q[i].anchor = (qaws_scalar)(2 * pi * R * i / 8 + 0.25);
+		d.placement_count = 8, d.bend = 0, d.guide_start = (qaws_scalar)-0.25, r = NULL;
+		st = qaws_outline_place(&r, &d), a = ot_result_area(r, &n);
+		for (i = 0; i < 8; i++)
+		{
+			double t = pi / 2 - i * pi / 4, best = 1e9;
+			unsigned int k, j;
+			for (k = 0; k < n; k++)
+			{
+				qaws_path_2d g;
+				double m[2] = { 0, 0 };
+				qaws_scalar len = 0, all = 0;
+				qaws_clip_result_get_path(&g, r, k);
+				for (j = 0; j < g.curve_count; j++)
+				{
+					/* (the middle of a square's outline is the middle of its sides) */
+					qaws_curve_nurbs_form f;
+					qaws_scalar cp[32];
+					unsigned int v;
+					memset(&f, 0, sizeof f);
+					if (qaws_curve_get_nurbs_form(&f, g.curves[j]) != QAWS_STATUS_OK || f.point_count > 16)
+						continue;
+					f.control_points = cp, qaws_curve_get_nurbs_form(&f, g.curves[j]);
+					for (v = 0; v + 1 < f.point_count; v++)
+						len = (qaws_scalar)hypot(cp[2 * v + 2] - cp[2 * v], cp[2 * v + 3] - cp[2 * v + 1]), all += len,
+						m[0] += 0.5 * len * (cp[2 * v] + cp[2 * v + 2]), m[1] += 0.5 * len * (cp[2 * v + 1] + cp[2 * v + 3]);
+				}
+				best = fmin(best, hypot(m[0] / all - (R + 0.25) * cos(t), m[1] / all - (R + 0.25) * sin(t)));
+			}
+			off = fmax(off, best);
+		}
+		qaws_clip_result_destroy(r);
+		sprintf(msg, "eight squares carried round: area %.9f (2), %u paths (8), middles off by %.1e", a, n, off);
+		printf("  %s\n", msg);
+		TEST_ASSERT(st == QAWS_STATUS_OK && fabs(a - 2) < tol && n == 8 && off < tol, msg);
+	}
+	/* an open guide of length 1: past its end the band goes on straight */
+	{
+		qaws_curve* line = ot_line(0, 0, 0, 1);
+		q[0].shape = 2, q[0].m[0] = 3, q[0].m[4] = 1, q[0].m[2] = -1;
+		d.guide = line, d.guide_start = 0, d.bend = 1, d.placement_count = 1, r = NULL;
+		st = qaws_outline_place(&r, &d), a = ot_result_area(r, &n), qaws_clip_result_destroy(r);
+		sprintf(msg, "a band past both ends of a guide: area %.9f (1.2), %u path", a, n);
+		printf("  %s\n", msg);
+		TEST_ASSERT(st == QAWS_STATUS_OK && fabs(a - 1.2) < tol && n == 1, msg);
+		q[0].shape = 3, r = NULL;
+		st = qaws_outline_place(&r, &d);
+		TEST_ASSERT(st == QAWS_STATUS_INVALID_ARGUMENT && !r, "a placement of no shape is refused");
+		d.placement_count = 0;
+		st = qaws_outline_place(&r, &d);
+		TEST_ASSERT(st == QAWS_STATUS_OK && qaws_clip_result_get_path_count(r) == 0, "nothing placed is an empty region");
+		qaws_clip_result_destroy(r);
+		qaws_curve_destroy(line);
+	}
+	ot_free(sq, 4), ot_free(in, 4), ot_free(band, 4), qaws_curve_destroy(circle), qaws_curve_destroy(turn);
+}
+
 static void ot_test_refusals(void)
 {
 	qaws_outline* o = NULL;
@@ -504,6 +636,7 @@ int test_186_outline_main(void)
 	ot_test_small_turns();
 	ot_test_corner_crossings();
 	ot_test_far_sliver();
+	ot_test_place();
 	ot_test_refusals();
 	printf("  Results: %d passed, %d failed\n", g_pass, g_fail);
 	return g_fail;

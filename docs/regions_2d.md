@@ -130,6 +130,12 @@ Every output curve is a new curve that lies exactly on an input, as a `qaws_curv
 `QAWS_CLIP_PRESERVE_COLLINEAR`, runs of collinear line pieces are fused. The path views, curves and vertices belong to
 the result and stay valid until `qaws_clip_result_destroy`.
 
+## Outlines
+
+`qaws_outline.h` makes closed paths of loose curves (pieces in any order and direction, small gaps bridged) and lays
+shapes out in a row or along a guide curve, carried whole or bent, united into one region. Signatures:
+[api/outline.md](api/outline.md).
+
 ## Offsets
 
 `qaws_offset.h` offsets paths: lines and arcs exactly, other curves by G1 cubics fitted within the tolerance.
