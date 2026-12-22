@@ -8,9 +8,11 @@
 #include "qaws_bspline.h"
 #include "qaws_clip_engine.h"
 #include "qaws_operations.h"
+#include "qaws_triangulate.h"
 #include "internal/qaws_internal_types.h"
 #include "internal/qaws_internal_flatten.h"
 #include <math.h>
+#include <stdlib.h>
 #include <string.h>
 
 struct qaws_outline
@@ -315,7 +317,9 @@ fail:
 /* ======================================================================== */
 
 #define OL_CELLS 16                     /* arc-length cells per span of the guide */
-#define OL_BEND_DEPTH 14                /* a bent curve's shortest cubic: 2^-14 of its span */
+/* shortcut: a deformed curve's shortest cubic is 2^-14 of its span, reached only where the guide has a corner, placed that
+   closely; cut the curves at the guide's corners if such guides come up */
+#define OL_BEND_DEPTH 14
 
 /* a guide by arc length: the length at the start of each cell */
 typedef struct ol_guide
@@ -407,30 +411,19 @@ static void ol_guide_at(ol_guide const* g, double x, double* p, double* t, doubl
 	p[0] = e.position.x + past * t[0], p[1] = e.position.y + past * t[1];
 }
 
-typedef struct ol_bend
+/* the image of a curve, fitted by cubics end to end */
+typedef struct ol_fit
 {
-	ol_guide const* g;
-	qaws_curve const* c;                /* one span */
+	void (*at)(void const* user, double u, double* p, double* d);   /* the image at u and its derivative */
+	void const* user;
 	double tol;
-	qaws_scalar* cp;                    /* cubics end to end: 3 count + 1 points */
+	qaws_scalar* cp;                    /* 3 count + 1 points */
 	unsigned int count, cap;
 	qaws_status st;
-} ol_bend;
+} ol_fit;
 
-/* the bent curve at u: P = G(x) + y N(x); its derivative with G' = T, N' = -k T */
-static void ol_bent_at(ol_bend const* b, double u, double* p, double* d)
-{
-	qaws_eval_result_2d e;
-	double g[2], t[2], k, f;
-	qaws_curve_evaluate_2d(&e, b->c, (qaws_scalar)u, QAWS_EVAL_FLAG_POSITION | QAWS_EVAL_FLAG_D1);
-	ol_guide_at(b->g, e.position.x, g, t, &k);
-	f = e.d1.x * (1 - e.position.y * k);
-	p[0] = g[0] - e.position.y * t[1], p[1] = g[1] + e.position.y * t[0];
-	d[0] = f * t[0] - e.d1.y * t[1], d[1] = f * t[1] + e.d1.y * t[0];
-}
-
-/* the Hermite cubic from ua to ub, halved while it misses the bent curve */
-static void ol_bend_fit(ol_bend* b, double ua, double const* pa, double const* da, double ub, double const* pb, double const* db, unsigned int depth)
+/* the Hermite cubic from ua to ub, halved while it misses the image */
+static void ol_fit_piece(ol_fit* b, double ua, double const* pa, double const* da, double ub, double const* pb, double const* db, unsigned int depth)
 {
 	double h = (ub - ua) / 3, q[4][2], mid[2][2], err = 0;
 	unsigned int i, k;
@@ -441,7 +434,7 @@ static void ol_bend_fit(ol_bend* b, double ua, double const* pa, double const* d
 	for (i = 1; i < 4; i++)
 	{
 		double w = 0.25 * i, v = 1 - w, p[2], d[2], r[2];
-		ol_bent_at(b, ua + (ub - ua) * w, p, d);
+		b->at(b->user, ua + (ub - ua) * w, p, d);
 		if (i == 2)
 			memcpy(mid[0], p, sizeof p), memcpy(mid[1], d, sizeof d);
 		for (k = 0; k < 2; k++)
@@ -451,8 +444,8 @@ static void ol_bend_fit(ol_bend* b, double ua, double const* pa, double const* d
 	if (err > b->tol && depth < OL_BEND_DEPTH)
 	{
 		double um = 0.5 * (ua + ub);
-		ol_bend_fit(b, ua, pa, da, um, mid[0], mid[1], depth + 1);
-		ol_bend_fit(b, um, mid[0], mid[1], ub, pb, db, depth + 1);
+		ol_fit_piece(b, ua, pa, da, um, mid[0], mid[1], depth + 1);
+		ol_fit_piece(b, um, mid[0], mid[1], ub, pb, db, depth + 1);
 		return;
 	}
 	if (b->count == b->cap)
@@ -472,57 +465,80 @@ static void ol_bend_fit(ol_bend* b, double ua, double const* pa, double const* d
 	b->count++;
 }
 
-/* span k of c bent along g: a line where it stays one (across the guide, or along a straight part), else a B-spline */
-static qaws_status ol_bend_span(qaws_curve** out, qaws_curve const* c, unsigned int span, ol_guide const* g, double tol)
+static void ol_fit_range(ol_fit* b, double ua, double ub)
 {
-	ol_bend b;
-	qaws_curve* piece = NULL;
-	double pa[2], da[2], pb[2], db[2], l;
-	qaws_range r;
-	unsigned int i, line = 1;
-	memset(&b, 0, sizeof b);
-	b.g = g, b.c = c, b.tol = tol;
-	/* (a span alone: its end derivatives are its own) */
-	if (c->span_count > 1)
+	double pa[2], da[2], pb[2], db[2];
+	b->at(b->user, ua, pa, da), b->at(b->user, ub, pb, db);
+	ol_fit_piece(b, ua, pa, da, ub, pb, db, 0);
+}
+
+/* the fitted cubics as one curve (a line where they stay on one), the fit freed */
+static qaws_status ol_fit_end(qaws_curve** out, ol_fit* b)
+{
+	unsigned int i, line = 1, n = 3 * b->count + 1;
+	*out = NULL;
+	if (b->st == QAWS_STATUS_OK)
 	{
-		if ((b.st = qaws_curve_extract(&piece, c, c->span_boundaries[span], c->span_boundaries[span + 1])) != QAWS_STATUS_OK)
-			return b.st;
-		b.c = piece;
-	}
-	r = qaws_curve_get_parameter_range(b.c);
-	ol_bent_at(&b, r.min_value, pa, da), ol_bent_at(&b, r.max_value, pb, db);
-	ol_bend_fit(&b, r.min_value, pa, da, r.max_value, pb, db, 0);
-	l = hypot(pb[0] - pa[0], pb[1] - pa[1]);
-	for (i = 1; i < 3 * b.count && line; i++)
-	{
-		double x = b.cp[2 * i] - pa[0], y = b.cp[2 * i + 1] - pa[1], along = l > 0 ? (x * (pb[0] - pa[0]) + y * (pb[1] - pa[1])) / l : -1;
-		line = along >= 0 && along <= l && fabs(x * (pb[1] - pa[1]) - y * (pb[0] - pa[0])) <= 1e-3 * tol * l;
-	}
-	if (b.st == QAWS_STATUS_OK && line)
-	{
-		qaws_scalar q[4] = { (qaws_scalar)pa[0], (qaws_scalar)pa[1], (qaws_scalar)pb[0], (qaws_scalar)pb[1] };
-		b.st = qaws_curve_create_polyline_2d(out, q, 2, 0);
-	}
-	else if (b.st == QAWS_STATUS_OK)
-	{
-		unsigned int n = 3 * b.count + 1;
-		qaws_scalar* kn = (qaws_scalar*)qaws_internal_malloc(qaws_internal_mul2(sizeof(qaws_scalar), (size_t)n + 4));
-		qaws_bspline_desc d;
-		if (!kn)
-			b.st = QAWS_STATUS_ALLOCATION_FAILURE;
+		qaws_scalar const *a = b->cp, *z = b->cp + 2 * (n - 1);
+		double x1 = (double)z[0] - a[0], y1 = (double)z[1] - a[1], l = hypot(x1, y1);
+		for (i = 1; i + 1 < n && line; i++)
+		{
+			double x = (double)b->cp[2 * i] - a[0], y = (double)b->cp[2 * i + 1] - a[1], along = l > 0 ? (x * x1 + y * y1) / l : -1;
+			line = along >= 0 && along <= l && fabs(x * y1 - y * x1) <= 1e-3 * b->tol * l;
+		}
+		if (line)
+		{
+			qaws_scalar q[4] = { a[0], a[1], z[0], z[1] };
+			b->st = qaws_curve_create_polyline_2d(out, q, 2, 0);
+		}
 		else
 		{
-			for (i = 0; i < n + 4; i++)
-				kn[i] = (qaws_scalar)(i == 0 ? 0 : (i == n + 3 ? b.count : (i - 1) / 3));
-			memset(&d, 0, sizeof d);
-			d.dimension = QAWS_DIMENSION_2D, d.degree = 3, d.control_points = b.cp, d.control_point_count = n, d.knots = kn, d.knot_count = n + 4;
-			b.st = qaws_curve_create_bspline(out, &d);
-			qaws_internal_free(kn);
+			qaws_scalar* kn = (qaws_scalar*)qaws_internal_malloc(qaws_internal_mul2(sizeof(qaws_scalar), (size_t)n + 4));
+			qaws_bspline_desc d;
+			if (!kn)
+				b->st = QAWS_STATUS_ALLOCATION_FAILURE;
+			else
+			{
+				for (i = 0; i < n + 4; i++)
+					kn[i] = (qaws_scalar)(i == 0 ? 0 : (i == n + 3 ? b->count : (i - 1) / 3));
+				memset(&d, 0, sizeof d);
+				d.dimension = QAWS_DIMENSION_2D, d.degree = 3, d.control_points = b->cp, d.control_point_count = n, d.knots = kn, d.knot_count = n + 4;
+				b->st = qaws_curve_create_bspline(out, &d);
+				qaws_internal_free(kn);
+			}
 		}
 	}
-	qaws_internal_free(b.cp);
-	qaws_curve_destroy(piece);
-	return b.st;
+	qaws_internal_free(b->cp);
+	return b->st;
+}
+
+/* c at u, its derivative as seen from inside the span [a, b] (at a corner between spans each side has its own) */
+static void ol_eval_in(qaws_curve const* c, double a, double b, double u, double* p, double* d)
+{
+	qaws_eval_result_2d e, f;
+	double in = (b - a) * (sizeof(qaws_scalar) == 4 ? 1e-4 : 1e-9), v = u < a + in ? a + in : (u > b - in ? b - in : u);
+	qaws_curve_evaluate_2d(&e, c, (qaws_scalar)u, QAWS_EVAL_FLAG_POSITION);
+	qaws_curve_evaluate_2d(&f, c, (qaws_scalar)v, QAWS_EVAL_FLAG_D1);
+	p[0] = e.position.x, p[1] = e.position.y, d[0] = f.d1.x, d[1] = f.d1.y;
+}
+
+typedef struct ol_morph
+{
+	ol_guide const* g;
+	qaws_curve const* c;
+	double a, b;                        /* the span */
+} ol_morph;
+
+/* the morphed curve at u: P = G(x) + y N(x); its derivative with G' = T, N' = -k T */
+static void ol_morph_at(void const* user, double u, double* p, double* d)
+{
+	ol_morph const* m = (ol_morph const*)user;
+	double q[2], e[2], g[2], t[2], k, f;
+	ol_eval_in(m->c, m->a, m->b, u, q, e);
+	ol_guide_at(m->g, q[0], g, t, &k);
+	f = e[0] * (1 - q[1] * k);
+	p[0] = g[0] - q[1] * t[1], p[1] = g[1] + q[1] * t[0];
+	d[0] = f * t[0] - e[1] * t[1], d[1] = f * t[1] + e[1] * t[0];
 }
 
 /* curves and paths made on the way (paths by first curve and count) */
@@ -600,10 +616,461 @@ static qaws_status ol_place_path(ol_set* S, qaws_path_2d const* p, double const*
 	return st;
 }
 
+/* paths [first, np) of flat morphed onto g, into out */
+static qaws_status ol_morph_paths(ol_set* out, ol_set const* flat, unsigned int first, ol_guide const* g, double tol)
+{
+	unsigned int i, j, k;
+	qaws_status st = QAWS_STATUS_OK;
+	for (i = first; i < flat->np && st == QAWS_STATUS_OK; i++)
+	{
+		st = ol_set_path(out);
+		for (j = 0; j < flat->count[i] && st == QAWS_STATUS_OK; j++)
+		{
+			qaws_curve const* c = flat->c[flat->first[i] + j];
+			for (k = 0; k < c->span_count && st == QAWS_STATUS_OK; k++)
+			{
+				ol_morph m;
+				ol_fit b;
+				qaws_curve* r;
+				m.g = g, m.c = c, m.a = c->span_boundaries[k], m.b = c->span_boundaries[k + 1];
+				if (!(m.b > m.a))
+					continue;
+				memset(&b, 0, sizeof b);
+				b.at = ol_morph_at, b.user = &m, b.tol = tol;
+				ol_fit_range(&b, m.a, m.b);
+				st = ol_fit_end(&r, &b);
+				if (st == QAWS_STATUS_OK)
+					st = ol_set_add(out, r);
+			}
+		}
+	}
+	return st;
+}
+
+/* ------------------------------------------------------------------------ */
+/*  As rigid as possible                                                    */
+/* ------------------------------------------------------------------------ */
+
+#define OL_ARAP_ROUNDS 1000             /* turn, then solve; most stop well before */
+#define OL_ARAP_PULL 2                  /* the pull to the morphed place over the rigidity, at stiffness 1 */
+
+/* a meshed shape: rest places v, places now p, their targets m */
+typedef struct ol_mesh
+{
+	unsigned int nv, nt;
+	unsigned int* t;                    /* 3 per triangle */
+	double *w;                          /* 3 per triangle: half the cotangent across from its edge k -> k + 1 */
+	double *v, *p, *m;                  /* 2 per vertex */
+	double *pull, *diag;                /* per vertex */
+	double *f;                          /* 4 per vertex: the map near it, row by row */
+	double *work;                       /* 6 per vertex */
+	double* l;                          /* the band factor */
+	unsigned int *place, band;          /* each vertex's row */
+} ol_mesh;
+
+/* L L^T = Laplacian + pull as a band: the vertices ordered by distance from one far end of each part, which for strokes
+   is along them, so the band stays narrow; row i holds columns i - band to i */
+static qaws_status ol_mesh_factor(ol_mesh* M)
+{
+	unsigned int n = M->nv, i, k, seen = 0, turn, *deg, *nb, *queue;
+	qaws_status st = QAWS_STATUS_ALLOCATION_FAILURE;
+	size_t w;
+	M->place = (unsigned int*)qaws_internal_malloc(qaws_internal_mul2(sizeof(unsigned int), n));
+	deg = (unsigned int*)qaws_internal_zalloc((size_t)n + 2, sizeof *deg);
+	nb = (unsigned int*)qaws_internal_malloc(qaws_internal_mul3(sizeof *nb, 6, (size_t)M->nt + 1));
+	queue = (unsigned int*)qaws_internal_malloc(qaws_internal_mul2(sizeof *queue, n));
+	if (!M->place || !deg || !nb || !queue)
+		goto done;
+	/* neighbours (one across an inner edge twice) */
+	for (i = 0; i < 3 * M->nt; i++)
+		deg[M->t[i] + 2] += 2;
+	for (i = 2; i < n + 2; i++)
+		deg[i] += deg[i - 1];
+	for (i = 0; i < M->nt; i++)
+		for (k = 0; k < 3; k++)
+			nb[deg[M->t[3 * i + k] + 1]++] = M->t[3 * i + (k + 1) % 3], nb[deg[M->t[3 * i + k] + 1]++] = M->t[3 * i + (k + 2) % 3];
+	for (i = 0; i < n; i++)
+		M->place[i] = ~0u;
+	for (i = 0; i < n; i++)
+	{
+		unsigned int from = i, first = seen, head;
+		if (M->place[i] != ~0u)
+			continue;
+		/* (the last vertex reached from any one is at a far end: from there again) */
+		for (turn = 0; turn < 3; turn++)
+		{
+			for (k = first; k < seen; k++)
+				M->place[queue[k]] = ~0u;
+			seen = head = first;
+			queue[seen] = from, M->place[from] = seen++;
+			for (; head < seen; head++)
+				for (k = deg[queue[head]]; k < deg[queue[head] + 1]; k++)
+					if (M->place[nb[k]] == ~0u)
+						queue[seen] = nb[k], M->place[nb[k]] = seen++;
+			from = queue[seen - 1];
+		}
+	}
+	M->band = 0;
+	for (i = 0; i < 3 * M->nt; i++)
+	{
+		unsigned int a = M->place[M->t[i]], b = M->place[M->t[i % 3 == 2 ? i - 2 : i + 1]];
+		M->band = a > b + M->band ? a - b : (b > a + M->band ? b - a : M->band);
+	}
+	w = (size_t)M->band + 1;
+	M->l = (double*)qaws_internal_zalloc(qaws_internal_mul2(n, w), sizeof(double));
+	if (!M->l)
+		goto done;
+	for (i = 0; i < n; i++)
+		M->l[M->place[i] * w + M->band] = M->diag[i];
+	for (i = 0; i < 3 * M->nt; i++)
+	{
+		unsigned int a = M->place[M->t[i]], b = M->place[M->t[i % 3 == 2 ? i - 2 : i + 1]], hi = a > b ? a : b, lo = a > b ? b : a;
+		M->l[hi * w + M->band - (hi - lo)] -= M->w[i];
+	}
+	st = QAWS_STATUS_OK;
+	for (i = 0; i < n; i++)
+	{
+		double* row = M->l + i * w;
+		unsigned int a = i > M->band ? i - M->band : 0, c, e;
+		for (c = a; c <= i; c++)
+		{
+			double const* up = M->l + c * w;
+			double v = row[M->band - (i - c)];
+			for (e = c > M->band && c - M->band > a ? c - M->band : a; e < c; e++)
+				v -= row[M->band - (i - e)] * up[M->band - (c - e)];
+			if (c < i)
+				row[M->band - (i - c)] = v / up[M->band];
+			else if (v > 0)
+				row[M->band] = sqrt(v);
+			else
+			{
+				st = QAWS_STATUS_NUMERICAL_FAILURE;
+				goto done;
+			}
+		}
+	}
+done:
+	qaws_internal_free(deg), qaws_internal_free(nb), qaws_internal_free(queue);
+	return st;
+}
+
+/* x with (L L^T) x = b, 2 columns, both by vertex; y: room for one vector */
+static void ol_mesh_back(ol_mesh const* M, double const* b, double* x, double* y)
+{
+	unsigned int n = M->nv, i, c, k, w = M->band + 1;
+	for (i = 0; i < n; i++)
+		y[2 * M->place[i]] = b[2 * i], y[2 * M->place[i] + 1] = b[2 * i + 1];
+	for (i = 0; i < n; i++)
+	{
+		double const* row = M->l + (size_t)i * w;
+		for (c = i > M->band ? i - M->band : 0; c < i; c++)
+			for (k = 0; k < 2; k++)
+				y[2 * i + k] -= row[M->band - (i - c)] * y[2 * c + k];
+		y[2 * i] /= row[M->band], y[2 * i + 1] /= row[M->band];
+	}
+	for (i = n; i-- > 0;)
+	{
+		double const* row = M->l + (size_t)i * w;
+		y[2 * i] /= row[M->band], y[2 * i + 1] /= row[M->band];
+		for (c = i > M->band ? i - M->band : 0; c < i; c++)
+			for (k = 0; k < 2; k++)
+				y[2 * c + k] -= row[M->band - (i - c)] * y[2 * i + k];
+	}
+	for (i = 0; i < n; i++)
+		x[2 * i] = y[2 * M->place[i]], x[2 * i + 1] = y[2 * M->place[i] + 1];
+}
+
+/* triangle i's rotation nearest its map now: cos, sin */
+static void ol_mesh_turn(ol_mesh const* M, unsigned int i, double* r)
+{
+	double c = 0, s = 0, l;
+	unsigned int k;
+	for (k = 0; k < 3; k++)
+	{
+		double const *a = M->v + 2 * M->t[3 * i + k], *b = M->v + 2 * M->t[3 * i + (k + 1) % 3];
+		double const *p = M->p + 2 * M->t[3 * i + k], *q = M->p + 2 * M->t[3 * i + (k + 1) % 3];
+		double e[2] = { b[0] - a[0], b[1] - a[1] }, g[2] = { q[0] - p[0], q[1] - p[1] };
+		c += M->w[3 * i + k] * (e[0] * g[0] + e[1] * g[1]), s += M->w[3 * i + k] * (e[0] * g[1] - e[1] * g[0]);
+	}
+	l = hypot(c, s);
+	r[0] = l > 0 ? c / l : 1, r[1] = l > 0 ? s / l : 0;
+}
+
+/* the places that minimize sum over triangles of area |J - R|^2 plus the pull, from p: rotations, then a linear solve */
+static qaws_status ol_mesh_solve(ol_mesh* M, double size)
+{
+	unsigned int n = 2 * M->nv, round, i, k;
+	double *b = M->work, *x = b + n, *y = x + n;
+	qaws_status st = ol_mesh_factor(M);
+	for (round = 0; round < OL_ARAP_ROUNDS && st == QAWS_STATUS_OK; round++)
+	{
+		double moved = 0;
+		for (i = 0; i < n; i++)
+			b[i] = M->pull[i / 2] * M->m[i];
+		for (i = 0; i < M->nt; i++)
+		{
+			double t[2];
+			ol_mesh_turn(M, i, t);
+			for (k = 0; k < 3; k++)
+			{
+				unsigned int u = M->t[3 * i + k], v = M->t[3 * i + (k + 1) % 3];
+				double e[2] = { M->v[2 * u] - M->v[2 * v], M->v[2 * u + 1] - M->v[2 * v + 1] }, w = M->w[3 * i + k];
+				double gx = w * (t[0] * e[0] - t[1] * e[1]), gy = w * (t[1] * e[0] + t[0] * e[1]);
+				b[2 * u] += gx, b[2 * u + 1] += gy, b[2 * v] -= gx, b[2 * v + 1] -= gy;
+			}
+		}
+		ol_mesh_back(M, b, x, y);
+		for (i = 0; i < n; i++)
+			moved = fmax(moved, fabs(x[i] - M->p[i])), M->p[i] = x[i];
+		if (moved <= 1e-5 * size)
+			break;
+	}
+	return st;
+}
+
+/* between two mesh vertices along a boundary curve: near each, the curve moves by the map there, smoothly from one to the
+   other, so that it stays smooth across them and keeps its corners */
+typedef struct ol_drag
+{
+	qaws_curve const* c;
+	double a, b;                        /* the span */
+	double t0, t1;                      /* the vertices' parameters (they may lie past the span) */
+	double const *v[2], *p[2], *f[2];
+} ol_drag;
+
+static void ol_drag_at(void const* user, double u, double* p, double* d)
+{
+	ol_drag const* g = (ol_drag const*)user;
+	double q[2], e[2], x[2][2], y[2][2], l = g->t1 - g->t0, w = l > 0 ? (u - g->t0) / l : 0, s, ds;
+	unsigned int i, k;
+	w = w < 0 ? 0 : (w > 1 ? 1 : w);
+	s = w * w * (3 - 2 * w), ds = l > 0 ? 6 * w * (1 - w) / l : 0;
+	ol_eval_in(g->c, g->a, g->b, u, q, e);
+	for (i = 0; i < 2; i++)
+		for (k = 0; k < 2; k++)
+			x[i][k] = g->p[i][k] + g->f[i][2 * k] * (q[0] - g->v[i][0]) + g->f[i][2 * k + 1] * (q[1] - g->v[i][1]),
+			y[i][k] = g->f[i][2 * k] * e[0] + g->f[i][2 * k + 1] * e[1];
+	for (k = 0; k < 2; k++)
+		p[k] = x[0][k] + s * (x[1][k] - x[0][k]), d[k] = y[0][k] + s * (y[1][k] - y[0][k]) + ds * (x[1][k] - x[0][k]);
+}
+
+typedef struct ol_stop { double t; unsigned int v; } ol_stop;
+
+static int ol_cmp_stop(void const* a, void const* b)
+{
+	double s = ((ol_stop const*)a)->t, t = ((ol_stop const*)b)->t;
+	return s < t ? -1 : s > t;
+}
+
+static unsigned int ol_mesh_nearest(qaws_mesh_2d const* T, unsigned int nv, double const* q)
+{
+	double best = HUGE_VAL;
+	unsigned int i, at = 0, c;
+	qaws_scalar t;
+	for (i = 0; i < nv; i++)
+	{
+		double d = hypot(qaws_mesh_2d_get_vertex(T, i).x - q[0], qaws_mesh_2d_get_vertex(T, i).y - q[1]);
+		if (d < best && qaws_mesh_2d_get_vertex_source(&c, &t, T, i))
+			best = d, at = i;
+	}
+	return at;
+}
+
+/* the mesh's boundary curves moved with it, into out: paths from curves in turn, each closed where it comes back */
+static qaws_status ol_mesh_curves(ol_set* out, ol_mesh const* M, qaws_mesh_2d const* T, double tol)
+{
+	unsigned int nc = qaws_mesh_2d_get_boundary_curve_count(T), i, j, k, open = 0, first = 0;
+	unsigned int* at = (unsigned int*)qaws_internal_zalloc((size_t)nc + 2, sizeof *at);
+	ol_stop* S = (ol_stop*)qaws_internal_malloc(qaws_internal_mul2(sizeof *S, qaws_internal_add2(M->nv, 2 * (size_t)nc + 2)));
+	qaws_status st = at && S ? QAWS_STATUS_OK : QAWS_STATUS_ALLOCATION_FAILURE;
+	/* each curve's inner vertices, by curve then parameter */
+	for (i = 0; i < M->nv && st == QAWS_STATUS_OK; i++)
+	{
+		unsigned int c;
+		qaws_scalar t;
+		if (qaws_mesh_2d_get_vertex_source(&c, &t, T, i))
+			at[c + 2]++;
+	}
+	for (i = 2; i < nc + 2 && st == QAWS_STATUS_OK; i++)
+		at[i] += at[i - 1];
+	for (i = 0; i < M->nv && st == QAWS_STATUS_OK; i++)
+	{
+		unsigned int c;
+		qaws_scalar t;
+		if (qaws_mesh_2d_get_vertex_source(&c, &t, T, i))
+		{
+			S[at[c + 1]].t = t, S[at[c + 1]++].v = i;
+		}
+	}
+	for (i = 0; i < nc && st == QAWS_STATUS_OK; i++)
+		qsort(S + at[i], at[i + 1] - at[i], sizeof *S, ol_cmp_stop);
+	for (i = 0; i < nc && st == QAWS_STATUS_OK; i++)
+	{
+		qaws_curve const* c = qaws_mesh_2d_get_boundary_curve(T, i);
+		qaws_range r = qaws_curve_get_parameter_range(c);
+		double a[2], b[2], d[2];
+		ol_stop lo, hi;
+		ol_eval_in(c, r.min_value, r.max_value, r.min_value, a, d), ol_eval_in(c, r.min_value, r.max_value, r.max_value, b, d);
+		lo.t = r.min_value, lo.v = ol_mesh_nearest(T, M->nv, a), hi.t = r.max_value, hi.v = ol_mesh_nearest(T, M->nv, b);
+		if (!open)
+			st = ol_set_path(out), first = lo.v, open = 1;
+		for (k = 0, j = at[i]; k < c->span_count && st == QAWS_STATUS_OK; k++)
+		{
+			ol_drag g;
+			ol_fit f;
+			qaws_curve* moved;
+			double u;
+			g.c = c, g.a = c->span_boundaries[k], g.b = c->span_boundaries[k + 1];
+			if (!(g.b > g.a))
+				continue;
+			memset(&f, 0, sizeof f);
+			f.at = ol_drag_at, f.user = &g, f.tol = tol;
+			for (u = g.a; u < g.b;)
+			{
+				ol_stop const *from, *to;
+				double e;
+				while (j < at[i + 1] && S[j].t <= u)
+					j++;
+				from = j > at[i] && S[j - 1].t > lo.t ? &S[j - 1] : &lo, to = j < at[i + 1] && S[j].t < hi.t ? &S[j] : &hi;
+				g.t0 = from->t, g.t1 = to->t;
+				g.v[0] = M->v + 2 * from->v, g.p[0] = M->p + 2 * from->v, g.f[0] = M->f + 4 * from->v;
+				g.v[1] = M->v + 2 * to->v, g.p[1] = M->p + 2 * to->v, g.f[1] = M->f + 4 * to->v;
+				e = fmin(g.b, to->t);
+				ol_fit_range(&f, u, e);
+				u = e;
+			}
+			st = ol_fit_end(&moved, &f);
+			if (st == QAWS_STATUS_OK)
+				st = ol_set_add(out, moved);
+		}
+		if (hi.v == first)
+			open = 0;
+	}
+	qaws_internal_free(at), qaws_internal_free(S);
+	return st;
+}
+
+static qaws_scalar ol_arap_size(void* user, qaws_vec2 point)
+{
+	(void)point;
+	return *(qaws_scalar const*)user;
+}
+
+/* paths [first, np) of flat, one placed shape, moved toward their morph as rigidly as possible, into out */
+static qaws_status ol_arap_paths(ol_set* out, ol_set const* flat, unsigned int first, ol_guide const* g, double stiffness, double tol)
+{
+	unsigned int n = flat->np - first, i, k;
+	qaws_path_2d* paths;
+	qaws_mesh_2d* T = NULL;
+	qaws_triangulate_desc td;
+	qaws_scalar edge;
+	double size, *all = NULL;
+	ol_mesh M;
+	qaws_status st;
+	if (!n)
+		return QAWS_STATUS_OK;
+	memset(&M, 0, sizeof M);
+	paths = (qaws_path_2d*)qaws_internal_malloc(qaws_internal_mul2(sizeof *paths, n));
+	if (!paths)
+		return QAWS_STATUS_ALLOCATION_FAILURE;
+	for (i = 0; i < n; i++)
+		paths[i].curves = (qaws_curve const* const*)(flat->c + flat->first[first + i]), paths[i].curve_count = flat->count[first + i], paths[i].closed = 1;
+	size = (double)qaws_internal_flatten_extent(paths[0].curves, flat->n - flat->first[first], 2, NULL, 0);
+	edge = (qaws_scalar)(size / 24);
+	memset(&td, 0, sizeof td);
+	td.paths = paths, td.path_count = n, td.fill_rule = QAWS_FILL_NON_ZERO, td.tolerance = (qaws_scalar)(2e-3 * size), td.min_angle = 20;
+	td.size_fn = ol_arap_size, td.size_user = &edge;
+	st = qaws_triangulate_region_2d(&T, &td);
+	qaws_internal_free(paths);
+	if (st != QAWS_STATUS_OK)
+		return st;
+	M.nv = qaws_mesh_2d_get_vertex_count(T), M.nt = qaws_mesh_2d_get_triangle_count(T);
+	M.t = (unsigned int*)qaws_internal_malloc(qaws_internal_mul3(sizeof *M.t, 3, (size_t)M.nt + 1));
+	/* (18 per vertex: v, p, m, pull, diag, f, work; 3 per triangle: w) */
+	all = (double*)qaws_internal_zalloc(qaws_internal_add2(qaws_internal_mul2(18, M.nv), qaws_internal_mul2(3, (size_t)M.nt + 1)), sizeof *all);
+	if (!M.t || !all)
+		st = QAWS_STATUS_ALLOCATION_FAILURE;
+	if (st == QAWS_STATUS_OK && M.nt)
+	{
+		double sum = 0, mid[4] = { 0, 0, 0, 0 }, c = 0, s = 0, l;
+		size_t nv = M.nv;
+		M.v = all, M.p = all + 2 * nv, M.m = all + 4 * nv, M.pull = all + 6 * nv, M.diag = all + 7 * nv, M.f = all + 8 * nv, M.work = all + 12 * nv;
+		M.w = all + 18 * nv;
+		for (i = 0; i < M.nv; i++)
+		{
+			qaws_vec2 q = qaws_mesh_2d_get_vertex(T, i);
+			double p[2], t[2], kk;
+			M.v[2 * i] = q.x, M.v[2 * i + 1] = q.y;
+			ol_guide_at(g, q.x, p, t, &kk);
+			M.m[2 * i] = p[0] - q.y * t[1], M.m[2 * i + 1] = p[1] + q.y * t[0];
+		}
+		for (i = 0; i < M.nt; i++)
+		{
+			double const *a, *b, *d;
+			double A;
+			qaws_mesh_2d_get_triangle(M.t + 3 * i, T, i);
+			a = M.v + 2 * M.t[3 * i], b = M.v + 2 * M.t[3 * i + 1], d = M.v + 2 * M.t[3 * i + 2];
+			A = 0.5 * ((b[0] - a[0]) * (d[1] - a[1]) - (b[1] - a[1]) * (d[0] - a[0]));
+			for (k = 0; k < 3; k++)
+			{
+				double const *o = M.v + 2 * M.t[3 * i + (k + 2) % 3], *x = M.v + 2 * M.t[3 * i + k], *y = M.v + 2 * M.t[3 * i + (k + 1) % 3];
+				M.w[3 * i + k] = A > 0 ? ((x[0] - o[0]) * (y[0] - o[0]) + (x[1] - o[1]) * (y[1] - o[1])) / (4 * A) : 0;
+				M.pull[M.t[3 * i + k]] += A > 0 ? OL_ARAP_PULL * A / (3 * stiffness * size * size) : 0;
+				M.diag[M.t[3 * i + k]] += M.w[3 * i + k], M.diag[M.t[3 * i + (k + 1) % 3]] += M.w[3 * i + k];
+			}
+		}
+		/* start: the turn and the move that bring the shape nearest its morph */
+		for (i = 0; i < M.nv; i++)
+			for (k = 0, sum += M.pull[i]; k < 2; k++)
+				mid[k] += M.pull[i] * M.v[2 * i + k], mid[2 + k] += M.pull[i] * M.m[2 * i + k];
+		for (k = 0; k < 4; k++)
+			mid[k] /= sum > 0 ? sum : 1;
+		for (i = 0; i < M.nv; i++)
+		{
+			double x = M.v[2 * i] - mid[0], y = M.v[2 * i + 1] - mid[1], u = M.m[2 * i] - mid[2], w = M.m[2 * i + 1] - mid[3];
+			c += M.pull[i] * (x * u + y * w), s += M.pull[i] * (x * w - y * u);
+		}
+		l = hypot(c, s), c = l > 0 ? c / l : 1, s = l > 0 ? s / l : 0;
+		for (i = 0; i < M.nv; i++)
+		{
+			double x = M.v[2 * i] - mid[0], y = M.v[2 * i + 1] - mid[1];
+			M.p[2 * i] = mid[2] + c * x - s * y, M.p[2 * i + 1] = mid[3] + s * x + c * y;
+			M.diag[i] += M.pull[i];
+			/* (a vertex in no triangle, or with nothing across from it, stays where it is put) */
+			if (!(M.diag[i] > 0))
+				M.diag[i] = 1;
+		}
+		st = ol_mesh_solve(&M, size);
+		/* the map near each vertex: its triangles' maps by area */
+		memset(M.work, 0, sizeof(double) * nv);
+		for (i = 0; i < M.nt; i++)
+		{
+			unsigned int const* t = M.t + 3 * i;
+			double e[4] = { M.v[2 * t[1]] - M.v[2 * t[0]], M.v[2 * t[2]] - M.v[2 * t[0]], M.v[2 * t[1] + 1] - M.v[2 * t[0] + 1], M.v[2 * t[2] + 1] - M.v[2 * t[0] + 1] };
+			double q[4] = { M.p[2 * t[1]] - M.p[2 * t[0]], M.p[2 * t[2]] - M.p[2 * t[0]], M.p[2 * t[1] + 1] - M.p[2 * t[0] + 1], M.p[2 * t[2] + 1] - M.p[2 * t[0] + 1] };
+			double A = e[0] * e[3] - e[1] * e[2];
+			/* (A times q e^-1) */
+			double J[4] = { q[0] * e[3] - q[1] * e[2], q[1] * e[0] - q[0] * e[1], q[2] * e[3] - q[3] * e[2], q[3] * e[0] - q[2] * e[1] };
+			unsigned int j;
+			for (k = 0; k < 3; k++)
+				for (j = 0, M.work[t[k]] += A; j < 4; j++)
+					M.f[4 * t[k] + j] += J[j];
+		}
+		for (i = 0; i < 4 * M.nv; i++)
+			M.f[i] = M.work[i / 4] > 0 ? M.f[i] / M.work[i / 4] : (i % 4 == 0 || i % 4 == 3);
+		if (st == QAWS_STATUS_OK)
+			st = ol_mesh_curves(out, &M, T, tol);
+	}
+	qaws_internal_free(M.t), qaws_internal_free(all), qaws_internal_free(M.l), qaws_internal_free(M.place);
+	qaws_mesh_2d_destroy(T);
+	return st;
+}
+
 static int ol_place_valid(qaws_outline_place_desc const* d)
 {
 	unsigned int i, j;
 	if (!d || (d->shape_count && !d->shapes) || (d->placement_count && !d->placements) || !(d->tolerance >= 0) || !isfinite((double)d->tolerance) ||
+		!(d->stiffness >= 0) || !isfinite((double)d->stiffness) || (unsigned int)d->mode > QAWS_OUTLINE_ARAP ||
 		(d->guide && (qaws_curve_get_dimension(d->guide) != QAWS_DIMENSION_2D || !isfinite((double)d->guide_start))))
 		return 0;
 	for (i = 0; i < d->shape_count; i++)
@@ -629,6 +1096,7 @@ qaws_status qaws_outline_place(qaws_clip_result** out_result, qaws_outline_place
 {
 	qaws_clip_result** simple = NULL;   /* each used shape as a simple region */
 	double* scale = NULL;               /* its largest placement's */
+	unsigned int* starts = NULL;        /* each placement's first path */
 	ol_set flat, bent;
 	ol_set* last = &flat;
 	ol_guide g;
@@ -643,7 +1111,8 @@ qaws_status qaws_outline_place(qaws_clip_result** out_result, qaws_outline_place
 	memset(&flat, 0, sizeof flat), memset(&bent, 0, sizeof bent), memset(&g, 0, sizeof g);
 	simple = (qaws_clip_result**)qaws_internal_zalloc((size_t)desc->shape_count + 1, sizeof *simple);
 	scale = (double*)qaws_internal_zalloc((size_t)desc->shape_count + 1, sizeof *scale);
-	if (!simple || !scale)
+	starts = (unsigned int*)qaws_internal_malloc(qaws_internal_mul2(sizeof *starts, (size_t)desc->placement_count + 1));
+	if (!simple || !scale || !starts)
 		st = QAWS_STATUS_ALLOCATION_FAILURE;
 	if (st == QAWS_STATUS_OK && desc->guide)
 		st = ol_guide_make(&g, desc->guide, (double)desc->guide_start);
@@ -656,6 +1125,7 @@ qaws_status qaws_outline_place(qaws_clip_result** out_result, qaws_outline_place
 	{
 		qaws_outline_placement const* q = &desc->placements[i];
 		double m[6];
+		starts[i] = flat.np;
 		for (k = 0; k < 6; k++)
 			m[k] = q->m[k];
 		if (!simple[q->shape])
@@ -667,7 +1137,7 @@ qaws_status qaws_outline_place(qaws_clip_result** out_result, qaws_outline_place
 			if ((st = qaws_clip_execute(&simple[q->shape], &cd)) != QAWS_STATUS_OK)
 				break;
 		}
-		if (desc->guide && !desc->bend)
+		if (desc->guide && desc->mode == QAWS_OUTLINE_CARRY)
 		{
 			/* (x, y) to G(a) + (x - a) T + y N */
 			double p[2], t[2], kk, w[6];
@@ -688,27 +1158,24 @@ qaws_status qaws_outline_place(qaws_clip_result** out_result, qaws_outline_place
 				st = ol_place_path(&flat, &p, m);
 		}
 	}
-	if (st == QAWS_STATUS_OK && desc->guide && desc->bend && flat.n)
+	if (st == QAWS_STATUS_OK && desc->guide && desc->mode != QAWS_OUTLINE_CARRY && flat.n)
 	{
 		double tol = desc->tolerance > 0 ? (double)desc->tolerance
 			: (sizeof(qaws_scalar) == 4 ? 1e-5 : 1e-6) * (double)qaws_internal_flatten_extent((qaws_curve const* const*)flat.c, flat.n, 2, NULL, 0);
 		last = &bent;
-		for (i = 0; i < flat.np && st == QAWS_STATUS_OK; i++)
+		if (desc->mode == QAWS_OUTLINE_MORPH)
+			st = ol_morph_paths(&bent, &flat, 0, &g, tol);
+		else
 		{
-			st = ol_set_path(&bent);
-			for (j = 0; j < flat.count[i] && st == QAWS_STATUS_OK; j++)
+			/* one shape at a time: the set cut off after it */
+			unsigned int np = flat.np, n = flat.n;
+			for (i = 0; i < desc->placement_count && st == QAWS_STATUS_OK; i++)
 			{
-				qaws_curve const* c = flat.c[flat.first[i] + j];
-				for (k = 0; k < c->span_count && st == QAWS_STATUS_OK; k++)
-				{
-					qaws_curve* b = NULL;
-					if (!(c->span_boundaries[k + 1] > c->span_boundaries[k]))
-						continue;
-					st = ol_bend_span(&b, c, k, &g, tol);
-					if (st == QAWS_STATUS_OK)
-						st = ol_set_add(&bent, b);
-				}
+				flat.np = i + 1 < desc->placement_count ? starts[i + 1] : np;
+				flat.n = flat.np < np ? flat.first[flat.np] : n;
+				st = ol_arap_paths(&bent, &flat, starts[i], &g, desc->stiffness > 0 ? (double)desc->stiffness : 1, tol);
 			}
+			flat.np = np, flat.n = n;
 		}
 	}
 	if (st == QAWS_STATUS_OK)
@@ -728,7 +1195,7 @@ qaws_status qaws_outline_place(qaws_clip_result** out_result, qaws_outline_place
 	}
 	for (i = 0; simple && i < desc->shape_count; i++)
 		qaws_clip_result_destroy(simple[i]);
-	qaws_internal_free(simple), qaws_internal_free(scale), qaws_internal_free(paths);
+	qaws_internal_free(simple), qaws_internal_free(scale), qaws_internal_free(starts), qaws_internal_free(paths);
 	qaws_internal_free(g.t), qaws_internal_free(g.s);
 	ol_set_free(&flat), ol_set_free(&bent);
 	return st;

@@ -75,9 +75,22 @@ typedef struct qaws_outline_placement
 {
 	unsigned int shape;                 /* index in the shapes */
 	qaws_scalar m[6];                   /* where it goes in the layout: x' = m[0] x + m[1] y + m[2], y' = m[3] x + m[4] y + m[5] */
-	qaws_scalar anchor;                 /* on a guide without bend: the layout x whose point of the guide carries the shape
+	qaws_scalar anchor;                 /* carried on a guide: the layout x whose point of the guide carries the shape
 	                                       (its middle, for shapes set in a row) */
 } qaws_outline_placement;
+
+/* how a shape follows the guide */
+#ifndef QAWS_ENUM_QAWS_OUTLINE_PLACE_MODE
+#define QAWS_ENUM_QAWS_OUTLINE_PLACE_MODE
+typedef enum qaws_outline_place_mode
+{
+	QAWS_OUTLINE_CARRY = 0,             /* whole, on the guide's frame at its anchor */
+	QAWS_OUTLINE_MORPH,                 /* every point at its own place along the guide, whatever that does to the shape: where
+	                                       the guide turns fast it stretches outside the turn and squeezes inside it */
+	QAWS_OUTLINE_ARAP                   /* toward its morphed place, as rigid as possible: it leans and flexes with the guide,
+	                                       its strokes keeping their widths */
+} qaws_outline_place_mode;
+#endif
 
 typedef struct qaws_outline_place_desc
 {
@@ -89,18 +102,20 @@ typedef struct qaws_outline_place_desc
 	qaws_curve const* guide;            /* optional 2D curve the layout's x axis lies on: x is arc length along it, y the
 	                                       distance to the left of its travel */
 	qaws_scalar guide_start;            /* arc length of the layout's x = 0 */
-	int bend;                           /* with a guide: 0 carries each shape whole on the guide's frame at its anchor, else
-	                                       every point goes to its own place along the guide */
-	qaws_scalar tolerance;              /* of the bent curves' fit and of the union; 0: 1e-6 of the layout's extent (1e-5 in
-	                                       float) and the union's default */
+	qaws_outline_place_mode mode;       /* with a guide */
+	qaws_scalar stiffness;              /* ARAP: 0 is 1; larger is closer to carried, smaller to morphed */
+	qaws_scalar tolerance;              /* of the deformed curves' fit and of the union; 0: 1e-6 of the layout's extent (1e-5
+	                                       in float) and the union's default */
 	qaws_batch_executor const* executor;    /* optional, for the unions */
 } qaws_outline_place_desc;
 
 /* Shapes laid out and united into one region: each made simple with the fill rule, placed (once per placement; a mirrored
-   one stays a filled shape), carried or bent along the guide when there is one, then all united. Past the guide's ends it
-   goes on straight; a closed guide goes round. Bent curves are cubics fitted within the tolerance. The guide's tangent
-   should be continuous: a bent shape is torn at a corner; one that reaches past the guide's centre of curvature folds
-   over. INVALID_ARGUMENT for a missing argument, a placement of no shape, an open path, a guide not 2D or of no length, a
+   one stays a filled shape), then carried, morphed or moved as rigidly as possible along the guide when there is one, and
+   all united. Past the guide's ends it goes on straight; a closed guide goes round. Deformed curves are cubics fitted
+   within the tolerance. A morphed shape reaching past the guide's centre of curvature folds over; across a corner of the
+   guide it is joined straight. ARAP meshes each placed shape (elements about a 24th of its size) and minimizes the sum
+   over its triangles of their distance to a rotation (Liu et al. 2008) with a pull to the morphed place. INVALID_ARGUMENT
+   for a missing argument, a placement of no shape, an open path, a guide not 2D or of no length, a negative stiffness, a
    number not finite. */
 qaws_status qaws_outline_place(qaws_clip_result** out_result, qaws_outline_place_desc const* desc);
 

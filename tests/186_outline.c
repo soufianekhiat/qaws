@@ -532,7 +532,7 @@ static void ot_test_place(void)
 	TEST_ASSERT(st == QAWS_STATUS_OK && fabs(a - want) < tol && n == 4, msg);
 	/* a band bent outside the circle from arc length -0.5 to 1.5 */
 	q[0].shape = 2, q[0].m[0] = 2, q[0].m[4] = 1, q[0].m[2] = 0;
-	d.placement_count = 1, d.guide = turn, d.guide_start = (qaws_scalar)-0.5, d.bend = 1, r = NULL;
+	d.placement_count = 1, d.guide = turn, d.guide_start = (qaws_scalar)-0.5, d.mode = QAWS_OUTLINE_MORPH, r = NULL;
 	st = qaws_outline_place(&r, &d), a = ot_result_area(r, &n), qaws_clip_result_destroy(r);
 	want = 2 / R * ((R + 0.5) * (R + 0.5) - (R + 0.1) * (R + 0.1)) / 2;
 	sprintf(msg, "a band bent round a circle, across its seam: area %.9f (%.9f), %u path", a, want, n);
@@ -552,7 +552,7 @@ static void ot_test_place(void)
 		for (i = 0; i < 8; i++)
 			q[i].shape = 0, q[i].m[0] = q[i].m[4] = (qaws_scalar)0.5, q[i].m[1] = q[i].m[3] = q[i].m[5] = 0,
 			q[i].m[2] = (qaws_scalar)(2 * pi * R * i / 8), q[i].anchor = (qaws_scalar)(2 * pi * R * i / 8 + 0.25);
-		d.placement_count = 8, d.bend = 0, d.guide_start = (qaws_scalar)-0.25, r = NULL;
+		d.placement_count = 8, d.mode = QAWS_OUTLINE_CARRY, d.guide_start = (qaws_scalar)-0.25, r = NULL;
 		st = qaws_outline_place(&r, &d), a = ot_result_area(r, &n);
 		for (i = 0; i < 8; i++)
 		{
@@ -591,7 +591,7 @@ static void ot_test_place(void)
 	{
 		qaws_curve* line = ot_line(0, 0, 0, 1);
 		q[0].shape = 2, q[0].m[0] = 3, q[0].m[4] = 1, q[0].m[2] = -1;
-		d.guide = line, d.guide_start = 0, d.bend = 1, d.placement_count = 1, r = NULL;
+		d.guide = line, d.guide_start = 0, d.mode = QAWS_OUTLINE_MORPH, d.placement_count = 1, r = NULL;
 		st = qaws_outline_place(&r, &d), a = ot_result_area(r, &n), qaws_clip_result_destroy(r);
 		sprintf(msg, "a band past both ends of a guide: area %.9f (1.2), %u path", a, n);
 		printf("  %s\n", msg);
@@ -606,6 +606,81 @@ static void ot_test_place(void)
 		qaws_curve_destroy(line);
 	}
 	ot_free(sq, 4), ot_free(in, 4), ot_free(band, 4), qaws_curve_destroy(circle), qaws_curve_destroy(turn);
+}
+
+/* the three ways along a guide: across its corner a morphed band is joined straight; as rigid as possible is the shape
+   itself on a straight guide, and round a tight circle keeps a frame's area (mirrored too) to a quarter of what the morph adds,
+   closer the stiffer */
+static void ot_test_place_modes(void)
+{
+	double const pi = 3.141592653589793, R = 1, tol = sizeof(qaws_scalar) == 4 ? 2e-4 : 1e-7;
+	qaws_scalar bent[6] = { -1, 0, 0, 0, 0, -1 };
+	qaws_curve *sq[4], *in[4], *circle = NULL, *turn = NULL, *corner = NULL, *line = ot_line(1, 2, 4, 6);
+	qaws_path_2d p[2] = { { (qaws_curve const* const*)sq, 4, 1 }, { (qaws_curve const* const*)in, 4, 1 } };
+	qaws_outline_shape shapes[2] = { { &p[0], 1 }, { &p[0], 2 } };
+	qaws_outline_placement q;
+	qaws_outline_place_desc d;
+	qaws_clip_result* r = NULL;
+	qaws_status st;
+	unsigned int n, i;
+	double a, v[5], frame = 0.75, morph;
+	char msg[256];
+	ot_rect(sq, 0, 0, 1, 1), ot_rect(in, 0.25, 0.25, 0.75, 0.75);
+	qaws_curve_create_ellipse_2d(&circle, 0, 0, (qaws_scalar)R, (qaws_scalar)R, (qaws_scalar)(pi / 2));
+	qaws_curve_reverse(&turn, circle);
+	qaws_curve_create_polyline_2d(&corner, bent, 3, 0);
+	memset(&d, 0, sizeof d), memset(&q, 0, sizeof q);
+	d.shapes = shapes, d.shape_count = 2, d.placements = &q, d.placement_count = 1, d.fill_rule = QAWS_FILL_EVEN_ODD;
+	d.tolerance = (qaws_scalar)(sizeof(qaws_scalar) == 4 ? 1e-5 : 1e-9);
+	/* a band 2 long and 0.5 high round the outside of a right angle: both arms and the triangle between them */
+	q.m[0] = 2, q.m[4] = (qaws_scalar)0.5, d.guide = corner, d.mode = QAWS_OUTLINE_MORPH;
+	st = qaws_outline_place(&r, &d), a = ot_result_area(r, &n), qaws_clip_result_destroy(r);
+	sprintf(msg, "a band morphed round a corner of the guide: area %.9f (1.125), %u path", a, n);
+	printf("  %s\n", msg);
+	TEST_ASSERT(st == QAWS_STATUS_OK && fabs(a - 1.125) < 1e-4 + tol && n == 1, msg);
+	/* on a straight guide */
+	q.shape = 1, q.m[0] = q.m[4] = 1, d.guide = line, d.mode = QAWS_OUTLINE_ARAP, r = NULL;
+	st = qaws_outline_place(&r, &d), a = ot_result_area(r, &n);
+	{
+		/* (its outer corner (1, 1) is at (1, 2) + (3, 4) / 5 + (-4, 3) / 5) */
+		double off = 1e9;
+		unsigned int k;
+		for (i = 0; i < n; i++)
+		{
+			qaws_path_2d g;
+			qaws_clip_result_get_path(&g, r, i);
+			for (k = 0; k < g.curve_count; k++)
+			{
+				qaws_vec2 lo, hi;
+				if (qaws_curve_compute_bounds_2d(&lo, &hi, g.curves[k]) == QAWS_STATUS_OK)
+					off = fmin(off, fabs((double)hi.y - 3.4));
+			}
+		}
+		qaws_clip_result_destroy(r);
+		sprintf(msg, "as rigid as possible on a straight guide: area %.9f (0.75), %u paths (2), its top off by %.1e", a, n, off);
+		printf("  %s\n", msg);
+		TEST_ASSERT(st == QAWS_STATUS_OK && fabs(a - frame) < 10 * tol && n == 2 && off < 10 * tol, msg);
+	}
+	/* round the circle: morphed, then as rigid as possible, stiffer and stiffer, then mirrored */
+	d.guide = turn;
+	for (i = 0; i < 5; i++)
+	{
+		d.mode = i ? QAWS_OUTLINE_ARAP : QAWS_OUTLINE_MORPH, d.stiffness = (qaws_scalar)(i == 1 ? 0.05 : i == 3 ? 20 : 0);
+		q.m[0] = (qaws_scalar)(i == 4 ? -1 : 1), q.m[2] = (qaws_scalar)(i == 4 ? 1 : 0), r = NULL;
+		st = qaws_outline_place(&r, &d), v[i] = ot_result_area(r, &n), qaws_clip_result_destroy(r);
+		TEST_ASSERT(st == QAWS_STATUS_OK && n == 2, "a frame round a circle is one ring");
+	}
+	/* (sectors: the outer from R to R + 1 less the hole from R + 0.25 to R + 0.75, half as wide) */
+	morph = (4 - 1) / 2.0 - 0.5 * (1.75 * 1.75 - 1.25 * 1.25) / 2;
+	sprintf(msg, "a frame round a circle: morphed %.9f (%.9f); as rigid as possible %.6f, %.6f, %.6f as it stiffens (0.75), mirrored %.6f", v[0], morph,
+		v[1], v[2], v[3], v[4]);
+	printf("  %s\n", msg);
+	TEST_ASSERT(fabs(v[0] - morph) < 10 * tol && fabs(v[1] - frame) < fabs(morph - frame) && fabs(v[2] - frame) < fabs(v[1] - frame) && fabs(v[3] - frame) < fabs(v[2] - frame) &&
+		fabs(v[2] - frame) < 0.25 * (morph - frame) && fabs(v[4] - v[2]) < 0.005 * frame, msg);
+	d.stiffness = -1, r = NULL;
+	st = qaws_outline_place(&r, &d);
+	TEST_ASSERT(st == QAWS_STATUS_INVALID_ARGUMENT && !r, "a negative stiffness is refused");
+	ot_free(sq, 4), ot_free(in, 4), qaws_curve_destroy(circle), qaws_curve_destroy(turn), qaws_curve_destroy(corner), qaws_curve_destroy(line);
 }
 
 static void ot_test_refusals(void)
@@ -637,6 +712,7 @@ int test_186_outline_main(void)
 	ot_test_corner_crossings();
 	ot_test_far_sliver();
 	ot_test_place();
+	ot_test_place_modes();
 	ot_test_refusals();
 	printf("  Results: %d passed, %d failed\n", g_pass, g_fail);
 	return g_fail;
