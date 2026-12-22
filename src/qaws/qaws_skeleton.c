@@ -170,7 +170,7 @@ struct qaws_skeleton
 	unsigned int* face_nodes;
 	qaws_curve** edges;         /* per input support, its edge as a curve */
 	double tol, tmax, sigma, ext;
-	int discs;                  /* a medial axis by its discs: every arc runs one way in time */
+	int discs;                  /* built by discs, not events: every arc runs one way in time */
 };
 
 typedef struct sk_run
@@ -548,6 +548,26 @@ static unsigned int sk_meet3(sk_sup const* const* e, double* p, double* t)
 	{
 		double det = row[0][0] * row[1][1] - row[0][1] * row[1][0];
 		double scale = fabs(row[0][0]) + fabs(row[0][1]) + fabs(row[1][0]) + fabs(row[1][1]);
+		double d0 = row[0][1] * row[1][2] - row[0][2] * row[1][1], d1 = row[0][2] * row[1][0] - row[0][0] * row[1][2];
+		double dd = d0 * d0 + d1 * d1 + det * det;
+		if (row[0][4] == 0 && row[1][4] == 0 && fabs(det) > 1e-12 * scale * scale && det * det < 1e-6 * dd)
+		{
+			/* two planes whose line is nearly level in t (the sides of a stroke, parallel but for rounding): by the way along
+			   it, x and y by t would lose their digits */
+			double q[3], a, b, c, s[2], l = sqrt(dd), f0 = -row[0][3] / dd, f1 = -row[1][3] / dd;
+			unsigned int nr, j;
+			q[0] = f0 * (row[1][1] * det - row[1][2] * d1) + f1 * (d1 * row[0][2] - det * row[0][1]);
+			q[1] = f0 * (row[1][2] * d0 - row[1][0] * det) + f1 * (det * row[0][0] - d0 * row[0][2]);
+			q[2] = f0 * (row[1][0] * d1 - row[1][1] * d0) + f1 * (d0 * row[0][1] - d1 * row[0][0]);
+			d0 /= l, d1 /= l, det /= l;
+			a = d0 * d0 + d1 * d1 + kq[4] * det * det;
+			b = 2 * (q[0] * d0 + q[1] * d1 + kq[4] * q[2] * det) + kq[0] * d0 + kq[1] * d1 + kq[2] * det;
+			c = q[0] * q[0] + q[1] * q[1] + kq[4] * q[2] * q[2] + kq[0] * q[0] + kq[1] * q[1] + kq[2] * q[2] + kq[3];
+			nr = (unsigned int)sk_solve_quad(a, b, c, s);
+			for (j = 0; j < nr; j++)
+				p[2 * j] = q[0] + s[j] * d0, p[2 * j + 1] = q[1] + s[j] * d1, t[j] = q[2] + s[j] * det;
+			return nr;
+		}
 		if (fabs(det) > 1e-12 * scale * scale)
 		{
 			/* x = x0 + x1 t + x2 t^2, y = y0 + y1 t + y2 t^2 */
@@ -2700,17 +2720,10 @@ static double sk_loop_area(sk_run const* r, unsigned int i, double t)
 	return 0.5 * a;
 }
 
-static qaws_status sk_simulate(qaws_skeleton* s, int record, double stop, sk_run* r, qaws_pg* pg)
+static void sk_tolerances(sk_run* r)
 {
-	unsigned int l, i, nheld = 0;
-	sk_event held[32];
-	memset(r, 0, sizeof(*r));
-	r->s = s;
-	r->pg = pg;
-	r->record = record;
-	r->stop = stop;
-	r->eps = s->tol;
-	r->touch[0] = r->touch[1] = SK_NONE;
+	qaws_skeleton const* s = r->s;
+	r->eps = r->eps_t = s->tol;
 #if QAWS_SCALAR_IS_FLOAT
 	/* the input made exact in double: near tangencies to the double's scale
 	   whatever the float tolerance */
@@ -2720,7 +2733,19 @@ static qaws_status sk_simulate(qaws_skeleton* s, int record, double stop, sk_run
 #endif
 	r->far = 10 * sqrt(r->eps_r * (s->ext > 0 ? s->ext : 1));
 	r->rad = sqrt(r->eps_r * (s->ext > 0 ? s->ext : 1));
-	r->eps_t = s->tol;
+}
+
+static qaws_status sk_simulate(qaws_skeleton* s, int record, double stop, sk_run* r, qaws_pg* pg)
+{
+	unsigned int l, i, nheld = 0;
+	sk_event held[32];
+	memset(r, 0, sizeof(*r));
+	r->s = s;
+	r->pg = pg;
+	r->record = record;
+	r->stop = stop;
+	sk_tolerances(r);
+	r->touch[0] = r->touch[1] = SK_NONE;
 	r->st = QAWS_STATUS_OK;
 	r->sup = (sk_sup*)qaws_internal_malloc(qaws_internal_mul2(sizeof(sk_sup), (s->ninput + 1)));
 	r->refs = (unsigned int*)qaws_internal_zalloc(s->ninput + 1, sizeof(unsigned int));
@@ -2955,6 +2980,14 @@ static qaws_status sk_simulate(qaws_skeleton* s, int record, double stop, sk_run
  *
  * Each loop's elements are its edges, and its reflex vertices as arcs of
  * radius 0 that turn from one normal to the next.
+ *
+ * With sigma past pi a reflex vertex stays a corner between its two edges'
+ * lines or circles. It is followed first, with the few others, to where it
+ * meets the front of another element (as the motorcycles of Cheng and
+ * Vigneron, Motorcycle graphs and straight skeletons, Algorithmica 2007), or
+ * opens a circle there. Its two edges then reach on along their own lines or
+ * circles as far as that path does, a place past the corner touched only by
+ * discs at least as large as the one on the path, and the rest is as above.
  */
 typedef struct sa_elem
 {
@@ -2963,9 +2996,39 @@ typedef struct sa_elem
 	double len, r, a0, sweep;   /* a line's length; an arc's */
 	int s, line, vertex, smooth; /* (smooth: into the next one, no corner between) */
 	unsigned int sup, prev, next;
-	double u0, u1;              /* its part of the support (all of it, but for an edge another corner touches) */
+	double u0, u1;              /* its part of the support (all of it, but for an edge another corner touches; past it beside a corner's path) */
 	unsigned int part;
+	double c0, c1;              /* the edge's own part of [0, 1], between what corners' paths add */
+	unsigned int pre, post;     /* the last corner's path at its start and at its end; SK_NONE: none */
 } sa_elem;
+
+/* what follows two corners' paths that meet, between the first one's edge before and the other's edge after */
+#define SA_CLOSED 0              /* a convex corner */
+#define SA_SMOOTH 1              /* a smooth joint */
+#define SA_ROUND 2               /* a circle opened there: an element */
+#define SA_MITER 3               /* a reflex corner again: a path */
+
+/* a reflex corner's path, between elements a and b */
+typedef struct sa_miter
+{
+	unsigned int a, b, corner;
+	unsigned int pa, pb;        /* the path before it along a's end, along b's start */
+	double t0, t1, p[2];        /* from when (the point there), until when (< 0: not yet) */
+	double ua0, ua, ub0, ub;    /* the places along a and b where it starts and ends */
+	unsigned int from, node;
+	unsigned int hit;           /* the element it meets, and where; SK_NONE: another path, or it opens a circle */
+	double hu;
+	unsigned int met;           /* the other path */
+	int joins;                  /* it ends where two others met */
+	unsigned int after, next;   /* what follows; the circle's element or the path */
+} sa_miter;
+
+/* a corner's path passing an element's front */
+typedef struct sa_hit
+{
+	double t, p[2];
+	unsigned int m, e;
+} sa_hit;
 
 /* the part [a, b] of an element, and the disc before it: a node, SK_NONE where a joint waits for its own */
 typedef struct sa_piece
@@ -3007,7 +3070,14 @@ typedef struct sa_ctx
 	sa_rec* rec;
 	unsigned int nrec, caprec;
 	unsigned int* start;        /* per element, the node where it starts */
+	unsigned int* mit;          /* per element, the corner's path that waits at its start; SK_NONE: none */
+	unsigned int cape;
+	sa_miter* m;
+	unsigned int nm, capm;
+	sa_hit* hit;
+	unsigned int nhit, caphit;
 	double ext;
+	double kink;                /* fitted curves that turn back less than this open a circle at once */
 } sa_ctx;
 
 /* the point, inward normal and direction of an element at u in [0, 1]; from its start, so that a huge circle loses nothing */
@@ -3031,14 +3101,14 @@ static void sa_support(sa_elem* e, sk_sup const* a)
 {
 	double q[2];
 	memset(e, 0, sizeof *e);
-	e->u1 = 1;
+	e->u1 = e->c1 = 1, e->pre = e->post = SK_NONE;
 	e->p[0] = a->start[0], e->p[1] = a->start[1];
 	if (a->kind == SK_LINE)
 	{
 		e->line = 1, e->len = a->sweep, e->n[0] = a->n[0], e->n[1] = a->n[1], e->t[0] = a->n[1], e->t[1] = -a->n[0];
 		return;
 	}
-	e->vertex = !a->input, e->r = a->r0, e->a0 = a->a0, e->sweep = a->sweep, e->s = a->s, e->k = a->input ? a->s / a->r0 : 0;
+	e->vertex = !a->input, e->r = a->r0, e->a0 = a->a0, e->sweep = a->sweep, e->s = a->s, e->k = a->r0 != 0 ? a->s / a->r0 : 0;
 	sa_at(e, 0, q, e->n, e->t);
 }
 
@@ -3057,17 +3127,39 @@ static void sa_cut(sa_elem* e, sk_sup const* a, double u0, double u1)
 	}
 }
 
+/* the place of an element nearest a point (past [0, 1]: off it) */
+static double sa_foot(sa_elem const* e, double x, double y)
+{
+	double d[2], a;
+	x -= e->p[0], y -= e->p[1];
+	if (e->line)
+		return e->len > 0 ? (x * e->t[0] + y * e->t[1]) / e->len : 0;
+	/* the turn from the start to the point's direction, the one nearest the arc's middle */
+	d[0] = -e->s * e->n[0], d[1] = -e->s * e->n[1];
+	a = atan2(d[0] * y - d[1] * x, e->r + d[0] * x + d[1] * y);
+	a += 2 * SK_PI * floor((0.5 * e->sweep - a) / (2 * SK_PI) + 0.5);
+	return e->sweep != 0 ? a / e->sweep : 0;
+}
+
 /* The disc that touches the boundary at p, inward normal n, and element e's whole line or circle: its radius, and in u
-   where (past [0, 1]: off the element). 0: none ahead. */
+   where (past [0, 1]: off the element). 0: none ahead. (A circle opened at time t is one of radius -t: its discs, larger
+   than t, are past its centre.) */
 static double sa_touch(sa_elem const* e, double const* p, double const* n, double* c, double* u)
 {
-	double x = p[0] - e->p[0], y = p[1] - e->p[1], r, a, d[2], f[2], turn;
-	if (e->vertex)
+	double x = p[0] - e->p[0], y = p[1] - e->p[1], r, a;
+	if (e->vertex && e->r == 0)
 	{
 		a = -(x * n[0] + y * n[1]);
 		if (!(a > 0))
 			return 0;
 		r = (x * x + y * y) / (2 * a);
+	}
+	else if (e->vertex)
+	{
+		a = 1 - (e->n[0] * n[0] + e->n[1] * n[1]) + e->k * (x * n[0] + y * n[1]);
+		r = a != 0 ? (x * e->n[0] + y * e->n[1] - 0.5 * e->k * (x * x + y * y)) / a : 0;
+		if (!(r > -e->r))
+			return 0;
 	}
 	else
 	{
@@ -3076,20 +3168,10 @@ static double sa_touch(sa_elem const* e, double const* p, double const* n, doubl
 			return 0;
 		r = (x * e->n[0] + y * e->n[1] - 0.5 * e->k * (x * x + y * y)) / a;
 	}
-	if (!(r > 0) || !isfinite(r) || (e->k > 0 && r > e->r * (1 + 1e-12)))
+	if (!(r > 0) || !isfinite(r) || (e->k > 0 && !e->vertex && r > e->r * (1 + 1e-12)))
 		return 0;
 	c[0] = p[0] + r * n[0], c[1] = p[1] + r * n[1];
-	f[0] = c[0] - e->p[0], f[1] = c[1] - e->p[1];
-	if (e->line)
-	{
-		*u = e->len > 0 ? (f[0] * e->t[0] + f[1] * e->t[1]) / e->len : 0;
-		return r;
-	}
-	/* the turn from the start to the centre's direction, the one nearest the arc's middle */
-	d[0] = -e->s * e->n[0], d[1] = -e->s * e->n[1];
-	a = atan2(d[0] * f[1] - d[1] * f[0], e->r + d[0] * f[0] + d[1] * f[1]), turn = 2 * SK_PI;
-	a += turn * floor((0.5 * e->sweep - a) / turn + 0.5);
-	*u = e->sweep != 0 ? a / e->sweep : 0;
+	*u = sa_foot(e, c[0], c[1]);
 	return r;
 }
 
@@ -3113,14 +3195,50 @@ static double sa_least(sa_ctx const* X, unsigned int e, unsigned int k)
 	return r;
 }
 
+/* The least disc that touches element e at u: past its edge's own part the one on the corner's path there, in m which
+   path. 0: any; HUGE_VAL: none. */
+static double sa_birth(sa_ctx const* X, unsigned int e, double u, unsigned int* m)
+{
+	sa_elem const* E = X->e + e;
+	double p[2], n[2], t[2], c[2], v, r;
+	unsigned int k = SK_NONE, f;
+	*m = SK_NONE;
+	if (E->vertex)
+		return -E->r;
+	if (u > E->c1 && E->post != SK_NONE)
+	{
+		for (k = E->post; u < X->m[k].ua0 && X->m[k].pa != SK_NONE; k = X->m[k].pa)
+			;
+		f = X->m[k].b;
+	}
+	else if (u < E->c0 && E->pre != SK_NONE)
+	{
+		for (k = E->pre; u > X->m[k].ub0 && X->m[k].pb != SK_NONE; k = X->m[k].pb)
+			;
+		f = X->m[k].a;
+	}
+	else
+		return 0;
+	*m = k;
+	sa_at(E, u, p, n, t);
+	r = sa_touch(X->e + f, p, n, c, &v);
+	if ((u > E->c1 ? v < X->e[f].c0 : v > X->e[f].c1) && r > 0)
+		return r;
+	/* right at the corner; or no disc there touches both past it */
+	r = u > E->c1 ? u - E->c1 : E->c0 - u;
+	return r * (E->line ? E->len : fabs(E->sweep) * E->r) <= 1e-7 * X->ext ? 0 : HUGE_VAL;
+}
+
 /* The largest disc of a cell that touches it at place u of element e. The elements that end at that very point are
    left out but for their own curvature. */
 static void sa_probe(sa_ctx const* X, sa_cell const* C, unsigned int e, double u, sa_disc* o)
 {
 	sa_elem const* E = X->e + e;
 	unsigned int skip[4], i, k;
-	double p[2], n[2], t[2], miss = 0;
+	double p[2], n[2], t[2], miss = 0, born;
+	unsigned int path, other;
 	sa_at(E, u, p, n, t);
+	born = sa_birth(X, e, u, &path) - 10 * X->r.s->tol;
 	skip[0] = e, skip[1] = skip[2] = skip[3] = SK_NONE;
 	if (E->vertex || u == 0)
 		skip[1] = E->prev;
@@ -3131,11 +3249,11 @@ static void sa_probe(sa_ctx const* X, sa_cell const* C, unsigned int e, double u
 	if (u == 1 && X->e[E->next].vertex)
 		skip[3] = X->e[E->next].next;
 	o->r = HUGE_VAL, o->piece = o->self = SK_NONE, o->u = 0;
-	if (E->k > 0)
+	if (E->k > 0 && !E->vertex)
 		o->r = E->r, o->self = e;
-	if (u == 0 && X->e[E->prev].k > 0 && X->e[E->prev].r < o->r)
+	if (u == 0 && X->e[E->prev].k > 0 && !X->e[E->prev].vertex && X->e[E->prev].r < o->r)
 		o->r = X->e[E->prev].r, o->self = E->prev;
-	if (u == 1 && X->e[E->next].k > 0 && X->e[E->next].r < o->r)
+	if (u == 1 && X->e[E->next].k > 0 && !X->e[E->next].vertex && X->e[E->next].r < o->r)
 		o->r = X->e[E->next].r, o->self = E->next;
 	for (i = 0; i < C->n; i++)
 	{
@@ -3147,8 +3265,17 @@ static void sa_probe(sa_ctx const* X, sa_cell const* C, unsigned int e, double u
 		if (k < 4)
 			continue;
 		r = sa_touch(F, p, n, c, &v);
-		if (!(r > 0) || r > o->r)
+		if (!(r > 0) || r > o->r || r < born)
 			continue;
+		if (path != SK_NONE || F->pre != SK_NONE || F->post != SK_NONE)
+		{
+			/* (the path's own two edges touch its discs, there and nowhere else) */
+			if (r < sa_birth(X, q->e, v, &other) - 10 * X->r.s->tol || (path != SK_NONE && other == path))
+				continue;
+			/* (nor, from where two paths met, the other one's) */
+			if ((u == 0 || u == 1) && path != SK_NONE && other != SK_NONE && X->m[path].node == X->m[other].node && r < born + 20 * X->r.s->tol)
+				continue;
+		}
 		r = fmax(r, sa_least(X, e, q->e));
 		if (r >= HUGE_VAL || r > o->r || (r == o->r && o->self != SK_NONE))
 			continue;
@@ -3159,9 +3286,10 @@ static void sa_probe(sa_ctx const* X, sa_cell const* C, unsigned int e, double u
 		if (w != v)
 		{
 			/* past the piece's end by rounding only, along it or (a circle nearly centred there) by its distance */
-			double g[2], m[2], d[2], off = fabs(w - v) * (F->line ? F->len : fabs(F->sweep) * (F->vertex ? r : F->r));
+			double g[2], m[2], d[2], off = fabs(w - v) * (F->line ? F->len : fabs(F->sweep) * (F->vertex ? r + F->r : F->r));
 			sa_at(F, w, g, m, d);
-			if (off > 1e-10 * X->ext && (F->vertex || fabs(hypot(c[0] - g[0], c[1] - g[1]) - r) > 1e-14 * X->ext))
+			/* (the end of a corner's path is good to the tolerance) */
+			if (off > ((w == 0 && F->pre != SK_NONE) || (w == 1 && F->post != SK_NONE) ? 10 * X->r.s->tol : 1e-10 * X->ext) && (F->vertex || fabs(hypot(c[0] - g[0], c[1] - g[1]) - r) > 1e-14 * X->ext))
 				continue;
 		}
 		o->r = r, o->piece = i, o->self = SK_NONE, o->u = w, miss = fabs(w - v);
@@ -3244,6 +3372,20 @@ static void sa_joint(sa_ctx* X, unsigned int out, unsigned int node)
 	sk_geo g;
 	unsigned int n = s->narcs;
 	memset(&g, 0, sizeof g);
+	if (X->mit[out] != SK_NONE)
+	{
+		/* a reflex corner's: run by the edge along which it goes farther */
+		sa_miter const* M = X->m + X->mit[out];
+		sa_elem const *A = X->e + M->a, *B = X->e + M->b;
+		int second = (M->ub0 - M->ub) * (B->line ? B->len : B->r * fabs(B->sweep)) > (M->ua - M->ua0) * (A->line ? A->len : A->r * fabs(A->sweep));
+		sa_elem const* F = second ? B : A;
+		g.kind = SK_GEO_FEET, g.in = F->sup, g.out = second ? A->sup : B->sup;
+		g.t0 = F->u0 + (F->u1 - F->u0) * (second ? M->ub0 : M->ua0), g.t1 = F->u0 + (F->u1 - F->u0) * (second ? M->ub : M->ua);
+		sk_arc(&X->r, M->from, node, A->sup, B->sup, 0, &g);
+		if (s->narcs > n)
+			sa_record(X, M->a, n, 4, 0), sa_record(X, out, n, -1, 0);
+		return;
+	}
 	g.kind = SK_GEO_LINE;
 	sk_arc(&X->r, X->start[out], node, X->e[E->prev].sup, E->sup, 1, &g);
 	if (s->narcs > n)
@@ -3267,7 +3409,7 @@ static int sa_between(sa_ctx const* X, unsigned int e, unsigned int k, double u,
 static double sa_run(sa_ctx const* X, sa_piece const* p)
 {
 	sa_elem const* E = X->e + p->e;
-	return (p->b - p->a) * (E->line ? E->len : fabs(E->sweep) * (E->vertex ? X->at[3 * (size_t)p->gate + 2] : E->r));
+	return (p->b - p->a) * (E->line ? E->len : fabs(E->sweep) * (E->vertex ? X->at[3 * (size_t)p->gate + 2] + E->r : E->r));
 }
 
 /* A cell between two pieces: the bisector from the disc between the first and the second to the other one, cut where
@@ -3277,7 +3419,7 @@ static void sa_bisector(sa_ctx* X, sa_cell const* C)
 	sa_piece const *P = C->p, *Q = C->p + 1;
 	double lp = sa_run(X, P), lq = sa_run(X, Q), none = 1e-9 * X->ext;
 	/* run by the piece that is not round the discs, unless it is only a point */
-	int swap = lp <= none || lq <= none ? lq > lp : X->e[P->e].k > 0 && !(X->e[Q->e].k > 0);
+	int swap = lp <= none || lq <= none ? lq > lp : X->e[P->e].k > 0 && !X->e[P->e].vertex && !(X->e[Q->e].k > 0 && !X->e[Q->e].vertex);
 	sa_piece const *B = swap ? Q : P, *O = swap ? P : Q;
 	double u0 = swap ? B->a : B->b, u1 = swap ? B->b : B->a, last = u0, h0 = 0, w0 = u0;
 	int straight = (X->e[P->e].line && X->e[Q->e].line) || (lp <= none && lq <= none);  /* (two vertices: a line too, but not run evenly in time) */
@@ -3375,6 +3517,566 @@ static void sa_branch(sa_ctx* X, sa_cell const* C)
 	}
 }
 
+/* ---- the reflex corners that stay corners (sigma past pi) ---- */
+
+static int sa_cmp_hit(void const* p, void const* q)
+{
+	double a = ((sa_hit const*)p)->t, b = ((sa_hit const*)q)->t;
+	return (a > b) - (a < b);
+}
+
+/* a new element, a circle opened at p at time t between a and b, turning by turn from a's normal there; its number */
+static unsigned int sa_opened(sa_ctx* X, double const* p, double t, unsigned int a, unsigned int b, double turn, unsigned int node)
+{
+	unsigned int g, e = X->ne;
+	double q[2], n[2], d[2];
+	sk_sup* w;
+	if (e == X->cape)
+	{
+		X->r.st = QAWS_STATUS_NUMERICAL_FAILURE;
+		return SK_NONE;
+	}
+	g = sk_support_circle(&X->r, p, t, 1, node);
+	if (g == SK_NONE)
+		return SK_NONE;
+	sa_at(X->e + a, sa_foot(X->e + a, p[0], p[1]), q, n, d);
+	w = X->r.sup + g;
+	w->a0 = atan2(n[1], n[0]), w->sweep = turn;
+	w->start[0] = p[0] - t * n[0], w->start[1] = p[1] - t * n[1];
+	sa_support(X->e + e, w);
+	X->e[e].sup = g, X->e[e].prev = a, X->e[e].next = b, X->start[e] = node, X->mit[e] = SK_NONE;
+	return X->ne++;
+}
+
+/* when path m passes element e's front */
+static void sa_passes(sa_ctx* X, unsigned int m, unsigned int e, double* bound)
+{
+	sk_run* r = &X->r;
+	sa_miter const* M = X->m + m;
+	sa_elem const* E = X->e + e;
+	double tol = r->s->tol, len = E->line ? E->len : fabs(E->sweep) * (E->vertex ? 1 : E->r), slack = tol / (len > 0 ? len : 1);
+	unsigned int i;
+	if (E->sup == X->e[M->a].sup || E->sup == X->e[M->b].sup)
+		return;
+	r->collect = 1, r->ncoll = 0;
+	sk_hits(r, M->corner, E->sup);
+	r->collect = 0;
+	for (i = 0; i < r->ncoll && r->st == QAWS_STATUS_OK; i++)
+	{
+		sk_event const* f = r->coll + i;
+		double u;
+		if (f->t > *bound + tol || (f->t <= M->t0 + tol && hypot(f->p[0] - M->p[0], f->p[1] - M->p[1]) <= 10 * tol))
+			continue;
+		u = sa_foot(E, f->p[0], f->p[1]);
+		if (u >= -slack && u <= 1 + slack)
+		{
+			if (f->t < *bound)
+				*bound = f->t;
+		}
+		else if (E->line ? (u < 0 ? E->pre : E->post) == SK_NONE : E->pre == SK_NONE && E->post == SK_NONE)
+			continue;
+		if (!sk_grow((void**)&X->hit, &X->caphit, (size_t)X->nhit + 1, sizeof(sa_hit)))
+		{
+			r->st = QAWS_STATUS_ALLOCATION_FAILURE;
+			return;
+		}
+		X->hit[X->nhit].t = f->t, X->hit[X->nhit].p[0] = f->p[0], X->hit[X->nhit].p[1] = f->p[1];
+		X->hit[X->nhit].m = m, X->hit[X->nhit++].e = e;
+	}
+}
+
+/* the place of p along an edge past its end (or before its start): round a small circle more than half a turn on */
+static double sa_past(sa_elem const* E, double const* p, int end)
+{
+	double u = sa_foot(E, p[0], p[1]);
+	if (!E->line && (end ? u < 0 : u > 1))
+		u += (end ? 2 : -2) * SK_PI / fabs(E->sweep);
+	return u;
+}
+
+/* a new path between elements a and b, from p at time t; its number */
+static unsigned int sa_path(sa_ctx* X, unsigned int a, unsigned int b, double const* p, double t, unsigned int from)
+{
+	sa_miter* M;
+	if (!sk_grow((void**)&X->m, &X->capm, (size_t)X->nm + 1, sizeof(sa_miter)))
+	{
+		X->r.st = QAWS_STATUS_ALLOCATION_FAILURE;
+		return SK_NONE;
+	}
+	M = X->m + X->nm;
+	memset(M, 0, sizeof *M);
+	M->a = a, M->b = b, M->p[0] = p[0], M->p[1] = p[1], M->t0 = t, M->t1 = -1, M->from = from;
+	M->pa = X->e[a].post, M->pb = X->e[b].pre;
+	M->ua0 = t > 0 ? sa_past(X->e + a, p, 1) : 1, M->ub0 = t > 0 ? sa_past(X->e + b, p, 0) : 0;
+	M->hit = M->met = M->next = SK_NONE;
+	X->e[a].post = X->e[b].pre = X->nm;
+	return X->nm++;
+}
+
+/* a path's passings, up to the first for sure */
+static void sa_follow(sa_ctx* X, unsigned int m)
+{
+	sk_run* r = &X->r;
+	sa_miter* M = X->m + m;
+	double bound = 1e300, ts;
+	unsigned int e;
+	int spike;
+	r->now = M->t0;
+	M->corner = sk_corner_new(r, M->p, M->t0, X->e[M->a].sup, X->e[M->b].sup, SK_NONE, SK_NONE, 0, &spike);
+	if (M->corner == SK_NONE)
+		return;
+	if (spike || r->c[M->corner].smooth)
+	{
+		r->st = QAWS_STATUS_NUMERICAL_FAILURE;
+		return;
+	}
+	if (M->t0 == 0 && r->c[M->corner].kind == SK_CONIC)
+	{
+		/* the crossing at the corner itself, however near the other one is */
+		sk_corner* c = r->c + M->corner;
+		double q[4];
+		if (sk_cross(X->r.sup + c->in, X->r.sup + c->out, 0, r->eps, q) == 2)
+			c->branch = hypot(q[2] - M->p[0], q[3] - M->p[1]) < hypot(q[0] - M->p[0], q[1] - M->p[1]);
+		c->tend = sk_tend(r, c);
+	}
+	ts = sk_splice_time(r, r->c + M->corner, r->s->sigma);
+	if (ts < 1e299)
+	{
+		if (!sk_grow((void**)&X->hit, &X->caphit, (size_t)X->nhit + 1, sizeof(sa_hit)))
+		{
+			r->st = QAWS_STATUS_ALLOCATION_FAILURE;
+			return;
+		}
+		bound = ts;
+		X->hit[X->nhit].t = ts, X->hit[X->nhit].m = m, X->hit[X->nhit].e = SK_NONE;
+		sk_pos(r, r->c + M->corner, ts, X->hit[X->nhit++].p);
+	}
+	/* shortcut: every element against every path, a grid when regions of thousands of corners are slow */
+	for (e = 0; e < X->ne && r->st == QAWS_STATUS_OK; e++)
+		sa_passes(X, m, e, &bound);
+}
+
+/* path m ends at p at time t */
+static void sa_end(sa_ctx* X, unsigned int m, double const* p, double t, unsigned int node)
+{
+	sa_miter* M = X->m + m;
+	M->t1 = t, M->node = node;
+	M->ua = sa_past(X->e + M->a, p, 1), M->ub = sa_past(X->e + M->b, p, 0);
+	if (!(M->ua > M->ua0) || !(M->ub < M->ub0))
+		X->r.st = QAWS_STATUS_NUMERICAL_FAILURE;    /* (a path always leaves both behind) */
+}
+
+/* how the way turns at p from element a to element b */
+static double sa_turn(sa_ctx const* X, unsigned int a, unsigned int b, double const* p)
+{
+	double x[2], y[2];
+	sk_dir_at(X->r.sup + X->e[a].sup, p, x), sk_dir_at(X->r.sup + X->e[b].sup, p, y);
+	return atan2(x[0] * y[1] - x[1] * y[0], x[0] * y[0] + x[1] * y[1]);
+}
+
+/* what follows where path m and the one it met end, between m's edge before and the other's edge after */
+static void sa_after(sa_ctx* X, unsigned int m, double const* p, double t)
+{
+	sa_miter* M = X->m + m;
+	unsigned int a = M->a, b = X->m[M->met].b, k;
+	double turn;
+	if (a == b)
+	{
+		X->r.st = QAWS_STATUS_NUMERICAL_FAILURE;
+		return;
+	}
+	turn = sa_turn(X, a, b, p);
+	M->after = SA_CLOSED;
+	/* (reflex, it is within what both corners leave open: past that, the part between the two edges has just closed) */
+	if (turn > 1e-7 || turn < fmax(sa_turn(X, a, M->b, p), sa_turn(X, X->m[M->met].a, b, p)) - 1e-7)
+		return;
+	X->e[a].next = b, X->e[b].prev = a;
+	if (turn >= -1e-7)
+		M->after = SA_SMOOTH, X->e[a].smooth = 1;
+	else if (-turn <= X->kink || SK_PI - turn >= X->r.s->sigma - 1e-9)
+	{
+		M->after = SA_ROUND, M->next = k = sa_opened(X, p, t, a, b, turn, M->node);
+		if (k != SK_NONE)
+			X->e[a].next = X->e[b].prev = k;
+	}
+	else
+	{
+		k = sa_path(X, a, b, p, t, M->node);
+		X->m[m].after = SA_MITER, X->m[m].next = k;
+	}
+}
+
+/* Paths m[0 .. n) end together at p, or two do on another edge's front: nothing goes on from there, every part between them
+   closes. 0: something does. */
+static int sa_all_close(sa_ctx const* X, unsigned int const* m, unsigned int n, double const* p)
+{
+	double from[8], open[8], d[2];
+	unsigned int i, k, z;
+	for (i = 0; i < n; i++)
+	{
+		/* what each corner leaves open: from its edge after, round to its edge before */
+		sk_dir_at(X->r.sup + X->e[X->m[m[i]].b].sup, p, d);
+		from[i] = atan2(d[1], d[0]), open[i] = SK_PI - sa_turn(X, X->m[m[i]].a, X->m[m[i]].b, p);
+	}
+	for (i = 0; i < n && n > 2; i++)
+		for (k = 0; k < n; k++)
+		{
+			double w = i == k ? 0 : SK_PI - sa_turn(X, X->m[m[i]].a, X->m[m[k]].b, p);
+			if (w < SK_PI - 1e-7)
+				continue;
+			for (z = 0; z < n; z++)
+			{
+				double at = from[k] - from[z] + 1e-7;
+				at -= 2 * SK_PI * floor(at / (2 * SK_PI));
+				if (at + w > open[z] + 3e-7)
+					break;
+			}
+			if (z == n)
+				return 0;
+		}
+	return 1;
+}
+
+/* an element's own front, other than those of paths a and b, passes p at time t */
+static int sa_front(sa_ctx const* X, unsigned int a, unsigned int b, double const* p, double t)
+{
+	unsigned int e;
+	double tol = 10 * X->r.s->tol, u;
+	for (e = 0; e < X->ne; e++)
+	{
+		sa_elem const* E = X->e + e;
+		double len = E->line ? E->len : fabs(E->sweep) * (E->vertex ? 1 : E->r);
+		if (e == X->m[a].a || e == X->m[a].b || e == X->m[b].a || e == X->m[b].b || fabs(sk_resid(X->r.sup + E->sup, p, t)) > tol)
+			continue;
+		u = sa_foot(E, p[0], p[1]);
+		if (u * len >= -tol && (u - 1) * len <= tol && t >= (E->vertex ? -E->r : 0))
+			return 1;
+	}
+	return 0;
+}
+
+/* every path to its end, in the order of time: a place past another edge's corner counts once that corner's path is
+   there */
+static void sa_paths(sa_ctx* X)
+{
+	sk_run* r = &X->r;
+	double tol = r->s->tol;
+	unsigned int i, k, e, n = X->nm;
+	for (i = 0; i < n && r->st == QAWS_STATUS_OK; i++)
+		sa_follow(X, i);
+	qsort(X->hit, X->nhit, sizeof(sa_hit), sa_cmp_hit);
+	for (i = 0; i < X->nhit && r->st == QAWS_STATUS_OK; i++)
+	{
+		sa_hit const h = X->hit[i];
+		sa_miter* M = X->m + h.m;
+		unsigned int nhit = X->nhit, nm = X->nm, ne = X->ne, node, all[8], nall = 1;
+		if (M->t1 >= 0)
+			continue;
+		if (h.e == SK_NONE)
+		{
+			node = sa_node(X, NULL, h.p, h.t);
+			sa_end(X, h.m, h.p, h.t, node);
+			if (r->st == QAWS_STATUS_OK)
+				k = sa_opened(X, h.p, h.t, M->a, M->b, SK_PI - r->s->sigma, node), M->next = k;
+			if (r->st == QAWS_STATUS_OK)
+				X->e[M->a].next = X->e[M->b].prev = M->next;
+		}
+		else
+		{
+			sa_elem const* E = X->e + h.e;
+			double u = sa_foot(E, h.p[0], h.p[1]), len = E->line ? E->len : fabs(E->sweep) * (E->vertex ? 1 : E->r), slack = tol / (len > 0 ? len : 1);
+			if (u > 1 + slack || u < -slack)
+			{
+				/* past the edge: as far as the corner's path there is by now */
+				unsigned int end, on = 0;
+				for (end = 0; end < 2 && !on; end++)
+				{
+					double q[2];
+					k = end ? E->post : E->pre;
+					if (k == SK_NONE)
+						continue;
+					u = sa_past(E, h.p, (int)end);
+					if (X->m[k].t1 < 0)
+						sk_pos(r, r->c + X->m[k].corner, h.t, q);
+					if (end ? u > 1 && u <= (X->m[k].t1 < 0 ? sa_past(E, q, 1) : X->m[k].ua) + slack
+						: u < 0 && u >= (X->m[k].t1 < 0 ? sa_past(E, q, 0) : X->m[k].ub) - slack)
+						on = 1;
+				}
+				if (!on)
+					continue;
+			}
+			else
+				u = u < 0 ? 0 : (u > 1 ? 1 : u);
+			for (k = 0; k < X->nm; k++)
+			{
+				double q[2];
+				if (k == h.m || X->m[k].t1 >= 0 || X->m[k].t0 >= h.t - tol)
+					continue;
+				sk_pos(r, r->c + X->m[k].corner, h.t, q);
+				if (hypot(q[0] - h.p[0], q[1] - h.p[1]) > 10 * tol)
+					continue;
+				/* shortcut: up to 8 paths at a point, more are left to the events */
+				if (nall < 8)
+					all[nall] = k;
+				nall++;
+			}
+			all[0] = h.m;
+			if (nall > 8 || !sa_all_close(X, all, nall, h.p))
+			{
+				r->st = QAWS_STATUS_NUMERICAL_FAILURE;
+				return;
+			}
+			node = sa_node(X, NULL, h.p, h.t);
+			sa_end(X, h.m, h.p, h.t, node);
+			if (nall == 1)
+				M->hit = h.e, M->hu = u;
+			else
+			{
+				for (k = 1; k < nall; k++)
+					sa_end(X, all[k], h.p, h.t, node), X->m[all[k]].joins = k > 1;
+				M->met = all[1], X->m[all[1]].met = h.m;
+				if (r->st == QAWS_STATUS_OK && nall == 2 && !sa_front(X, h.m, all[1], h.p, h.t))
+				{
+					sa_after(X, h.m, h.p, h.t);
+					if (r->st == QAWS_STATUS_OK)
+						sa_after(X, all[1], h.p, h.t);
+				}
+			}
+		}
+		/* the new paths, and the new circles against the others */
+		for (k = nm; k < X->nm && r->st == QAWS_STATUS_OK; k++)
+			sa_follow(X, k);
+		r->now = h.t;
+		for (e = ne; e < X->ne && r->st == QAWS_STATUS_OK; e++)
+			for (k = 0; k < nm && r->st == QAWS_STATUS_OK; k++)
+				if (X->m[k].t1 < 0)
+				{
+					double bound = 1e300;
+					sa_passes(X, k, e, &bound);
+				}
+		if (X->nhit > nhit)
+			qsort(X->hit + i + 1, X->nhit - i - 1, sizeof(sa_hit), sa_cmp_hit);
+	}
+	for (k = 0; k < X->nm; k++)
+		if (X->m[k].t1 < 0 && r->st == QAWS_STATUS_OK)
+			r->st = QAWS_STATUS_NUMERICAL_FAILURE;
+	if (r->st != QAWS_STATUS_OK)
+		return;
+	/* the edges reach on as far as their paths; every place is along them from now on */
+	for (e = 0; e < X->ne; e++)
+	{
+		sa_elem* E = X->e + e;
+		sa_elem old = *E;
+		double lo = old.pre == SK_NONE ? 0 : X->m[old.pre].ub, hi = old.post == SK_NONE ? 1 : X->m[old.post].ua, w = hi - lo;
+		if (old.pre == SK_NONE && old.post == SK_NONE)
+			continue;
+		if (!old.line && w * fabs(old.sweep) > 2 * SK_PI)
+		{
+			r->st = QAWS_STATUS_NUMERICAL_FAILURE;
+			return;
+		}
+		sa_cut(E, r->sup + old.sup, old.u0 + lo * (old.u1 - old.u0), old.u0 + hi * (old.u1 - old.u0));
+		E->smooth = old.smooth, E->sup = old.sup, E->prev = old.prev, E->next = old.next, E->part = old.part, E->pre = old.pre, E->post = old.post;
+		E->c0 = (0 - lo) / w, E->c1 = (1 - lo) / w;
+		for (k = 0; k < X->nm; k++)
+		{
+			sa_miter* M = X->m + k;
+			if (M->a == e)
+				M->ua0 = (M->ua0 - lo) / w, M->ua = (M->ua - lo) / w;
+			if (M->b == e)
+				M->ub0 = (M->ub0 - lo) / w, M->ub = (M->ub - lo) / w;
+			if (M->hit == e)
+				M->hu = (M->hu - lo) / w;
+		}
+	}
+}
+
+/* what follows path m at the head of the pieces p (n, room for one more), after the one that ends where it met another */
+static unsigned int sa_seat(sa_ctx* X, unsigned int m, sa_piece* p, unsigned int n)
+{
+	sa_miter const* M = X->m + m;
+	unsigned int e = p[0].e, i;
+	if (M->after == SA_CLOSED)
+	{
+		p[0].gate = M->node;
+		return n;
+	}
+	p[0].gate = SK_NONE, X->start[e] = M->node, X->mit[e] = M->after == SA_MITER ? M->next : SK_NONE;
+	if (M->after != SA_ROUND)
+		return n;
+	for (i = n; i > 0; i--)
+		p[i] = p[i - 1];
+	p[0].e = M->next, p[0].a = 0, p[0].b = 1, p[0].gate = SK_NONE;
+	return n + 1;
+}
+
+/* the piece of a cell where its joint before element e waits, or that holds place u of it (u < 0: the joint); SK_NONE */
+static unsigned int sa_find(sa_cell const* C, unsigned int e, double u)
+{
+	unsigned int i, best = SK_NONE;
+	double off = 1e-9;
+	for (i = 0; i < C->n; i++)
+	{
+		sa_piece const* q = C->p + i;
+		double d;
+		if (q->e != e || (u < 0 && q->gate != SK_NONE))
+			continue;
+		d = u < 0 ? 0 : fmax(q->a - u, u - q->b);
+		if (d < off)
+			off = d, best = i;
+	}
+	return best;
+}
+
+/* a place of a cell's loop moved to the start of the next piece, or of its own, when it is a joint but for rounding */
+static void sa_snap(sa_ctx const* X, sa_cell const* C, unsigned int* i, double* u)
+{
+	sa_elem const* E = X->e + C->p[*i].e;
+	double len = E->line ? E->len : fabs(E->sweep) * (E->vertex ? 1 : E->r), tol = 1e-7 * (E->vertex ? 1 : X->ext);
+	if ((1 - *u) * len <= tol && C->p[(*i + 1) % C->n].gate == SK_NONE && X->mit[C->p[(*i + 1) % C->n].e] == SK_NONE)
+		*i = (*i + 1) % C->n, *u = 0;
+	else if (*u * len <= tol && C->p[*i].gate == SK_NONE && X->mit[C->p[*i].e] == SK_NONE)
+		*u = 0;
+}
+
+/* the waiting joint at piece i of a cell is a reflex corner: its path, and the cell cut (or joined to the cell O) at
+   its end. 0: its end is not there. */
+static int sa_corner(sa_ctx* X, sa_cell const* C, unsigned int i, sa_cell const* O)
+{
+	unsigned int m = X->mit[C->p[i].e], n = C->n, j, k, a, b;
+	sa_miter const M = X->m[m];
+	sa_cell const* D = O ? O : C;
+	sa_piece* p;
+	if (M.joins)
+	{
+		/* to the disc where the others met, once it is there */
+		for (j = 0; j < D->n && D->p[j].gate != M.node; j++)
+			;
+		if (O || j == D->n)
+			return 0;
+		sa_joint(X, M.b, M.node);
+		X->mit[M.b] = SK_NONE;
+		for (k = 0; k < 2; k++)
+		{
+			unsigned int f = k ? j : i, len = ((k ? i : j) + n - f) % n, z;
+			p = sa_cell_new(X, len);
+			if (!p)
+				return 1;
+			for (z = 0; z < len; z++)
+				p[z] = C->p[(f + z) % n];
+			p[0].gate = M.node;
+		}
+		return 1;
+	}
+	if (M.hit == SK_NONE && M.met == SK_NONE)
+	{
+		/* a circle opened there, between its two edges */
+		if (O)
+			return 0;
+		p = sa_cell_new(X, n + 1);
+		if (!p)
+			return 1;
+		sa_joint(X, C->p[i].e, M.node);
+		for (k = 0; k < n; k++)
+			p[k + 1] = C->p[(i + k) % n];
+		p[0].e = M.next, p[0].a = 0, p[0].b = 1, p[0].gate = SK_NONE;
+		X->start[M.b] = M.node, X->mit[M.b] = SK_NONE;
+		return 1;
+	}
+	j = M.met != SK_NONE ? sa_find(D, X->m[M.met].b, -1) : sa_find(D, M.hit, M.hu);
+	if (j == SK_NONE || (M.met != SK_NONE && X->mit[D->p[j].e] != M.met))
+		return 0;
+	sa_joint(X, M.b, M.node);
+	X->mit[M.b] = SK_NONE;
+	if (M.met != SK_NONE)
+		sa_joint(X, X->m[M.met].b, M.node), X->mit[X->m[M.met].b] = SK_NONE;
+	if (O)
+	{
+		p = sa_cell_new(X, n + O->n + 3);
+		if (!p)
+			return 1;
+		for (k = 0; k < n; k++)
+			p[k] = C->p[(i + k) % n];
+		p[0].gate = M.node;
+		a = M.met != SK_NONE ? sa_seat(X, M.met, p, n) : n;
+		for (k = 0; k < O->n; k++)
+			p[a + k] = O->p[(j + k) % O->n];
+		p[a].gate = M.node;
+		if (M.met != SK_NONE)
+			b = sa_seat(X, m, p + a, O->n);
+		else
+			p[a].a = M.hu, p[a + O->n] = O->p[j], p[a + O->n].b = M.hu, b = O->n + 1;
+		if (M.met == SK_NONE && O->n == 1)
+			p[a + 1].gate = O->p[j].gate;
+		X->cell[X->nc - 1].n = a + b;
+		return 1;
+	}
+	if (M.met == SK_NONE)
+	{
+		double u = M.hu < C->p[j].a ? C->p[j].a : (M.hu > C->p[j].b ? C->p[j].b : M.hu), c[2];
+		unsigned int f = C->p[j].e, last;
+		int joint, head = 0, tail = 0;
+		sa_snap(X, C, &j, &u);
+		last = (j + n - 1) % n;
+		joint = u == 0 && C->p[j].gate == SK_NONE && j != i;
+		c[0] = X->at[3 * (size_t)M.node], c[1] = X->at[3 * (size_t)M.node + 1];
+		/* at the end of an edge on one line or circle with one of the path's: the two go on as one front */
+		if (!X->e[f].vertex && !X->e[C->p[j].e].vertex)
+			head = fabs(sa_turn(X, f, M.b, c)) <= 1e-7, tail = joint && fabs(sa_turn(X, M.a, C->p[j].e, c)) <= 1e-7;
+		if (joint)
+			sa_joint(X, C->p[j].e, M.node), sa_part(X, C, i, C->p[i].a, last, C->p[last].b, M.node);
+		else
+			sa_part(X, C, i, C->p[i].a, j, u, M.node);
+		if (head && X->r.st == QAWS_STATUS_OK)
+			X->cell[X->nc - 1].p[0].gate = SK_NONE, X->start[M.b] = M.node, X->e[M.b].prev = joint ? C->p[last].e : f;
+		sa_part(X, C, j, u, (i + n - 1) % n, C->p[(i + n - 1) % n].b, M.node);
+		if (tail && X->r.st == QAWS_STATUS_OK)
+			X->cell[X->nc - 1].p[0].gate = SK_NONE, X->start[C->p[j].e] = M.node, X->e[C->p[j].e].prev = M.a;
+		return 1;
+	}
+	for (k = 0; k < 2; k++)
+	{
+		/* from one joint to the other */
+		unsigned int f = k ? j : i, g = k ? i : j, len = (g + n - f) % n, z;
+		p = sa_cell_new(X, len + 1);
+		if (!p)
+			return 1;
+		for (z = 0; z < len; z++)
+			p[z] = C->p[(f + z) % n];
+		X->cell[X->nc - 1].n = sa_seat(X, k ? m : M.met, p, len);
+	}
+	return 1;
+}
+
+/* The corners' paths, before any other disc: first those that something follows (the circles they open, and where some in
+   one cell meet), then, with the holes open, the rest. */
+static void sa_first(sa_ctx* X, int rest)
+{
+	unsigned int c, i, late = 0;
+	for (c = 0; X->nm && X->r.st == QAWS_STATUS_OK;)
+	{
+		sa_cell C;
+		int done = 0;
+		if (c == X->nc)
+		{
+			if (late++ || !rest)
+				return;
+			c = 0;
+			continue;
+		}
+		C = X->cell[c];
+		for (i = 0; i < C.n && !done; i++)
+		{
+			sa_miter const* M = C.p[i].gate == SK_NONE && X->mit[C.p[i].e] != SK_NONE ? X->m + X->mit[C.p[i].e] : NULL;
+			done = M && (late || M->hit == SK_NONE) && sa_corner(X, &C, i, NULL);
+		}
+		if (!done)
+			c++;
+		else if (X->r.st == QAWS_STATUS_OK)
+			qaws_internal_free(C.p), X->cell[c] = X->cell[--X->nc], c = late = 0;
+	}
+}
+
 /* one cell */
 static void sa_step(sa_ctx* X, sa_cell const* C)
 {
@@ -3394,6 +4096,12 @@ static void sa_step(sa_ctx* X, sa_cell const* C)
 	for (i = 0, open = (open + 1) / 2; open; i++)
 		if (C->p[i].gate == SK_NONE)
 			at = i, open--;
+	if (X->mit[C->p[at].e] != SK_NONE)
+	{
+		if (!sa_corner(X, C, at, NULL))
+			X->r.st = QAWS_STATUS_NUMERICAL_FAILURE;
+		return;
+	}
 	sa_probe(X, C, C->p[at].e, 0, &d);
 	if (d.self != SK_NONE)
 	{
@@ -3423,17 +4131,6 @@ static void sa_step(sa_ctx* X, sa_cell const* C)
 	sa_part(X, C, d.piece, d.u, (at + n - 1) % n, C->p[(at + n - 1) % n].b, node);
 }
 
-/* a place of a cell's loop moved to the start of the next piece, or of its own, when it is a joint but for rounding */
-static void sa_snap(sa_ctx const* X, sa_cell const* C, unsigned int* i, double* u)
-{
-	sa_elem const* E = X->e + C->p[*i].e;
-	double len = E->line ? E->len : fabs(E->sweep) * (E->vertex ? 1 : E->r), tol = 1e-7 * (E->vertex ? 1 : X->ext);
-	if ((1 - *u) * len <= tol && C->p[(*i + 1) % C->n].gate == SK_NONE)
-		*i = (*i + 1) % C->n, *u = 0;
-	else if (*u * len <= tol && C->p[*i].gate == SK_NONE)
-		*u = 0;
-}
-
 /* the loop C from place u of piece i all the way round, behind disc d; the pieces written */
 static unsigned int sa_round(sa_ctx* X, sa_cell const* C, unsigned int i, double u, unsigned int d, sa_piece* p)
 {
@@ -3460,12 +4157,25 @@ static void sa_open_hole(sa_ctx* X, unsigned int h)
 	unsigned int i, j, k, c, b = 0, node, n = 0;
 	sa_disc d;
 	sa_piece* p;
+	/* at a reflex corner's path to another loop, when there is one: first to one of its corners' */
+	for (j = 0; j < 2; j++)
+	for (i = 0; i < H.n; i++)
+		if (H.p[i].gate == SK_NONE && X->mit[H.p[i].e] != SK_NONE && (X->m[X->mit[H.p[i].e]].met == SK_NONE) == (j == 1))
+			for (c = 0; c < X->nc; c++)
+			{
+				O = X->cell[c];
+				if (c == h || !O.n || !sa_corner(X, &H, i, &O))
+					continue;
+				qaws_internal_free(H.p), X->cell[h].p = NULL, X->cell[h].n = 0;
+				qaws_internal_free(O.p), X->cell[c].p = NULL, X->cell[c].n = 0;
+				return;
+			}
 	for (i = 0; i < H.n; i++)
 	{
 		sa_elem const* E = X->e + H.p[i].e;
 		double x[2], m[2], t[2], a, v = 0;
 		/* at an edge's start, or where the normal points right */
-		for (j = E->vertex ? 1 : 0; j < (E->line ? 1u : 2u); j++)
+		for (j = E->vertex || E->pre != SK_NONE ? 1 : 0; j < (E->line ? 1u : 2u); j++)
 		{
 			if (j)
 			{
@@ -3610,20 +4320,10 @@ static int sa_cmp_place(void const* p, void const* q)
 static double sa_place(sa_elem const* e, double x, double y, double* u)
 {
 	double p[2], n[2], t[2];
-	x -= e->p[0], y -= e->p[1];
-	if (e->line)
-		*u = e->len > 0 ? (x * e->t[0] + y * e->t[1]) / e->len : 0;
-	else
-	{
-		double d[2], a;
-		d[0] = -e->s * e->n[0], d[1] = -e->s * e->n[1];
-		a = atan2(d[0] * y - d[1] * x, e->r + d[0] * x + d[1] * y);
-		a += 2 * SK_PI * floor((0.5 * e->sweep - a) / (2 * SK_PI) + 0.5);
-		*u = e->sweep != 0 ? a / e->sweep : 0;
-	}
+	*u = sa_foot(e, x, y);
 	*u = *u < 0 ? 0 : (*u > 1 ? 1 : *u);
 	sa_at(e, *u, p, n, t);
-	return hypot(p[0] - e->p[0] - x, p[1] - e->p[1] - y);
+	return hypot(p[0] - x, p[1] - y);
 }
 
 /* The supports in parts, linked round the region (seg, count n). Where loops touch at a point, or a corner touches an
@@ -3815,8 +4515,9 @@ static qaws_status sa_verify(sa_ctx const* X, unsigned int first)
 	return st;
 }
 
-/* the medial axis of the supports; NUMERICAL_FAILURE: the discs do not add up (the skeleton to be reset by the caller) */
-static qaws_status sk_medial_axis(qaws_skeleton* s, qaws_pg* pg)
+/* the medial axis of the supports, with the corners up to sigma kept (but for those of fitted curves that turn back less
+   than kink); NUMERICAL_FAILURE: the discs do not add up (the skeleton to be reset by the caller) */
+static qaws_status sk_medial_axis(qaws_skeleton* s, double kink, qaws_pg* pg)
 {
 	sa_ctx X;
 	sk_sup* sup = (sk_sup*)qaws_internal_malloc(qaws_internal_mul2(sizeof(sk_sup), (size_t)s->ninput + 1));
@@ -3825,7 +4526,8 @@ static qaws_status sk_medial_axis(qaws_skeleton* s, qaws_pg* pg)
 	sa_seg* seg = NULL;
 	qaws_status st;
 	memset(&X, 0, sizeof X);
-	X.r.s = s, X.r.record = 1, X.r.st = QAWS_STATUS_ALLOCATION_FAILURE, X.ext = s->ext;
+	X.r.s = s, X.r.record = 1, X.r.st = QAWS_STATUS_ALLOCATION_FAILURE, X.ext = s->ext, X.r.stop = 1e300, X.kink = kink;
+	sk_tolerances(&X.r);
 	if (sup && sk_grow((void**)&X.at, &X.capat, (size_t)nodes0 + 1, 3 * sizeof(double)))
 	{
 		memcpy(sup, s->sup, sizeof(sk_sup) * s->ninput);
@@ -3842,32 +4544,34 @@ static qaws_status sk_medial_axis(qaws_skeleton* s, qaws_pg* pg)
 	}
 	if (X.r.st == QAWS_STATUS_OK)
 	{
-		/* room for a vertex behind every part */
+		/* room for a vertex behind every part, and the circles corners open on their way */
 		sk_sup* more = (sk_sup*)qaws_internal_realloc(sup, qaws_internal_mul2(sizeof(sk_sup), (size_t)s->ninput + nseg + 1));
 		if (more)
 			sup = more;
 		hole = (unsigned int*)qaws_internal_malloc(qaws_internal_mul2(sizeof(unsigned int), (size_t)nseg + 1));
-		X.start = (unsigned int*)qaws_internal_malloc(qaws_internal_mul2(sizeof(unsigned int), 2 * (size_t)nseg + 1));
-		X.e = (sa_elem*)qaws_internal_zalloc(2 * (size_t)nseg + 1, sizeof(sa_elem));
-		if (!more || !hole || !X.start || !X.e)
+		X.cape = 4 * nseg + 16;
+		X.start = (unsigned int*)qaws_internal_malloc(qaws_internal_mul2(sizeof(unsigned int), X.cape));
+		X.mit = (unsigned int*)qaws_internal_malloc(qaws_internal_mul2(sizeof(unsigned int), X.cape));
+		X.e = (sa_elem*)qaws_internal_zalloc(X.cape, sizeof(sa_elem));
+		if (!more || !hole || !X.start || !X.mit || !X.e)
 			X.r.st = QAWS_STATUS_ALLOCATION_FAILURE;
 	}
 	X.r.sup = sup;
 	for (l = 0; l < nseg && X.r.st == QAWS_STATUS_OK; l++)
 	{
 		unsigned int first = X.ne;
-		double area = 0, o[2];
 		sa_piece* p;
+		double area = 0, o[2];
 		if (seg[l].nx == SK_NONE)
 			continue;                   /* (its loop done) */
 		for (i = l; seg[i].nx != SK_NONE;)
 		{
 			sa_seg const *g = seg + i, *h = seg + g->nx;
 			sa_elem *E = X.e + X.ne, B;
-			double q[2], n[2], t[2], turn, z[2], y[2];
+			double q[2], n[2], t[2], turn, z[2], y[2], flat;
 			sa_cut(E, sup + g->sup, g->u0, g->u1);
 			sa_cut(&B, sup + h->sup, h->u0, h->u1);
-			E->sup = g->sup, E->part = g->part, X.start[X.ne] = g->node;
+			E->sup = g->sup, E->part = g->part, X.start[X.ne] = g->node, X.mit[X.ne] = SK_NONE;
 			X.ne++;
 			if (i == l)
 				o[0] = E->p[0], o[1] = E->p[1];
@@ -3877,14 +4581,19 @@ static qaws_status sk_medial_axis(qaws_skeleton* s, qaws_pg* pg)
 			/* the vertex after it: reflex ones are elements */
 			sa_at(E, 1, q, n, t);
 			turn = atan2(t[0] * B.t[1] - t[1] * B.t[0], t[0] * B.t[0] + t[1] * B.t[1]);
-			if (fabs(turn) > SK_PI - 1e-9)
+			/* a joint of fitted curves that turns by d: a disc misses a side by up to about d of its radius when it is
+			   smooth, and is good to 1e-16 / d^2 when it is a corner. As near a full turn back it is a cusp. */
+			flat = sup[g->sup].input == 2 || sup[h->sup].input == 2 ? 1e-5 : 1e-7;
+			if (fabs(turn) > SK_PI - (flat > 1e-7 ? flat : 1e-9))
 			{
 				/* a cusp: into the region or out of it, by which way its sides part */
 				double le = E->line ? E->len : E->r * fabs(E->sweep), lb = B.line ? B.len : B.r * fabs(B.sweep), d = 1e-3 * fmin(le, lb);
 				sa_at(E, 1 - d / le, y, z, z), sa_at(&B, d / lb, q, z, z);
 				turn = (q[0] - B.p[0]) * (y[1] - B.p[1]) - (q[1] - B.p[1]) * (y[0] - B.p[0]) >= 0 ? SK_PI : -SK_PI;
 			}
-			if (turn < -1e-7)
+			if (turn < -flat && SK_PI - turn < s->sigma - 1e-9 && !(-turn <= kink && (sup[g->sup].input == 2 || sup[h->sup].input == 2)))
+				E->next = SK_NONE - 1;      /* (a reflex vertex that stays a corner: its path below) */
+			else if (turn < -flat)
 			{
 				sa_elem* V = X.e + X.ne;
 				sk_sup* w = sup + nsup;
@@ -3892,9 +4601,9 @@ static qaws_status sk_medial_axis(qaws_skeleton* s, qaws_pg* pg)
 				w->kind = SK_CIRCLE, w->m[0] = w->start[0] = B.p[0], w->m[1] = w->start[1] = B.p[1], w->s = -1, w->w = 1, w->na = w->nb = h->node;
 				w->path = w->curve = w->span = SK_NONE, w->a0 = atan2(n[1], n[0]), w->sweep = turn;
 				sa_support(V, w);
-				V->sup = nsup++, X.start[X.ne++] = h->node;
+				V->sup = nsup++, X.mit[X.ne] = SK_NONE, X.start[X.ne++] = h->node;
 			}
-			else if (turn > 1e-7)
+			else if (turn > flat)
 				E->next = SK_NONE;          /* (a convex vertex: marked for its gate below) */
 			else
 				E->smooth = 1;
@@ -3913,8 +4622,18 @@ static qaws_status sk_medial_axis(qaws_skeleton* s, qaws_pg* pg)
 			X.e[i].prev = j;
 		}
 		for (i = first; i < X.ne; i++)
-			X.e[i].next = i + 1 < X.ne ? i + 1 : first;
+		{
+			j = i + 1 < X.ne ? i + 1 : first;
+			if (X.e[i].next == SK_NONE - 1)
+				X.mit[j] = sa_path(&X, i, j, X.e[j].p, 0, X.start[j]);
+			X.e[i].next = j;
+		}
 	}
+	X.r.sup = sup, X.r.nsup = nsup, X.r.capsup = s->ninput + nseg + 1;
+	if (X.nm && X.r.st == QAWS_STATUS_OK)
+		sa_paths(&X);
+	sup = X.r.sup, nsup = X.r.nsup;
+	sa_first(&X, 0);
 	for (l = 0; l < holes && X.r.st == QAWS_STATUS_OK; l++)
 	{
 		/* the cell its first element is in by now */
@@ -3928,7 +4647,10 @@ static qaws_status sk_medial_axis(qaws_skeleton* s, qaws_pg* pg)
 		}
 		if (j < X.nc)
 			sa_open_hole(&X, j);
+		sa_first(&X, 0);
 	}
+	if (X.r.st == QAWS_STATUS_OK)
+		sa_first(&X, 1);
 	while (X.nc && X.r.st == QAWS_STATUS_OK)
 	{
 		sa_cell C = X.cell[--X.nc];
@@ -3958,6 +4680,7 @@ static qaws_status sk_medial_axis(qaws_skeleton* s, qaws_pg* pg)
 	while (X.nc)
 		qaws_internal_free(X.cell[--X.nc].p);
 	qaws_internal_free(sup), qaws_internal_free(seg), qaws_internal_free(X.start), qaws_internal_free(hole), qaws_internal_free(X.e), qaws_internal_free(X.at), qaws_internal_free(X.cell), qaws_internal_free(X.rec);
+	qaws_internal_free(X.mit), qaws_internal_free(X.m), qaws_internal_free(X.hit), qaws_internal_free(X.r.c), qaws_internal_free(X.r.refs), qaws_internal_free(X.r.tag), qaws_internal_free(X.r.coll);
 	return st;
 }
 
@@ -4563,6 +5286,8 @@ static qaws_status sk_create(qaws_skeleton** out, qaws_skeleton_desc const* desc
 	s->sigma = desc->splice_angle != 0 ? (double)desc->splice_angle : 2 * SK_PI;
 	if (fabs(s->sigma - SK_PI) < 1e-6)
 		s->sigma = SK_PI;       /* (a float pi is over it) */
+	if (s->sigma > 2 * SK_PI - 1e-6)
+		s->sigma = 2 * SK_PI;   /* (as a float 2 pi is: no cusp would reach it) */
 	np = qaws_clip_result_get_path_count(region);
 	{
 		/* the free-form curves' fit tolerance, of the region's extent */
@@ -4870,16 +5595,16 @@ static qaws_status sk_create(qaws_skeleton** out, qaws_skeleton_desc const* desc
 			attempts = 0, st = QAWS_STATUS_ALLOCATION_FAILURE;
 		else
 			memcpy(inputs, s->sup, sizeof(sk_sup) * s->ninput);
-		discs = s->sigma <= SK_PI + 1e-9;
+		discs = 1;
 		for (pi = 0; pi < s->ninput; pi++)
 			discs = discs && s->sup[pi].w == 1;
-		if (discs && attempts)
+		if (discs && attempts && (fitted || s->sigma <= SK_PI + 1e-9))
 		{
 			qaws_skeleton* again = NULL;
 			if (qaws_pg_iteration(&pg, 0, attempts) || qaws_pg_stage(&pg, 1, 0))
 				st = QAWS_STATUS_CANCELLED;
 			else
-				st = sk_medial_axis(s, &pg);
+				st = sk_medial_axis(s, s->sigma <= SK_PI + 1e-9 ? 0 : sqrt(16 * fit_tol / s->ext), &pg);
 			if (st == QAWS_STATUS_NUMERICAL_FAILURE && fitted && finer < 3)
 			{
 				/* a part thinner than the fit's tolerance: its sides, fitted each on its own, may cross */
@@ -4953,6 +5678,14 @@ static qaws_status sk_create(qaws_skeleton** out, qaws_skeleton_desc const* desc
 				st = sk_faces(s);
 			if (st != QAWS_STATUS_NUMERICAL_FAILURE)
 				break;
+		}
+		if (st == QAWS_STATUS_NUMERICAL_FAILURE && discs && !fitted && s->sigma > SK_PI + 1e-9)
+		{
+			/* lines and arcs whose events do not come out in order: by discs, past the few reflex corners' own */
+			memcpy(s->sup, inputs, sizeof(sk_sup) * s->ninput);
+			s->nsup = s->ninput, s->tol = tol0, s->nnodes = nodes0, s->narcs = 0, s->tmax = 0;
+			qaws_internal_free(s->face_first), s->face_first = NULL, qaws_internal_free(s->face_nodes), s->face_nodes = NULL;
+			st = qaws_pg_stage(&pg, 1, 0) ? QAWS_STATUS_CANCELLED : sk_medial_axis(s, 0, &pg);
 		}
 		qaws_internal_free(inputs);
 	}
@@ -5254,12 +5987,12 @@ static qaws_status sa_offset(qaws_skeleton const* s, double T, qaws_curve*** out
 			if (E.vertex)
 			{
 				/* (by the direction: all of it is one point) */
-				double x = p[0] - E.p[0], y = p[1] - E.p[1], d = atan2(E.n[0] * y - E.n[1] * x, E.n[0] * x + E.n[1] * y);
+				double x = p[0] - s->sup[at[n].f].m[0], y = p[1] - s->sup[at[n].f].m[1], d = atan2(E.n[0] * y - E.n[1] * x, E.n[0] * x + E.n[1] * y);
 				d += 2 * SK_PI * floor((0.5 * E.sweep - d) / (2 * SK_PI) + 0.5);
 				at[n].w = d / E.sweep;
 			}
 			else
-				sa_place(&E, p[0], p[1], &at[n].w);
+				at[n].w = sa_foot(&E, p[0], p[1]);
 			/* (a joint: the end of the one, the start of the other, the same point on a full circle) */
 			if (a->smooth && a->face_a == a->face_b)
 				at[n].w = k ? 0 : 1;

@@ -939,7 +939,7 @@ static void skt_check_freeform(char const* name, qaws_curve* const* cs, unsigned
 	qaws_skeleton* s = NULL;
 	qaws_status st;
 	unsigned int i, k, missing = 0;
-	double area = 0, size, worst_dist = 0, worst_axis = 0, faces = 0, fit;
+	double area = 0, size, worst_dist = 0, worst_axis = 0, faces = 0, fit, widest = 0;
 	char msg[400];
 	{
 		qaws_clip_result* u = NULL;
@@ -973,6 +973,12 @@ static void skt_check_freeform(char const* name, qaws_curve* const* cs, unsigned
 			qaws_skeleton_evaluate_arc(&q, &t, s, i, (qaws_scalar)(k / 8.0));
 			e1 = fabs(skt_face_resid(&fa, q.x, q.y, t));
 			e2 = fabs(skt_face_resid(&fb, q.x, q.y, t));
+			/* (a face's centre and radius are floats in a float build: a flat arc's hold its circle to the radius's rounding) */
+			if (SKT_F32)
+			{
+				if (fa.circle) { e1 -= 2e-7 * ((double)fa.radius + hypot(fa.center.x, fa.center.y)); if ((double)fa.radius > widest) widest = fa.radius; }
+				if (fb.circle) { e2 -= 2e-7 * ((double)fb.radius + hypot(fb.center.x, fb.center.y)); if ((double)fb.radius > widest) widest = fb.radius; }
+			}
 			if (e1 > worst_dist) worst_dist = e1;
 			if (e2 > worst_dist) worst_dist = e2;
 			if (sigma == SKT_PI && !a.smooth)
@@ -989,7 +995,7 @@ static void skt_check_freeform(char const* name, qaws_curve* const* cs, unsigned
 		worst_dist, worst_axis, faces, area, missing);
 	TEST_ASSERT(worst_dist <= (SKT_F32 ? 1e-4 : 1e-8) * size && worst_axis <= 2 * fit && missing == 0 &&
 		fabs(faces - area) <= 1e-3 * area, msg);
-	if (g_verbose_skt) printf("    %s\n", msg);
+	if (g_verbose_skt) printf("    %s, widest %.3g\n", msg, widest);
 	qaws_skeleton_destroy(s);
 }
 
@@ -1126,6 +1132,130 @@ static void test_axis_hard(void)
 		nc = 0;
 		skt_outline(cs, cv, &nc, &p[0], o, "1010111", 7, 0.01);
 		skt_check_freeform("a cusp that crosses itself", cs, nc, p, 1, SKT_PI);
+		for (i = 0; i < nc; i++) qaws_curve_destroy(cs[i]);
+	}
+}
+
+/* the straight skeleton of curved outlines whose corners' paths meet, end on each other or open circles */
+static void test_miter_hard(void)
+{
+	static double const plus[26] = { 0, 1, 1, 1, 1, 0, 2, 0, 2, 1, 3, 1, 3, 2, 2, 2, 2, 3, 1.5, 3.2, 1, 3, 1, 2, 0, 2 };
+	static double const tee[18] = { 0, 0, 4, 0, 4, 1, 2.5, 1, 2.5, 4, 2, 4.3, 1.5, 4, 1.5, 1, 0, 1 };
+	static double const bend[14] = { 0, 0, 3, 0, 3.3, 0.5, 3, 1, 1, 1, 1, 3, 0, 3 };
+	static double const notch[18] = { 0, 0, 5, 0, 5.4, 1.5, 5, 3, 3, 3, 2.8, 1.2, 2.2, 1.2, 2, 3, 0, 3 };
+	static double const wedge[14] = { 0, 0, 6, 0, 6.5, 2, 6, 4, 3.05, 4, 3, 1, 2.95, 4 };
+	static double const outer[16] = { 0, 0, 3, -0.6, 6, 0, 6.6, 2, 6, 4, 3, 4.6, 0, 4, -0.6, 2 }, hole[8] = { 2, 1.5, 2, 2.5, 4, 2.5, 4, 1.5 };
+	static struct { char const* name; double const* xy; char const* on; unsigned int n; } const shapes[] = {
+		{ "a plus of equal strokes, one end round", plus, "1111111110111", 13 },
+		{ "a T of even strokes, a round foot", tee, "111110111", 9 },
+		{ "a bent even stroke, one end round", bend, "1101111", 7 },
+		{ "two reflex corners in a notch", notch, "110111111", 9 },
+		{ "a slit that opens no circle", wedge, "1101111", 7 } };
+	qaws_curve* cs[32];
+	qaws_curve const* cv[32];
+	qaws_path_2d p[2];
+	unsigned int nc, i, k;
+	for (k = 0; k < sizeof(shapes) / sizeof(shapes[0]); k++)
+	{
+		double xy[32];
+		/* (as drawn, then turned: no side along an axis) */
+		unsigned int turn;
+		for (turn = 0; turn < 2; turn++)
+		{
+			double c = cos(0.37 * turn), sn = sin(0.37 * turn);
+			for (i = 0; i < shapes[k].n; i++)
+				xy[2 * i] = c * shapes[k].xy[2 * i] - sn * shapes[k].xy[2 * i + 1], xy[2 * i + 1] = sn * shapes[k].xy[2 * i] + c * shapes[k].xy[2 * i + 1];
+			nc = 0;
+			skt_outline(cs, cv, &nc, &p[0], xy, shapes[k].on, shapes[k].n, 0.25);
+			skt_check_freeform(shapes[k].name, cs, nc, p, 1, 2 * SKT_PI);
+			for (i = 0; i < nc; i++) qaws_curve_destroy(cs[i]);
+		}
+	}
+	/* a hole's four corners run out to a round boundary */
+	nc = 0;
+	skt_outline(cs, cv, &nc, &p[0], outer, "10101010", 8, 0.25);
+	skt_outline(cs, cv, &nc, &p[1], hole, "1111", 4, 0.25);
+	skt_check_freeform("a square hole in a round shape", cs, nc, p, 2, 2 * SKT_PI);
+	for (i = 0; i < nc; i++) qaws_curve_destroy(cs[i]);
+	/* rings of quadratics as wide all round with bars as wide across them, like letters: many reflex corners, and fronts
+	   that close everywhere at nearly one time */
+	{
+		static struct { char const* name; double x0, y0, x1, y1, w; } const bars[] = {
+			{ "a ring and a stem", -0.85, -1, -0.85, 2.2, 0.3 }, { "a ring and a low stem", 0.85, -2.2, 0.85, 1, 0.3 },
+			{ "a ring and a tail", 0.2, -0.3, 1.1, -1.2, 0.3 }, { "a ring and a crossbar", -0.8, 0.05, 0.8, 0.05, 0.3 },
+			{ "a ring struck through", -1.2, -1.1, 1.2, 1.1, 0.3 }, { "a ring and a thin stem", -0.9, -1.4, -0.9, 1.9, 0.12 } };
+		for (k = 0; k < sizeof(bars) / sizeof(bars[0]); k++)
+		{
+			double o[32], h[32], b[8], dx = bars[k].x1 - bars[k].x0, dy = bars[k].y1 - bars[k].y0, l = hypot(dx, dy) * 2 / bars[k].w;
+			qaws_path_2d q[3];
+			for (i = 0; i < 16; i++)
+			{
+				double a = SKT_PI * i / 8, r = i & 1 ? 1 / cos(SKT_PI / 8) : 1;
+				o[2 * i] = r * cos(a); o[2 * i + 1] = r * sin(a);
+				h[2 * i] = 0.7 * r * cos(a); h[2 * i + 1] = -0.7 * r * sin(a);
+			}
+			b[0] = bars[k].x0 + dy / l; b[1] = bars[k].y0 - dx / l; b[2] = bars[k].x1 + dy / l; b[3] = bars[k].y1 - dx / l;
+			b[4] = bars[k].x1 - dy / l; b[5] = bars[k].y1 + dx / l; b[6] = bars[k].x0 - dy / l; b[7] = bars[k].y0 + dx / l;
+			nc = 0;
+			skt_outline(cs, cv, &nc, &q[0], o, "1010101010101010", 16, 0.4);
+			skt_outline(cs, cv, &nc, &q[1], h, "1010101010101010", 16, 0.4);
+			skt_outline(cs, cv, &nc, &q[2], b, "1111", 4, 0.4);
+			skt_check_freeform(bars[k].name, cs, nc, q, 3, 2 * SKT_PI);
+			for (i = 0; i < nc; i++) qaws_curve_destroy(cs[i]);
+		}
+	}
+	/* the bent stroke again: its wavefront is mitered at the inner corner, and empty past half the width */
+	{
+		qaws_skeleton_desc d;
+		qaws_skeleton* s = NULL;
+		qaws_clip_result* r = NULL;
+		double full = 0, off = 0;
+		static double const sq[14] = { 0, 0, 3, 0, 3.5, 0.5, 3, 1, 1, 1, 1, 3, 0, 3 };
+		nc = 0;
+		skt_outline(cs, cv, &nc, &p[0], sq, "1101111", 7, 1);
+		memset(&d, 0, sizeof(d));
+		d.paths = p; d.path_count = 1; d.fill_rule = QAWS_FILL_NON_ZERO; d.curve_tolerance = (qaws_scalar)1e-4;
+		TEST_ASSERT(qaws_skeleton_create(&s, &d) == QAWS_STATUS_OK, "bent stroke: created");
+		if (s)
+		{
+			if (qaws_skeleton_offset(&r, s, 0, NULL) == QAWS_STATUS_OK) full = skt_result_area(r);
+			qaws_clip_result_destroy(r); r = NULL;
+			TEST_ASSERT(fabs(full - (5 + 1.0 / 6)) <= 1e-3, "bent stroke: the wavefront at 0 is the region");
+			TEST_ASSERT(qaws_skeleton_offset(&r, s, (qaws_scalar)0.25, NULL) == QAWS_STATUS_OK, "bent stroke: offset");
+			off = skt_result_area(r);
+			/* d(area)/dt is the wavefront's length: against a difference of areas */
+			{
+				double a0 = 0, a1 = 0, len = 0;
+				unsigned int j;
+				for (i = 0; i < qaws_clip_result_get_path_count(r); i++)
+				{
+					qaws_path_2d q;
+					qaws_clip_result_get_path(&q, r, i);
+					for (j = 0; j < q.curve_count; j++)
+					{
+						qaws_range g = qaws_curve_get_parameter_range(q.curves[j]);
+						qaws_eval_result_2d e0, e1;
+						unsigned int z, m = 64 * qaws_curve_get_span_count(q.curves[j]);
+						qaws_curve_evaluate_2d(&e0, q.curves[j], g.min_value, QAWS_EVAL_FLAG_POSITION);
+						for (z = 1; z <= m; z++, e0 = e1)
+						{
+							qaws_curve_evaluate_2d(&e1, q.curves[j], g.min_value + (g.max_value - g.min_value) * z / m, QAWS_EVAL_FLAG_POSITION);
+							len += hypot(e1.position.x - e0.position.x, e1.position.y - e0.position.y);
+						}
+					}
+				}
+				qaws_clip_result_destroy(r); r = NULL;
+				if (qaws_skeleton_offset(&r, s, (qaws_scalar)0.24, NULL) == QAWS_STATUS_OK) a0 = skt_result_area(r);
+				qaws_clip_result_destroy(r); r = NULL;
+				if (qaws_skeleton_offset(&r, s, (qaws_scalar)0.26, NULL) == QAWS_STATUS_OK) a1 = skt_result_area(r);
+				qaws_clip_result_destroy(r); r = NULL;
+				/* (a miter's corner adds none of its own: the edges' ends move along it) */
+				TEST_ASSERT(off > 0 && a0 > off && off > a1 && fabs((a0 - a1) / 0.02 - len) <= 0.01 * len, "bent stroke: the area shrinks at the wavefront's length");
+			}
+			TEST_ASSERT(qaws_skeleton_offset(&r, s, (qaws_scalar)0.7, NULL) == QAWS_STATUS_OK && skt_result_area(r) == 0, "bent stroke: empty past its width");
+			qaws_clip_result_destroy(r);
+		}
+		qaws_skeleton_destroy(s);
 		for (i = 0; i < nc; i++) qaws_curve_destroy(cs[i]);
 	}
 }
@@ -1489,6 +1619,7 @@ int test_99_skeleton_main(void)
 	test_curved();
 	test_freeform();
 	test_axis_hard();
+	test_miter_hard();
 	test_random_curved();
 	test_roof();
 	test_lots();

@@ -66,6 +66,17 @@
  * are checked against the boundary's corners) free-form curves are fitted
  * 8 times finer, up to 3 times, then the events are played.
  *
+ * Past pi a region with free-form curves (every weight 1) takes the same
+ * way. The reflex corners that stay corners are followed first, in the
+ * order of time (as the motorcycles of Cheng and Vigneron, Algorithmica
+ * 2007), until they reach another edge's front, meet, or open a circle;
+ * their two edges are drawn on as far as that, and a place past a corner
+ * counts only for discs at least as large as the one on the corner's path
+ * there. A reflex corner beside a fitted curve that turns by less than
+ * sqrt(16 tolerance / extent) opens a circle at once: within the curve
+ * tolerance of its miter. Regions of lines and arcs alone play the events,
+ * and take the discs only when those fail.
+ *
  * The region is the paths united under the fill rule (qaws_clip), so outer
  * boundaries run counter-clockwise and holes clockwise. Lines (degree 1
  * Beziers or B-splines, polylines) and circular arcs (qaws_curve_create_arc)

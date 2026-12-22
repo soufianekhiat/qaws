@@ -50,6 +50,18 @@ skeleton.
   others, and loops may touch at points. Where that fails (the discs are
   checked against the boundary's corners) free-form curves are fitted 8
   times finer, up to 3 times, then the events are played.
+- **Free-form curves past pi, by discs too.** With every weight 1, a region
+  with free-form curves takes the same way at any sigma. The reflex corners
+  that stay corners are followed first, in the order of time (as the
+  motorcycles of Cheng and Vigneron, Algorithmica 2007), until they reach
+  another edge's front, meet, or open a circle. Their two edges are drawn
+  on as far as that, and a place past a corner counts only for discs at
+  least as large as the one on the corner's path there. A reflex corner
+  beside a fitted curve that turns by less than sqrt(16 tolerance / extent)
+  (2.3 degrees by default) opens a circle at once, which differs from its
+  miter by less than the curve tolerance; one that turns by less than 1e-5
+  is smooth. Regions of lines and arcs alone play the events, and take the
+  discs only when those fail.
 - **Input.** The region is the paths united under the fill rule
   (`qaws_clip`), so outer boundaries run counter-clockwise and holes
   clockwise. Lines (degree 1 Beziers or B-splines, polylines) and circular
@@ -236,8 +248,8 @@ qaws_status qaws_skeleton_offset(qaws_clip_result** out_result, qaws_skeleton co
 The wavefront at time t >= 0: the inward offset by t, mitered or round by
 the splice angle, weighted. Its loops of lines and arcs (outer
 counter-clockwise, holes clockwise) come as a new `qaws_clip_result`, freed
-with `qaws_clip_result_destroy`; empty past the max time. A medial axis with
-every weight 1 gives it straight from its arcs; the others rerun the events
+with `qaws_clip_result_destroy`; empty past the max time. A skeleton built by
+discs (above) gives it straight from its arcs; the others rerun the events
 up to t.
 
 `progress` (NULL: none): one stage, events (done of the events up to t),
@@ -337,6 +349,8 @@ Test 99 (`tests/99_skeleton.c`) runs in f64 and f32.
   size.
 - **Free-form**, at both sigma: an ellipse (NURBS), an ellipse with a round
   hole, and a blob of four cubics; at sigma = pi every skeleton point is
-  within twice the fit tolerance of its time, against the true curves.
+  within twice the fit tolerance of its time, against the true curves. At
+  2 pi also strokes of even width with round ends, a square hole in a round
+  shape, and rings of quadratics crossed by bars, as letters are.
 - **Progress**: a 300-corner polygon's skeleton and wavefront as without
   progress.
