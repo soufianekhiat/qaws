@@ -125,6 +125,8 @@
 #define qaws_outline_embolden QAWS_SFX(qaws_outline_embolden)
 #define qaws_outline_embolden_desc QAWS_SFX(qaws_outline_embolden_desc)
 #define qaws_outline_get_path QAWS_SFX(qaws_outline_get_path)
+#define qaws_outline_stroke QAWS_SFX(qaws_outline_stroke)
+#define qaws_outline_stroke_desc QAWS_SFX(qaws_outline_stroke_desc)
 #define qaws_outline_get_path_count QAWS_SFX(qaws_outline_get_path_count)
 #define qaws_outline_centerline QAWS_SFX(qaws_outline_centerline)
 #define qaws_outline_centerline_create QAWS_SFX(qaws_outline_centerline_create)

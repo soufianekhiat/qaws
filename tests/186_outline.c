@@ -929,6 +929,161 @@ static void ot_test_loop(void)
 	}
 }
 
+static qaws_curve* ot_line3(double ax, double ay, double ar, double bx, double by, double br)
+{
+	qaws_scalar p[6] = { (qaws_scalar)ax, (qaws_scalar)ay, (qaws_scalar)ar, (qaws_scalar)bx, (qaws_scalar)by, (qaws_scalar)br };
+	qaws_bspline_desc d;
+	qaws_curve* c = NULL;
+	memset(&d, 0, sizeof d), d.dimension = QAWS_DIMENSION_3D, d.degree = 1, d.control_points = p, d.control_point_count = 2;
+	qaws_curve_create_bspline(&c, &d);
+	return c;
+}
+
+/* a stroke against what the pen covers: the share of a grid's points it has wrong, those within near of the edge apart.
+   on: the lengths drawn, in pairs (NULL: all) */
+static double ot_pen(qaws_clip_result const* r, qaws_curve const* const* c, unsigned int n, double half, double const* on, unsigned int non, double near_edge)
+{
+	enum { M = 1500, G = 70 };
+	static double p[8 * (M + 1)][3];
+	static qaws_vec2 at[G * G];
+	static qaws_point_location in[G * G];
+	qaws_path_2d paths[16];
+	qaws_region_2d* region = NULL;
+	unsigned int m = 0, i, k, j, wrong = 0, np = r ? qaws_clip_result_get_path_count(r) : 0;
+	double l = 0, was[2] = { 0, 0 }, x0 = 1e9, y0 = 1e9, x1 = -1e9, y1 = -1e9;
+	for (i = 0; i < n; i++)
+		for (k = 0; k <= M; k++)
+		{
+			qaws_range g = qaws_curve_get_parameter_range(c[i]);
+			qaws_scalar t = g.min_value + (g.max_value - g.min_value) * (qaws_scalar)k / M;
+			double q[3];
+			if (qaws_curve_get_dimension(c[i]) == QAWS_DIMENSION_2D)
+			{
+				qaws_eval_result_2d e;
+				qaws_curve_evaluate_2d(&e, c[i], t, QAWS_EVAL_FLAG_POSITION);
+				q[0] = e.position.x, q[1] = e.position.y, q[2] = half;
+			}
+			else
+			{
+				qaws_eval_result_3d e;
+				qaws_curve_evaluate_3d(&e, c[i], t, QAWS_EVAL_FLAG_POSITION);
+				q[0] = e.position.x, q[1] = e.position.y, q[2] = e.position.z;
+			}
+			l += k ? hypot(q[0] - was[0], q[1] - was[1]) : 0;
+			was[0] = q[0], was[1] = q[1];
+			x0 = fmin(x0, q[0] - q[2]), x1 = fmax(x1, q[0] + q[2]), y0 = fmin(y0, q[1] - q[2]), y1 = fmax(y1, q[1] + q[2]);
+			for (j = 0; j < non && !(l >= on[2 * j] && l <= on[2 * j + 1]); j++)
+				;
+			if (!on || j < non)
+				memcpy(p[m++], q, sizeof q);
+		}
+	for (i = 0; i < np; i++)
+		qaws_clip_result_get_path(&paths[i], r, i);
+	for (i = 0; i < G * G; i++)
+	{
+		at[i].x = (qaws_scalar)(x0 - 0.02 + (x1 - x0 + 0.04) * (i % G + 0.37) / G);
+		at[i].y = (qaws_scalar)(y0 - 0.02 + (y1 - y0 + 0.04) * (i / G + 0.41) / G);
+	}
+	if (qaws_region_create_2d(&region, paths, np, QAWS_FILL_NON_ZERO, 0) != QAWS_STATUS_OK ||
+		qaws_region_locate_points_2d(in, region, NULL, at, G * G, NULL) != QAWS_STATUS_OK)
+		wrong = G * G;
+	qaws_region_destroy_2d(region);
+	for (i = 0; i < G * G && wrong < G * G; i++)
+	{
+		double over = 1e9;
+		for (k = 0; k < m; k++)
+			over = fmin(over, hypot(at[i].x - p[k][0], at[i].y - p[k][1]) - p[k][2]);
+		wrong += fabs(over) >= near_edge && (in[i] == QAWS_POINT_INSIDE) != (over < 0);
+	}
+	return (double)wrong / (G * G);
+}
+
+static void ot_test_stroke(void)
+{
+	static double const cubics[6][8] = { { 0, 0, 1, 1, 0, 1, 1, 0 }, { 0, 0, 0.98, 1, 0.02, 1, 1, 0 }, { 0, 0, 1.4, 1, -0.4, 1, 1, 0 },
+		{ 0, 0, 1.5, 0.02, 1.5, -0.02, 0, 0.1 }, { 0, 0, 1, 0.9, 0, -0.9, 1, 0 }, { 0, 0, 1.2, 0, -0.2, 0, 1, 0 } };
+	static char const* const names[6] = { "a cusp", "nearly a cusp", "a loop", "a hairpin", "an S", "folded flat" };
+	qaws_outline_stroke_desc d;
+	qaws_clip_result* r = NULL;
+	qaws_scalar const dash[2] = { (qaws_scalar)0.3, (qaws_scalar)0.2 }, odd[1] = { (qaws_scalar)0.4 }, dots[2] = { 0, (qaws_scalar)0.5 }, none[1] = { 0 };
+	qaws_curve* c[4];
+	qaws_path_2d p = { (qaws_curve const* const*)c, 1, 0 };
+	unsigned int i, k, n;
+	double const PI = 3.14159265358979323846;
+	double a[8], bad;
+	char msg[200];
+	qaws_status st;
+	/* cubics that turn tighter than the pen, one width and a changing one */
+	for (i = 0; i < 6; i++)
+		for (k = 0; k < 2; k++)
+		{
+			memset(&d, 0, sizeof d), d.paths = &p, d.path_count = 1, d.width = (qaws_scalar)0.3, d.cap = QAWS_OUTLINE_CAP_ROUND;
+			c[0] = ot_cubic(cubics[i]);
+			if (k)
+			{
+				qaws_scalar q[12];
+				qaws_bezier_desc b;
+				unsigned int j;
+				for (j = 0; j < 4; j++)
+					q[3 * j] = (qaws_scalar)cubics[i][2 * j], q[3 * j + 1] = (qaws_scalar)cubics[i][2 * j + 1], q[3 * j + 2] = (qaws_scalar)(0.06 + 0.06 * j);
+				qaws_curve_destroy(c[0]);
+				memset(&b, 0, sizeof b), b.dimension = QAWS_DIMENSION_3D, b.degree = 3, b.control_points = q, b.control_point_count = 4;
+				qaws_curve_create_bezier(&c[0], &b);
+			}
+			st = qaws_outline_stroke(&r, &d);
+			bad = ot_pen(r, (qaws_curve const* const*)c, 1, 0.15, NULL, 0, 1e-3);
+			sprintf(msg, "stroke along %s, %s: %u paths, %.4f%% of points wrong", names[i], k ? "widening" : "one width", qaws_clip_result_get_path_count(r), 100 * bad);
+			printf("  %s\n", msg);
+			TEST_ASSERT(st == QAWS_STATUS_OK && bad == 0, msg);
+			qaws_clip_result_destroy(r), qaws_curve_destroy(c[0]), r = NULL;
+		}
+	/* caps, joins, rings and dashes of straight lines, whose areas are known */
+	memset(&d, 0, sizeof d), d.paths = &p, d.path_count = 1, d.width = (qaws_scalar)0.1;
+	c[0] = ot_line(0, 0, 2, 0);
+	for (i = 0; i < 3; i++)
+		d.cap = (qaws_outline_cap)i, qaws_outline_stroke(&r, &d), a[i] = ot_result_area(r, &n), qaws_clip_result_destroy(r);
+	d.cap = QAWS_OUTLINE_CAP_BUTT, d.dashes = dash, d.dash_count = 2, d.dash_offset = (qaws_scalar)-0.1;
+	qaws_outline_stroke(&r, &d), a[3] = ot_result_area(r, &k), qaws_clip_result_destroy(r);
+	d.dashes = odd, d.dash_count = 1, d.dash_offset = 0;
+	qaws_outline_stroke(&r, &d), a[4] = ot_result_area(r, &n), qaws_clip_result_destroy(r);
+	sprintf(msg, "a line with butt, square and round caps %.6f %.6f %.6f; %u dashes %.6f, an odd pattern %u dashes %.6f", a[0], a[1], a[2], k, a[3], n, a[4]);
+	printf("  %s\n", msg);
+	TEST_ASSERT(fabs(a[0] - 0.2) < 1e-6 && fabs(a[1] - 0.21) < 1e-6 && fabs(a[2] - 0.2 - PI * 0.0025) < 1e-5 && k == 4 && fabs(a[3] - 0.12) < 1e-6 && n == 3 && fabs(a[4] - 0.12) < 1e-6, msg);
+	for (i = 0; i < 3; i++)
+		d.dashes = dots, d.dash_count = 2, d.cap = (qaws_outline_cap)i, qaws_outline_stroke(&r, &d), a[i] = ot_result_area(r, &n), qaws_clip_result_destroy(r);
+	sprintf(msg, "dots: butt %.6f, square %.6f, round %.6f (%u)", a[0], a[1], a[2], n);
+	printf("  %s\n", msg);
+	TEST_ASSERT(a[0] == 0 && fabs(a[1] - 5 * 0.01) < 1e-6 && fabs(a[2] - 5 * PI * 0.0025) < 1e-5 && n == 5, msg);
+	qaws_curve_destroy(c[0]);
+	/* a closed square: a ring whose first corner is as sharp as the others; dashes cross its start whole */
+	ot_rect(c, 0, 0, 1, 1), p.curve_count = 4, p.closed = 1;
+	memset(&d, 0, sizeof d), d.paths = &p, d.path_count = 1, d.width = (qaws_scalar)0.1, d.join_type = QAWS_JOIN_MITER, d.miter_limit = 2;
+	qaws_outline_stroke(&r, &d), a[0] = ot_result_area(r, &n), qaws_clip_result_destroy(r);
+	d.dashes = dash, d.dash_count = 2, d.dash_offset = (qaws_scalar)0.15;
+	qaws_outline_stroke(&r, &d), a[1] = ot_result_area(r, &k), qaws_clip_result_destroy(r);
+	sprintf(msg, "a square's ring %.6f (%u paths), %u dashes %.6f", a[0], n, k, a[1]);
+	printf("  %s\n", msg);
+	/* 8 periods of 0.5; the dashes at the four corners are mitered there: each loses nothing and gains nothing */
+	TEST_ASSERT(fabs(a[0] - 0.4) < 1e-6 && n == 2 && k == 8 && fabs(a[1] - 8 * 0.03) < 1e-6, msg);
+	ot_free(c, 4);
+	/* a bent path of 3D lines, its width changing: cones, round at the bend */
+	c[0] = ot_line3(0, 0, 0.05, 1, 0, 0.2), c[1] = ot_line3(1, 0, 0.2, 0.3, 0.5, 0.1), p.curve_count = 2, p.closed = 0;
+	memset(&d, 0, sizeof d), d.paths = &p, d.path_count = 1;
+	st = qaws_outline_stroke(&r, &d), bad = ot_pen(r, (qaws_curve const* const*)c, 2, 0, NULL, 0, 1e-3), qaws_clip_result_destroy(r);
+	d.dashes = dash, d.dash_count = 2, a[0] = 0, a[1] = 0.3, a[2] = 0.5, a[3] = 0.8, a[4] = 1, a[5] = 1.3, a[6] = 1.5, a[7] = 1.8;
+	st = st == QAWS_STATUS_OK ? qaws_outline_stroke(&r, &d) : st, a[0] = ot_pen(r, (qaws_curve const* const*)c, 2, 0, a, 4, 2e-3), qaws_clip_result_destroy(r), r = NULL;
+	sprintf(msg, "a widening bent line: %.4f%% of points wrong, in dashes %.4f%%", 100 * bad, 100 * a[0]);
+	printf("  %s\n", msg);
+	TEST_ASSERT(st == QAWS_STATUS_OK && bad == 0 && a[0] == 0, msg);
+	k = 0;
+	d.dashes = none, d.dash_count = 1, k += qaws_outline_stroke(&r, &d) == QAWS_STATUS_INVALID_ARGUMENT && !r;
+	d.dash_count = 0, d.width = -1, k += qaws_outline_stroke(&r, &d) == QAWS_STATUS_INVALID_ARGUMENT && !r;
+	ot_free(c, 2);
+	c[0] = ot_line(0, 0, 1, 0), p.curve_count = 1, d.width = 0, k += qaws_outline_stroke(&r, &d) == QAWS_STATUS_INVALID_ARGUMENT && !r;
+	qaws_curve_destroy(c[0]);
+	TEST_ASSERT(k == 3, "stroke refuses dashes that are all 0, a negative width, no width for a 2D curve");
+}
+
 static void ot_test_refusals(void)
 {
 	qaws_outline* o = NULL;
@@ -964,6 +1119,7 @@ int test_186_outline_main(void)
 	ot_test_embolden();
 	ot_test_dip();
 	ot_test_loop();
+	ot_test_stroke();
 	ot_test_refusals();
 	printf("  Results: %d passed, %d failed\n", g_pass, g_fail);
 	return g_fail;

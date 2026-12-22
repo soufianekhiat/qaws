@@ -1,10 +1,10 @@
-# qaws_outline.h: closed shapes from loose curves, laid out, thicker or thinner, and their centerlines
+# qaws_outline.h: closed shapes from loose curves, laid out, thicker or thinner, their centerlines, and strokes
 
 Outlines of icons, cut paths and lettering come as pieces in any order, with ends that meet only roughly.
 `qaws_outline_close` joins them into closed paths; `qaws_outline_place` lays shapes out in a row or along a guide curve
 and unites them into one region (a `qaws_clip_result`, see [clip.md](clip.md)). `qaws_outline_centerline_create` finds the
 curves that run down the middle of a shape's strokes, with the half width along them. `qaws_outline_embolden` makes the
-strokes thicker or thinner.
+strokes thicker or thinner. `qaws_outline_stroke` draws paths with a pen, solid or in dashes.
 
 Declared for both precisions (see core.md). Thread-safe on immutable curves.
 
@@ -165,6 +165,41 @@ typedef struct qaws_outline_embolden_desc
    out_held (optional): the stretches of centerline held. INVALID_ARGUMENT for a missing argument, an open path, dx and dy
    of opposite signs, a negative width, limit or tolerance, a number not finite. */
 qaws_status qaws_outline_embolden(qaws_clip_result** out_result, unsigned int* out_held, qaws_outline_embolden_desc const* desc);
+
+/* how a stroke or a dash ends */
+typedef enum qaws_outline_cap
+{
+	QAWS_OUTLINE_CAP_BUTT = 0,          /* cut square at its end */
+	QAWS_OUTLINE_CAP_SQUARE,            /* half the width further, cut square */
+	QAWS_OUTLINE_CAP_ROUND              /* a half circle */
+} qaws_outline_cap;
+
+/*
+ * Lines drawn with a pen: the region a stroke of some width covers along paths.
+ */
+typedef struct qaws_outline_stroke_desc
+{
+	qaws_path_2d const* paths;          /* open or closed, each of 2D curves, or of 3D ones that carry half their width as z
+	                                       (a centerline's curves), running on from one curve to the next */
+	unsigned int path_count;
+	qaws_scalar width;                  /* of the 2D ones, from side to side */
+	qaws_outline_cap cap;               /* of open paths and dashes; paths of 3D curves have round caps and joins */
+	qaws_join_type join_type;           /* at corners */
+	qaws_scalar miter_limit;            /* as qaws_offset's; 0: 2 */
+	qaws_scalar const* dashes;          /* optional: lengths drawn and skipped in turn along each path, over and over (an odd
+	                                       count: drawn and skipped trade places every time round), caps not counted */
+	unsigned int dash_count;
+	qaws_scalar dash_offset;            /* the place in the pattern where each path starts */
+	qaws_scalar tolerance;              /* of the sides' curves; 0: 1e-6 of the paths' extent (1e-5 in float) */
+	qaws_batch_executor const* executor;    /* optional, for the unions */
+} qaws_outline_stroke_desc;
+
+/* The strokes' region, all united: where the path turns tighter than half its width, at its cusps and where strokes cross
+   it is still what the pen covers, each place once. A dash that crosses a closed path's start is one dash. A dash of no
+   length, and a path of no length, is a dot: a circle with round caps, a square along the path with square ones, nothing
+   with butt ones. INVALID_ARGUMENT for a missing argument, a path mixing 2D and 3D curves, a width not positive for 2D
+   curves, a negative setting or dash, dashes that are all 0, more than a million dashes on a path, a number not finite. */
+qaws_status qaws_outline_stroke(qaws_clip_result** out_result, qaws_outline_stroke_desc const* desc);
 ```
 
 ## The three ways along a guide
@@ -188,6 +223,33 @@ to set it:
 Thinning alone loses every stroke narrower than twice the move. With `min_width` those are drawn again at that width round
 their centerline (as wide as they were, when they were narrower), so hairlines and thin joins stay. What tapers fast, as a
 bracketed serif or a blunt corner, still draws back. A minimum width costs a centerline: up to five times the time without.
+
+## Strokes
+
+`qaws_outline_stroke` gives the region a pen covers, as one outline with exact curves rather than overlapping strips:
+
+- Paths of 2D curves get one `width`, with butt, square or round caps and the joins of `qaws_offset`.
+- Paths of 3D curves carry half their width as z, so it may change along the way. The curves of a centerline are such
+  paths: stroked, they give the shape back but for its corners. Their caps and joins are round.
+- Where a path turns tighter than the pen, or has a cusp, the region is what the pen touches: no gaps and no spikes.
+- `dashes` are lengths along the path, as in SVG; `dash_offset` moves the pattern. A dash on a closed path's start is whole.
+
+The default `tolerance` is 1e-6 of the size (1e-5 in float). A centerline stroked back is about ten times faster with one as
+large as the centerline's own error, 1e-4 of the size say: bends too small to see are then not worked out.
+
+In float the work is done in double and the finished region converted; a curve with no NURBS form (a clothoid, say) is
+worked out in float, where a width that changes along tight turns may leave false loops inside.
+
+```c
+qaws_scalar pattern[2] = { 3, 1 };
+memset(&desc, 0, sizeof desc);
+desc.paths = paths, desc.path_count = path_count;
+desc.width = 0.5;
+desc.cap = QAWS_OUTLINE_CAP_ROUND;
+desc.join_type = QAWS_JOIN_ROUND;
+desc.dashes = pattern, desc.dash_count = 2;
+qaws_outline_stroke(&region, &desc);
+```
 
 ## Example: shapes round a circle
 
