@@ -948,14 +948,23 @@ static int cb_overlap(cb_ctx* x, qaws_flat_seg const* A, qaws_flat_seg const* B,
 	return 1;
 }
 
-/* signed distance of A's curve at ta from B's curve, its foot searched from the parameter in proportion along the
+/* where a point of one curve has its foot on S's: all its curve, or S alone when the point is on that curve too (it would
+   be its own foot) */
+static void cb_foot_range(cb_ctx const* x, qaws_flat_seg const* S, int self, qaws_scalar* r)
+{
+	qaws_curve const* c = x->desc->curves[S->owner];
+	r[0] = self ? S->t0 : c->parameter_range.min_value;
+	r[1] = self ? S->t1 : c->parameter_range.max_value;
+}
+
+/* signed distance of A's curve at ta from B's curve, its foot searched in r from the parameter in proportion along the
    stretch; s2 (may be NULL): raised to the squared sine between the two tangents there, 1 where it cannot be told */
-static qaws_scalar cb_side_at(cb_ctx const* x, qaws_curve const* ca, qaws_curve const* cb, qaws_scalar const* a, qaws_scalar const* b, qaws_scalar ta,
-	qaws_scalar* s2)
+static qaws_scalar cb_side_at(cb_ctx const* x, qaws_curve const* ca, qaws_curve const* cb, qaws_scalar const* r, qaws_scalar const* a, qaws_scalar const* b,
+	qaws_scalar ta, qaws_scalar* s2)
 {
 	qaws_scalar q[3], d[3], p[3], e[3], t = b[0] + (b[1] - b[0]) * (ta - a[0]) / (a[1] - a[0]), n, m, c, s = 1, side = 0;
 	if (qaws_internal_curve_point(q, d, ca, x->dim, ta, QAWS_EVAL_FLAG_POSITION | (s2 ? QAWS_EVAL_FLAG_D1 : 0)) == QAWS_STATUS_OK &&
-		cb_project(x, cb, q, cb->parameter_range.min_value, cb->parameter_range.max_value, &t) >= 0 &&
+		cb_project(x, cb, q, r[0], r[1], &t) >= 0 &&
 		qaws_internal_curve_point(p, e, cb, x->dim, t, QAWS_EVAL_FLAG_POSITION | QAWS_EVAL_FLAG_D1) == QAWS_STATUS_OK)
 	{
 		n = e[0] * e[0] + e[1] * e[1];
@@ -971,6 +980,12 @@ static qaws_scalar cb_side_at(cb_ctx const* x, qaws_curve const* ca, qaws_curve 
 	return side;
 }
 
+/* about how many of c's spans a parameter length covers */
+static unsigned int cb_spans(qaws_curve const* c, qaws_scalar dt)
+{
+	return 1 + (unsigned int)((qaws_scalar)c->span_count * fabs(dt) / (c->parameter_range.max_value - c->parameter_range.min_value) * (qaws_scalar)0.999);
+}
+
 /* Two pieces running along each other may cross at an angle Newton cannot solve (its system is singular as the sine
    goes to 0): the signed distance between them keeps its precision at any angle, so each change of its sign along the
    stretch they share is a crossing, found by bisection. *out_along: whether they run along each other all the way, never
@@ -979,9 +994,10 @@ static qaws_status cb_pair_shallow(cb_ctx* x, qaws_flat_seg const* A, qaws_flat_
 {
 	qaws_curve const* ca = x->desc->curves[A->owner];
 	qaws_curve const* cb = x->desc->curves[B->owner];
-	qaws_scalar a[2], b[2], f0 = 0, t0 = 0, noise = CB_NOISE_REL * x->ext, da[3], db[3], na2, nb2, s2 = 0;
-	unsigned int e, i, k;
+	qaws_scalar a[2], b[2], range[2], f0 = 0, t0 = 0, noise = CB_NOISE_REL * x->ext, da[3], db[3], na2, nb2, s2 = 0;
+	unsigned int e, i, k, n;
 	*out_along = 0;
+	cb_foot_range(x, B, A->owner == B->owner, range);
 	for (k = 0; k < 3; k++)
 	{
 		da[k] = A->p1[k] - A->p0[k];
@@ -1015,10 +1031,12 @@ static qaws_status cb_pair_shallow(cb_ctx* x, qaws_flat_seg const* A, qaws_flat_
 	}
 	if (!(a[1] > a[0]))
 		return QAWS_STATUS_OK;
-	/* shortcut: 8 intervals per pair, two crossings in one are missed; more where the pieces bend against each other */
-	for (i = 0; i <= 8; i++)
+	/* shortcut: 8 intervals per span of the longer piece, two crossings in one are missed; more where the pieces bend
+	   against each other */
+	n = 8 * (cb_spans(ca, a[1] - a[0]) > cb_spans(cb, b[1] - b[0]) ? cb_spans(ca, a[1] - a[0]) : cb_spans(cb, b[1] - b[0]));
+	for (i = 0; i <= n; i++)
 	{
-		qaws_scalar t1 = a[0] + (a[1] - a[0]) * (qaws_scalar)i / 8, f1 = cb_side_at(x, ca, cb, a, b, t1, &s2);
+		qaws_scalar t1 = a[0] + (a[1] - a[0]) * (qaws_scalar)i / (qaws_scalar)n, f1 = cb_side_at(x, ca, cb, range, a, b, t1, &s2);
 		if (!(fabs(f1) > noise))
 			continue;
 		if (f0 != 0 && (f0 < 0) != (f1 < 0))
@@ -1030,13 +1048,13 @@ static qaws_status cb_pair_shallow(cb_ctx* x, qaws_flat_seg const* A, qaws_flat_
 				qaws_scalar m = (lo + hi) / 2, fm;
 				if (!(m > lo && m < hi))
 					break;
-				fm = cb_side_at(x, ca, cb, a, b, m, NULL);
+				fm = cb_side_at(x, ca, cb, range, a, b, m, NULL);
 				if ((fm < 0) == (f0 < 0)) lo = m;
 				else hi = m;
 			}
 			tb = b[0] + (b[1] - b[0]) * (lo - a[0]) / (a[1] - a[0]);
 			if (qaws_internal_curve_point(p, d, ca, x->dim, lo, QAWS_EVAL_FLAG_POSITION | QAWS_EVAL_FLAG_D1) != QAWS_STATUS_OK ||
-				cb_project(x, cb, p, cb->parameter_range.min_value, cb->parameter_range.max_value, &tb) > x->pos_tol ||
+				cb_project(x, cb, p, range[0], range[1], &tb) > x->pos_tol ||
 				qaws_internal_curve_point(pb, d2, cb, x->dim, tb, QAWS_EVAL_FLAG_POSITION | QAWS_EVAL_FLAG_D1) != QAWS_STATUS_OK)
 				return QAWS_STATUS_OK;
 			st = cb_push(x, A->owner, B->owner, QAWS_CURVE_HIT_CROSSING, lo, tb, lo, tb, p);
@@ -1102,6 +1120,35 @@ static int cb_may_meet_twice(qaws_flat_seg const* A, qaws_flat_seg const* B)
 	return na > 0 && nb > 0 && (qaws_scalar)sqrt(cb_dot(cr, cr)) / (na * nb) * (na < nb ? na : nb) <= 4 * (A->r + B->r);
 }
 
+/* may a direction of one piece be parallel to one of the other, so that they meet, part and meet again though their chords
+   are clear of each other (a piece turning hard near its end)? no when every pair of their chords and end tangents turns
+   the same way. 2D */
+static int cb_may_turn_along(cb_ctx const* x, qaws_flat_seg const* A, qaws_flat_seg const* B)
+{
+	qaws_flat_seg const* S[2] = { A, B };
+	qaws_scalar d[2][3][2], p[3], v[3];
+	unsigned int i, j, k, left = 0, right = 0;
+	for (i = 0; i < 2; i++)
+	{
+		qaws_curve const* c = x->desc->curves[S[i]->owner];
+		qaws_scalar e = CB_PAR_REL * (S[i]->t1 - S[i]->t0);
+		d[i][0][0] = S[i]->p1[0] - S[i]->p0[0], d[i][0][1] = S[i]->p1[1] - S[i]->p0[1];
+		for (j = 1; j < 3; j++)
+		{
+			d[i][j][0] = d[i][0][0], d[i][j][1] = d[i][0][1];
+			if (S[i]->r > 0 && qaws_internal_curve_point(p, v, c, 2, j == 1 ? S[i]->t0 + e : S[i]->t1 - e, QAWS_EVAL_FLAG_POSITION | QAWS_EVAL_FLAG_D1) == QAWS_STATUS_OK)
+				d[i][j][0] = v[0], d[i][j][1] = v[1];
+		}
+	}
+	for (j = 0; j < 3; j++)
+		for (k = 0; k < 3; k++)
+		{
+			qaws_scalar c = d[0][j][0] * d[1][k][1] - d[0][j][1] * d[1][k][0];
+			left |= c >= 0, right |= c <= 0;
+		}
+	return left && right;
+}
+
 /* is t at an end of the range Newton is held to on S? */
 static int cb_at_end(qaws_flat_seg const* S, qaws_scalar t)
 {
@@ -1158,7 +1205,7 @@ static qaws_status cb_pair_split(cb_ctx* x, qaws_flat_seg const* A, qaws_flat_se
 				x->hits[x->nhit - 1].s2 = s2;
 		}
 		/* (nor halved to the end for one that is not there: cb_pair_shallow has the rest) */
-		if (st == QAWS_STATUS_OK && P->r + Q->r > x->pos_tol && (depth < 2 || s2 > CB_MORE_SIN2) && (!found || cb_may_meet_twice(P, Q)))
+		if (st == QAWS_STATUS_OK && P->r + Q->r > x->pos_tol && (depth < 2 || s2 > CB_MORE_SIN2) && (!found || cb_may_meet_twice(P, Q) || (x->dim == 2 && cb_may_turn_along(x, P, Q))))
 			st = cb_pair_split(x, P, Q, depth + 1);
 		if (st != QAWS_STATUS_OK)
 			return st;
@@ -1191,7 +1238,8 @@ static qaws_status cb_pair(cb_ctx* x, qaws_flat_seg const* A, qaws_flat_seg cons
 	if (st != QAWS_STATUS_OK || !(A->r > 0 || B->r > 0))
 		return st;
 	twice = cb_may_meet_twice(A, B);
-	if (twice && x->dim == 2 && A->owner != B->owner)
+	/* (two pieces of one curve that follow each other meet at their joint only) */
+	if (twice && x->dim == 2 && (A->owner != B->owner || A->t1 < B->t0 || B->t1 < A->t0))
 	{
 		/* (along each other all the way, the halves have no clear crossing to find) */
 		int along;
@@ -1199,7 +1247,7 @@ static qaws_status cb_pair(cb_ctx* x, qaws_flat_seg const* A, qaws_flat_seg cons
 		if (st != QAWS_STATUS_OK || along)
 			return st;
 	}
-	if (twice || !found || ta < A->t0 || ta > A->t1 || tb < B->t0 || tb > B->t1)
+	if (twice || !found || ta < A->t0 || ta > A->t1 || tb < B->t0 || tb > B->t1 || (x->dim == 2 && cb_may_turn_along(x, A, B)))
 		st = cb_pair_split(x, A, B, 0);
 	return st;
 }

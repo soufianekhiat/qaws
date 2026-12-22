@@ -13,6 +13,7 @@
 #define CL_ANG_TIE 5e-3     /* tangent angles this close are a tie: a tangent contact's noise, the root of 2e-5 */
 #define CL_TANGENT_SIN 1e-2 /* hits this tangent may lie a tangent contact's reach off */
 #define CL_SIDE_STEP 1e-3   /* a span's own derivative is read this far off its boundary */
+#define CL_STILL_REL 1e-3    /* a derivative this small over an edge, in its lengths, has no sure direction */
 #define CL_PROBE_REL 0.25   /* tie probes this far along the shorter edge: bending beats rounding */
 #else
 #define CL_TOL_REL 6.4e-9
@@ -20,9 +21,12 @@
 #define CL_ANG_TIE 1e-5     /* a tangent contact's angles carry the square root of the hits' 1e-10 */
 #define CL_TANGENT_SIN 1e-3
 #define CL_SIDE_STEP 1e-7
+#define CL_STILL_REL 1e-7
 #define CL_PROBE_REL 1e-2
 #endif
 
+#define CL_ANG_NEAR 1e-2    /* curves this near in direction may cross again within the tolerance of their vertex: they
+                               are told apart where they are clear of it */
 #define CL_PI 3.14159265358979323846
 #define CL_NONE QAWS_CLIP_NONE_INDEX
 

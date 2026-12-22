@@ -518,6 +518,9 @@ static qaws_status cl_line_pair(cl_ctx* x, cl_lseg const* A, cl_lseg const* B)
 		if (hi > 1) hi = 1;
 		if (!(hi >= lo))
 			return QAWS_STATUS_OK;
+		/* (B shorter than the tolerance and across A: no length along it to measure by) */
+		if (s0 == s1)
+			return cl_line_near_end(x, A, B, l1, l2);
 		/* B's parameters at the overlap's ends: u = (s - s0) / (s1 - s0) */
 		ta = lo; tb = hi;
 		ua = (lo - s0) / (s1 - s0); ub = (hi - s0) / (s1 - s0);
@@ -632,7 +635,23 @@ static void cl_snap_visit(void* user, unsigned int item)
 		u = u < 0 ? 0 : (u > 1 ? 1 : u);
 		if (hypot(q[0] - g0[0] - u * d[0], q[1] - g0[1] - u * d[1]) > g->r + x->tol)
 			return;
-		t = cl_project(x, g->owner, q, g->t0 + u * (g->t1 - g->t0));
+		t = g->t0 + u * (g->t1 - g->t0);
+		if (16 * g->r * g->r > l)
+		{
+			/* a piece bent far off its chord (a circle smaller than the flattening's tolerance is one piece): from the
+			   nearest of its samples, not from the chord */
+			double best = HUGE_VAL;
+			unsigned int i;
+			for (i = 0; i <= 16; i++)
+			{
+				double w = g->t0 + (g->t1 - g->t0) * i / 16.0, m;
+				cl_eval(x->src[g->owner].c, w, p, NULL);
+				m = hypot(p[0] - q[0], p[1] - q[1]);
+				if (m < best)
+					best = m, t = w;
+			}
+		}
+		t = cl_project(x, g->owner, q, t);
 		cl_eval(x->src[g->owner].c, t, p, NULL);
 		if (!(t > cl_tmin(x->src[g->owner].c) && t < cl_tmax(x->src[g->owner].c)) || hypot(p[0] - q[0], p[1] - q[1]) > x->tol)
 			return;
@@ -776,10 +795,16 @@ static void cl_tangent_snap(cl_ctx const* x, unsigned int sa, unsigned int sb, d
 		return;
 	{
 		qaws_curve const* c = x->src[which >= 2 ? sb : sa].c;
-		double t = (which & 1) ? cl_tmax(c) : cl_tmin(c);
-		cl_eval(c, t, p, NULL);
-		if (which >= 2) { *tb = t; *ta = cl_project(x, sa, p, *ta); }
-		else { *ta = t; *tb = cl_project(x, sb, p, *tb); }
+		double t = (which & 1) ? cl_tmax(c) : cl_tmin(c), end[2], q[2], u;
+		cl_eval(c, t, end, NULL);
+		/* (an end the other source passes by is no contact: the hit is where it was found) */
+		u = which >= 2 ? cl_project(x, sa, end, *ta) : cl_project(x, sb, end, *tb);
+		cl_eval(x->src[which >= 2 ? sa : sb].c, u, q, NULL);
+		if (hypot(q[0] - end[0], q[1] - end[1]) > 4 * x->tol)
+			return;
+		p[0] = end[0], p[1] = end[1];
+		if (which >= 2) { *tb = t; *ta = u; }
+		else { *ta = t; *tb = u; }
 	}
 }
 
@@ -1306,11 +1331,11 @@ static void cl_half_setup(cl_ctx* x, unsigned int h)
 		hh->len = fmax(hh->len, hypot(m[0] - p[0], m[1] - p[1]));
 	}
 	n = hypot(d[0], d[1]);
-	if (!(n > 0))
+	if (!cl_is_line_src(x, e->src) && !(n * (e->t1 - e->t0) > CL_STILL_REL * hh->len))
 	{
-		/* a cusp: the direction of a nearby point */
-		double r[2];
-		cl_probe(x, h, 1e-6 * (hh->len > 0 ? hh->len : x->ext), r);
+		/* a cusp, its derivative nothing but rounding: the direction of a nearby point */
+		double r[2], s = 1e-2 * (e->t1 - e->t0);
+		cl_eval(c, (h & 1) ? e->t1 - s : e->t0 + s, r, NULL);
 		d[0] = r[0] - p[0]; d[1] = r[1] - p[1];
 		n = hypot(d[0], d[1]);
 	}
@@ -1328,8 +1353,8 @@ static void cl_half_angle(cl_ctx* x, unsigned int h)
 	cl_half* hh = &x->h[h];
 	hh->ang = atan2(hh->dir[1], hh->dir[0]);
 	/* a direction along -x may come out at -pi or at pi by rounding: one side
-	   of the cut, so tangent edges there tie instead of sorting apart */
-	if (hh->ang <= -CL_PI + CL_ANG_TIE)
+	   of the cut, so near ones there tie instead of sorting apart */
+	if (hh->ang <= -CL_PI + CL_ANG_NEAR)
 		hh->ang += 2 * CL_PI;
 }
 
@@ -1359,16 +1384,22 @@ static double cl_side(cl_ctx const* x, unsigned int a, unsigned int b)
 	}
 }
 
-/* CCW order of half-edges leaving one vertex: by tangent angle; tangent ties
+double cl_half_area(cl_ctx const* x, unsigned int h);
+
+/* CCW order of half-edges leaving one vertex: by tangent angle; near ties
    by where the curves are a way along (the one bending left last) */
 static int cl_before(cl_ctx const* x, unsigned int a, unsigned int b)
 {
 	cl_half const* ha = &x->h[a];
 	cl_half const* hb = &x->h[b];
 	double da = ha->ang - hb->ang;
-	if (fabs(da) > CL_ANG_TIE)
+	int lines = cl_is_line_src(x, x->e[a >> 1].src) && cl_is_line_src(x, x->e[b >> 1].src);
+	if (fabs(da) > (lines ? CL_ANG_TIE : CL_ANG_NEAR))
 		return da < 0;
-	if (!cl_is_line_src(x, x->e[a >> 1].src) || !cl_is_line_src(x, x->e[b >> 1].src))
+	/* a loop's own two ends: what lies between them is its inside, left of it when it runs counter-clockwise */
+	if (a >> 1 == b >> 1)
+		return (cl_half_area(x, a & ~1u) > 0) == !(a & 1);
+	if (!lines)
 	{
 		double side = ha->len <= hb->len ? cl_side(x, a, b) : -cl_side(x, b, a);
 		return side != 0 ? side < 0 : a < b;
@@ -1555,7 +1586,6 @@ static void cl_nest_ring_visit(void* user, unsigned int item)
 		return;
 	cl_nest_visit(r->n, item, r->n->npos + r->q);
 }
-double cl_half_area(cl_ctx const* x, unsigned int h);
 unsigned int cl_vfind(unsigned int* p, unsigned int i);
 
 
