@@ -1084,6 +1084,91 @@ static void ot_test_stroke(void)
 	TEST_ASSERT(k == 3, "stroke refuses dashes that are all 0, a negative width, no width for a 2D curve");
 }
 
+/* coverage of a grid of pixels from the bands: the exact one adds up to the area whatever the grid and the bands; the
+   estimate is 1 inside, 0 outside and near the exact one on the edges */
+static void ot_test_bands(void)
+{
+	enum { N = 48 };
+	qaws_curve* c[16];
+	qaws_path_2d p[3];
+	qaws_outline_bands_desc d;
+	qaws_outline_bands *b[2] = { NULL, NULL };
+	qaws_outline_bands_view v;
+	qaws_vec2* at = (qaws_vec2*)malloc(N * N * sizeof *at);
+	qaws_scalar* o = (qaws_scalar*)malloc(4 * N * N * sizeof *o);
+	double want = 0, sum = 0, est = 0, same = 0, mean = 0, clear = 0;
+	unsigned int i, j, k, edge = 0, longest = 0;
+	char msg[256];
+	/* a disc with a square hole and a hairline 1/2000 wide across the picture's top */
+	ot_circle(c, 0.02, -0.03, 0.4, 1, 0);
+	ot_rect(c + 4, -0.1, -0.15, 0.13, 0.11);
+	ot_rect(c + 8, -0.45, 0.42, 0.45, 0.4205);
+	memset(p, 0, sizeof p);
+	for (i = 0; i < 3; i++)
+		p[i].curves = (qaws_curve const* const*)c + 4 * i, p[i].curve_count = 4, p[i].closed = 1;
+	/* (the hole the other way round) */
+	for (i = 0; i < 4; i++)
+	{
+		qaws_curve* r = NULL;
+		qaws_curve_reverse(&r, c[4 + i]), qaws_curve_destroy(c[4 + i]), c[4 + i] = r;
+	}
+	{
+		qaws_curve* t = c[4];
+		c[4] = c[7], c[7] = t, t = c[5], c[5] = c[6], c[6] = t;
+	}
+	for (i = 0; i < 3; i++)
+	{
+		qaws_scalar a;
+		qaws_path_compute_area_2d(&a, p + i), want += a;
+	}
+	memset(&d, 0, sizeof d), d.paths = p, d.path_count = 3;
+	i = qaws_outline_bands_create(b, &d) == QAWS_STATUS_OK, d.max_bands = 1, i += qaws_outline_bands_create(b + 1, &d) == QAWS_STATUS_OK;
+	if (i == 2 && at && o)
+	{
+		qaws_vec2 px;
+		px.x = px.y = (qaws_scalar)(1.0 / N);
+		for (i = 0; i < N; i++)
+			for (j = 0; j < N; j++)
+				at[i * N + j].x = (qaws_scalar)((j + 0.5) / N - 0.5), at[i * N + j].y = (qaws_scalar)((i + 0.5) / N - 0.5);
+		for (k = 0; k < 2; k++)
+			qaws_outline_bands_compute_coverage(o + k * N * N, b[k], at, N * N, px), qaws_outline_bands_estimate_coverage(o + (2 + k) * N * N, b[k], at, N * N, px);
+		for (i = 0; i < N * N; i++)
+		{
+			double e = o[i], f = o[2 * N * N + i];
+			sum += e / (N * N), same = fmax(same, fmax(fabs(e - o[N * N + i]), fabs(f - o[3 * N * N + i])));
+			if (e > 1e-4 && e < 1 - 1e-4 && at[i].y < 0.4)
+				mean += fabs(e - f), est = fmax(est, fabs(e - f)), edge++;
+			else if (at[i].y < 0.4)
+				clear = fmax(clear, fabs(e - f));
+		}
+		qaws_outline_bands_get_view(&v, b[0]);
+		for (i = 0; i < v.horizontal_count + v.vertical_count; i++)
+			longest = v.band_first[i + 1] - v.band_first[i] > longest ? v.band_first[i + 1] - v.band_first[i] : longest;
+		sprintf(msg, "coverage from %u quadratics in %u and %u bands (longest %u): exact adds up to the area within %.1e, the same in one band within %.1e", v.curve_count,
+			v.horizontal_count, v.vertical_count, longest, fabs(sum - want), same);
+		printf("  %s\n", msg);
+		TEST_ASSERT(fabs(sum - want) < (sizeof(qaws_scalar) == 4 ? 3e-5 : 2e-5) && same < (sizeof(qaws_scalar) == 4 ? 2e-4 : 1e-9) && longest < v.curve_count, msg);
+		sprintf(msg, "estimated coverage on %u edge pixels: off by %.3f on average, %.3f at worst; elsewhere %.1e", edge, mean / edge, est, clear);
+		printf("  %s\n", msg);
+		TEST_ASSERT(edge > 100 && mean / edge < 0.03 && est < 0.4 && clear < 1e-3, msg);
+	}
+	else
+		TEST_ASSERT(0, "coverage bands are made");
+	qaws_outline_bands_destroy(b[0]), qaws_outline_bands_destroy(b[1]), b[0] = NULL;
+	p[1].closed = 0, k = qaws_outline_bands_create(b, &d) == QAWS_STATUS_INVALID_ARGUMENT && !b[0];
+	p[1].closed = 1, d.max_bands = 5000, k += qaws_outline_bands_create(b, &d) == QAWS_STATUS_INVALID_ARGUMENT && !b[0];
+	d.max_bands = 0, d.path_count = 0, k += qaws_outline_bands_create(b, &d) == QAWS_STATUS_OK && qaws_outline_bands_get_view(&v, b[0]) == QAWS_STATUS_OK && !v.curve_count;
+	if (at && o)
+	{
+		qaws_vec2 px;
+		px.x = px.y = 1, k += qaws_outline_bands_compute_coverage(o, b[0], at, 1, px) == QAWS_STATUS_OK && o[0] == 0;
+		px.x = 0, k += qaws_outline_bands_estimate_coverage(o, b[0], at, 1, px) == QAWS_STATUS_INVALID_ARGUMENT;
+	}
+	TEST_ASSERT(k == 5, "bands refuse an open path, too many bands and a pixel of no width, and take no paths for nothing covered");
+	qaws_outline_bands_destroy(b[0]);
+	ot_free(c, 12), free(at), free(o);
+}
+
 static void ot_test_refusals(void)
 {
 	qaws_outline* o = NULL;
@@ -1120,6 +1205,7 @@ int test_186_outline_main(void)
 	ot_test_dip();
 	ot_test_loop();
 	ot_test_stroke();
+	ot_test_bands();
 	ot_test_refusals();
 	printf("  Results: %d passed, %d failed\n", g_pass, g_fail);
 	return g_fail;

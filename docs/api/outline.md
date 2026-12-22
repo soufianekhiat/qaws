@@ -5,6 +5,7 @@ Outlines of icons, cut paths and lettering come as pieces in any order, with end
 and unites them into one region (a `qaws_clip_result`, see [clip.md](clip.md)). `qaws_outline_centerline_create` finds the
 curves that run down the middle of a shape's strokes, with the half width along them. `qaws_outline_embolden` makes the
 strokes thicker or thinner. `qaws_outline_stroke` draws paths with a pen, solid or in dashes.
+`qaws_outline_bands` prepares a region for finding how much of each pixel it covers.
 
 Declared for both precisions (see core.md). Thread-safe on immutable curves.
 
@@ -200,6 +201,47 @@ typedef struct qaws_outline_stroke_desc
    with butt ones. INVALID_ARGUMENT for a missing argument, a path mixing 2D and 3D curves, a width not positive for 2D
    curves, a negative setting or dash, dashes that are all 0, more than a million dashes on a path, a number not finite. */
 qaws_status qaws_outline_stroke(qaws_clip_result** out_result, qaws_outline_stroke_desc const* desc);
+
+typedef struct qaws_outline_bands qaws_outline_bands;
+
+typedef struct qaws_outline_bands_desc
+{
+	qaws_path_2d const* paths;          /* closed, a clean region's (qaws_clip_result_get_path): outer ones and holes turn
+	                                       opposite ways and none overlap */
+	unsigned int path_count;
+	unsigned int max_bands;             /* each way; 0: 64, 4096 at most */
+	qaws_scalar tolerance;              /* of the quadratics; 0: 1e-5 of the region's extent */
+} qaws_outline_bands_desc;
+
+typedef struct qaws_outline_bands_view
+{
+	qaws_scalar const* curves;          /* 6 per curve: start, control point, end; each path's follow one another */
+	unsigned int const* band_first;     /* band i's curves are band_curves[band_first[i] .. band_first[i + 1]): the
+	                                       horizontal bands from the lowest up, then the vertical ones from left to right */
+	unsigned int const* band_curves;    /* in each band the curves reaching farthest right (up, in vertical ones) come first */
+	unsigned int curve_count, horizontal_count, vertical_count;
+	qaws_vec2 min_point, max_point;     /* the region's box, cut into bands of one height and of one width */
+} qaws_outline_bands_view;
+
+/* The bands' counts are the fewest whose longest band is within an eighth of the shortest longest one. INVALID_ARGUMENT
+   for a missing argument, an open path, a curve not 2D, a negative tolerance, too many bands, a number not finite. */
+qaws_status qaws_outline_bands_create(qaws_outline_bands** out_bands, qaws_outline_bands_desc const* desc);
+
+void qaws_outline_bands_destroy(qaws_outline_bands* bands);
+
+/* the arrays, held by the bands */
+qaws_status qaws_outline_bands_get_view(qaws_outline_bands_view* out_view, qaws_outline_bands const* bands);
+
+/* The share of a pixel round each point that the region covers, estimated as a shader does from where the horizontal and
+   the vertical line through the point cross the boundary (Lengyel's root classification): exact for a straight edge along
+   an axis, off by some hundredths on slanted ones and by up to a few tenths at corners and features thinner than the
+   pixel. pixel: its width and height. */
+qaws_status qaws_outline_bands_estimate_coverage(qaws_scalar* out_coverage, qaws_outline_bands const* bands, qaws_vec2 const* points,
+	unsigned int point_count, qaws_vec2 pixel);
+
+/* the same, exact but for rounding: the area of the region (of its quadratics) in the pixel over the pixel's */
+qaws_status qaws_outline_bands_compute_coverage(qaws_scalar* out_coverage, qaws_outline_bands const* bands, qaws_vec2 const* points,
+	unsigned int point_count, qaws_vec2 pixel);
 ```
 
 ## The three ways along a guide
@@ -249,6 +291,28 @@ desc.cap = QAWS_OUTLINE_CAP_ROUND;
 desc.join_type = QAWS_JOIN_ROUND;
 desc.dashes = pattern, desc.dash_count = 2;
 qaws_outline_stroke(&region, &desc);
+```
+
+## Pixel coverage
+
+`qaws_outline_bands` turns a region into flat arrays of quadratics, sorted into horizontal and vertical bands, so that a
+point looks at a few curves instead of all of them. `qaws_outline_bands_get_view` gives the arrays, ready to copy to a
+graphics card. Two functions read them on the CPU:
+
+- `qaws_outline_bands_compute_coverage` is exact: the area of the region in each pixel. The pixels of a grid add up to the
+  region's area to rounding.
+- `qaws_outline_bands_estimate_coverage` does what a shader does with two rays (Lengyel's method). On lettering at 12 to 64
+  pixels an em it is off by 0.01 to 0.05 on average on edge pixels, and by 0.2 to 0.4 at the worst corners.
+
+The paths must be a clean region: unite shapes that overlap first (`qaws_clip_execute`), or places covered twice count twice.
+
+```c
+qaws_outline_bands_desc desc;
+qaws_vec2 pixel = { 1.0 / 24, 1.0 / 24 };
+memset(&desc, 0, sizeof desc);
+desc.paths = paths, desc.path_count = path_count;
+qaws_outline_bands_create(&bands, &desc);
+qaws_outline_bands_compute_coverage(coverage, bands, centers, pixel_count, pixel);
 ```
 
 ## Example: shapes round a circle

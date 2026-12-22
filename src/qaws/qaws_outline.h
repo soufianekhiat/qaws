@@ -226,4 +226,50 @@ typedef struct qaws_outline_stroke_desc
    curves, a negative setting or dash, dashes that are all 0, more than a million dashes on a path, a number not finite. */
 qaws_status qaws_outline_stroke(qaws_clip_result** out_result, qaws_outline_stroke_desc const* desc);
 
+/*
+ * A region as plain arrays to find how much of a pixel it covers: its boundary as quadratic Bezier curves, sorted into
+ * horizontal and vertical bands so that a point looks at few of them. The arrays can go to a graphics card as they are
+ * (Lengyel, GPU-Centered Font Rendering Directly from Glyph Outlines, JCGT 2017).
+ */
+typedef struct qaws_outline_bands qaws_outline_bands;
+
+typedef struct qaws_outline_bands_desc
+{
+	qaws_path_2d const* paths;          /* closed, a clean region's (qaws_clip_result_get_path): outer ones and holes turn
+	                                       opposite ways and none overlap */
+	unsigned int path_count;
+	unsigned int max_bands;             /* each way; 0: 64, 4096 at most */
+	qaws_scalar tolerance;              /* of the quadratics; 0: 1e-5 of the region's extent */
+} qaws_outline_bands_desc;
+
+typedef struct qaws_outline_bands_view
+{
+	qaws_scalar const* curves;          /* 6 per curve: start, control point, end; each path's follow one another */
+	unsigned int const* band_first;     /* band i's curves are band_curves[band_first[i] .. band_first[i + 1]): the
+	                                       horizontal bands from the lowest up, then the vertical ones from left to right */
+	unsigned int const* band_curves;    /* in each band the curves reaching farthest right (up, in vertical ones) come first */
+	unsigned int curve_count, horizontal_count, vertical_count;
+	qaws_vec2 min_point, max_point;     /* the region's box, cut into bands of one height and of one width */
+} qaws_outline_bands_view;
+
+/* The bands' counts are the fewest whose longest band is within an eighth of the shortest longest one. INVALID_ARGUMENT
+   for a missing argument, an open path, a curve not 2D, a negative tolerance, too many bands, a number not finite. */
+qaws_status qaws_outline_bands_create(qaws_outline_bands** out_bands, qaws_outline_bands_desc const* desc);
+
+void qaws_outline_bands_destroy(qaws_outline_bands* bands);
+
+/* the arrays, held by the bands */
+qaws_status qaws_outline_bands_get_view(qaws_outline_bands_view* out_view, qaws_outline_bands const* bands);
+
+/* The share of a pixel round each point that the region covers, estimated as a shader does from where the horizontal and
+   the vertical line through the point cross the boundary (Lengyel's root classification): exact for a straight edge along
+   an axis, off by some hundredths on slanted ones and by up to a few tenths at corners and features thinner than the
+   pixel. pixel: its width and height. */
+qaws_status qaws_outline_bands_estimate_coverage(qaws_scalar* out_coverage, qaws_outline_bands const* bands, qaws_vec2 const* points,
+	unsigned int point_count, qaws_vec2 pixel);
+
+/* the same, exact but for rounding: the area of the region (of its quadratics) in the pixel over the pixel's */
+qaws_status qaws_outline_bands_compute_coverage(qaws_scalar* out_coverage, qaws_outline_bands const* bands, qaws_vec2 const* points,
+	unsigned int point_count, qaws_vec2 pixel);
+
 #endif /* QAWS_OUTLINE_H */

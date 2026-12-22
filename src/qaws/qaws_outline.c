@@ -3378,3 +3378,453 @@ qaws_status qaws_outline_stroke(qaws_clip_result** out_result, qaws_outline_stro
 	ol_set_free(&x.S);
 	return st;
 }
+
+/*
+ * Bands and coverage.
+ */
+#define OB_BANDS 64                     /* the most bands each way, unless told */
+#define OB_DEPTH 24                     /* halvings of a span into quadratics */
+
+struct qaws_outline_bands
+{
+	qaws_scalar* q;                     /* 6 per curve */
+	unsigned int n, cap;
+	unsigned int count[2];              /* horizontal, vertical */
+	unsigned int* first;                /* count[0] + count[1] + 1 */
+	unsigned int* list;
+	double lo[2], hi[2];
+};
+
+static double ob_at(double const* q, double t)
+{
+	return ((q[0] - 2 * q[1] + q[2]) * t + 2 * (q[1] - q[0])) * t + q[0];
+}
+
+/* the range of a quadratic's coordinate k */
+static void ob_range(double* r, qaws_scalar const* q, unsigned int k)
+{
+	double c[3], d;
+	c[0] = q[k], c[1] = q[2 + k], c[2] = q[4 + k];
+	r[0] = fmin(c[0], c[2]), r[1] = fmax(c[0], c[2]);
+	if (c[1] >= r[0] && c[1] <= r[1])
+		return;
+	d = c[0] - 2 * c[1] + c[2], d = ob_at(c, (c[0] - c[1]) / d);
+	r[0] = fmin(r[0], d), r[1] = fmax(r[1], d);
+}
+
+static qaws_status ob_add(qaws_outline_bands* B, double const* a, double const* m, double const* b)
+{
+	qaws_scalar* q;
+	unsigned int k;
+	if (B->n == B->cap)
+	{
+		unsigned int cap = qaws_internal_grow(B->cap, (size_t)B->n + 1, 64);
+		q = cap ? (qaws_scalar*)qaws_internal_realloc(B->q, qaws_internal_mul2(qaws_internal_mul2(cap, 6), sizeof *q)) : NULL;
+		if (!q)
+			return QAWS_STATUS_ALLOCATION_FAILURE;
+		B->q = q, B->cap = cap;
+	}
+	q = B->q + 6 * (size_t)B->n;
+	for (k = 0; k < 2; k++)
+		q[k] = (qaws_scalar)a[k], q[2 + k] = (qaws_scalar)m[k], q[4 + k] = (qaws_scalar)b[k];
+	B->n += memcmp(q, q + 4, 2 * sizeof *q) != 0 || memcmp(q, q + 2, 2 * sizeof *q) != 0;
+	return QAWS_STATUS_OK;
+}
+
+static int ob_point(double* p, qaws_curve const* c, double t)
+{
+	qaws_eval_result_2d e;
+	if (qaws_curve_evaluate_2d(&e, c, (qaws_scalar)t, QAWS_EVAL_FLAG_POSITION) != QAWS_STATUS_OK)
+		return 0;
+	p[0] = e.position.x, p[1] = e.position.y;
+	return isfinite(p[0]) && isfinite(p[1]);
+}
+
+/* the curve from t0 (at a) to t1 (at b), as quadratics through its middle, halved until within the tolerance */
+static qaws_status ob_fit(qaws_outline_bands* B, qaws_curve const* c, double t0, double const* a, double t1, double const* b, double tol, unsigned int depth)
+{
+	static double const at[4] = { 0.1, 0.211324865405187, 0.788675134594813, 0.9 };   /* (where a cubic is farthest off, and by the ends) */
+	double mid = 0.5 * (t0 + t1), p[2], m[2], k[2], off = 0;
+	unsigned int i;
+	qaws_status st;
+	if (!ob_point(p, c, mid))
+		return QAWS_STATUS_INVALID_ARGUMENT;
+	for (i = 0; i < 2; i++)
+		k[i] = 2 * p[i] - 0.5 * (a[i] + b[i]);
+	for (i = 0; i < 4; i++)
+	{
+		double x[3], y[3];
+		if (!ob_point(m, c, t0 + (t1 - t0) * at[i]))
+			return QAWS_STATUS_INVALID_ARGUMENT;
+		x[0] = a[0], x[1] = k[0], x[2] = b[0], y[0] = a[1], y[1] = k[1], y[2] = b[1];
+		off = fmax(off, hypot(ob_at(x, at[i]) - m[0], ob_at(y, at[i]) - m[1]));
+	}
+	if (off <= tol || depth == OB_DEPTH || !(mid > t0 && mid < t1))
+		return ob_add(B, a, k, b);
+	st = ob_fit(B, c, t0, a, mid, p, tol, depth + 1);
+	return st == QAWS_STATUS_OK ? ob_fit(B, c, mid, p, t1, b, tol, depth + 1) : st;
+}
+
+/* a closed path's quadratics, each starting where the last one ended */
+static qaws_status ob_path(qaws_outline_bands* B, qaws_path_2d const* p, double tol)
+{
+	double start[2] = { 0, 0 }, at[2] = { 0, 0 }, e[2], m[2];
+	unsigned int i, s;
+	qaws_status st = QAWS_STATUS_OK;
+	for (i = 0; i < p->curve_count && st == QAWS_STATUS_OK; i++)
+	{
+		qaws_curve const* c = p->curves[i];
+		if (!ob_point(e, c, c->span_boundaries[0]))
+			return QAWS_STATUS_INVALID_ARGUMENT;
+		if (!i)
+			memcpy(start, e, sizeof start), memcpy(at, e, sizeof at);
+		else if (ol_dist(at, e) > tol)
+		{
+			m[0] = 0.5 * (at[0] + e[0]), m[1] = 0.5 * (at[1] + e[1]);
+			st = ob_add(B, at, m, e), memcpy(at, e, sizeof at);
+		}
+		for (s = 0; s < c->span_count && st == QAWS_STATUS_OK; s++)
+		{
+			if (!(c->span_boundaries[s + 1] > c->span_boundaries[s]))
+				continue;
+			if (!ob_point(e, c, c->span_boundaries[s + 1]))
+				return QAWS_STATUS_INVALID_ARGUMENT;
+			if (i + 1 == p->curve_count && s + 1 == c->span_count && ol_dist(e, start) <= tol)
+				memcpy(e, start, sizeof e);
+			st = ob_fit(B, c, c->span_boundaries[s], at, c->span_boundaries[s + 1], e, tol, 0);
+			memcpy(at, e, sizeof at);
+		}
+	}
+	m[0] = 0.5 * (at[0] + start[0]), m[1] = 0.5 * (at[1] + start[1]);
+	return st == QAWS_STATUS_OK && memcmp(at, start, sizeof at) ? ob_add(B, at, m, start) : st;
+}
+
+/* the band of n on [lo, hi] that v is in */
+static unsigned int ob_band(double v, double lo, double hi, unsigned int n)
+{
+	double t = (v - lo) / (hi - lo) * n;
+	return !(t > 0) ? 0 : (t >= n ? n - 1 : (unsigned int)t);
+}
+
+/* a curve is in the bands it comes this near to, against a point's band rounded the other way */
+static double ob_slack(qaws_outline_bands const* B, unsigned int k)
+{
+	return 4 * (sizeof(qaws_scalar) == 4 ? 1.2e-7 : 2.3e-16) * (fabs(B->lo[k]) + fabs(B->hi[k]));
+}
+
+typedef struct ob_item { double far; unsigned int curve; } ob_item;
+
+static int ob_farther(void const* p, void const* q)
+{
+	ob_item const *a = (ob_item const*)p, *b = (ob_item const*)q;
+	return a->far != b->far ? (a->far > b->far ? -1 : 1) : (a->curve > b->curve) - (a->curve < b->curve);
+}
+
+/* The bands cut along axis k (1: horizontal ones), their curves appended to the list. A curve that runs along them all the
+   way crosses no line in them and is left out. */
+static qaws_status ob_sort(qaws_outline_bands* B, unsigned int k, unsigned int most, unsigned int* start)
+{
+	double lo = B->lo[k], hi = B->hi[k], slack = ob_slack(B, k);
+	double* r = (double*)qaws_internal_malloc(qaws_internal_mul2(sizeof *r, 2 * (size_t)B->n));
+	unsigned int* c = (unsigned int*)qaws_internal_malloc(qaws_internal_mul2(sizeof *c, (size_t)most + 1));
+	unsigned int* longest = (unsigned int*)qaws_internal_malloc(qaws_internal_mul2(sizeof *longest, (size_t)most + 1));
+	unsigned int *first = B->first + (k ? 0 : B->count[0]), *list;
+	ob_item* v = NULL;
+	unsigned int i, j, n, least = 0xffffffffu;
+	size_t total = *start;
+	qaws_status st = r && c && longest ? QAWS_STATUS_OK : QAWS_STATUS_ALLOCATION_FAILURE;
+	for (i = 0; i < B->n && st == QAWS_STATUS_OK; i++)
+		ob_range(r + 2 * (size_t)i, B->q + 6 * (size_t)i, k);
+	for (n = 1; n <= most && st == QAWS_STATUS_OK; n++)
+	{
+		/* how many curves each band has, by where they start and stop */
+		int on = 0;
+		unsigned int max = 0;
+		memset(c, 0, sizeof *c * ((size_t)n + 1));
+		for (i = 0; i < B->n; i++)
+			if (r[2 * i + 1] > r[2 * i])
+				c[ob_band(r[2 * i] - slack, lo, hi, n)]++, c[ob_band(r[2 * i + 1] + slack, lo, hi, n) + 1]--;
+		for (i = 0; i < n; i++)
+			on += (int)c[i], max = (unsigned int)on > max ? (unsigned int)on : max;
+		longest[n] = max, least = max < least ? max : least;
+	}
+	for (n = 1; st == QAWS_STATUS_OK && longest[n] > least + least / 8; n++)
+		;
+	if (st == QAWS_STATUS_OK)
+	{
+		B->count[k ? 0 : 1] = n;
+		memset(first, 0, sizeof *first * ((size_t)n + 1));
+		for (i = 0; i < B->n; i++)
+			if (r[2 * i + 1] > r[2 * i])
+				for (j = ob_band(r[2 * i] - slack, lo, hi, n); j <= ob_band(r[2 * i + 1] + slack, lo, hi, n); j++)
+					first[j + 1]++, total++;
+		first[0] = *start;
+		for (i = 0; i < n; i++)
+			first[i + 1] += first[i];
+		list = total < 0xffffffffu ? (unsigned int*)qaws_internal_realloc(B->list, qaws_internal_mul2(sizeof *list, total + 1)) : NULL;
+		v = (ob_item*)qaws_internal_malloc(qaws_internal_mul2(sizeof *v, total - *start + 1));
+		if (list)
+			B->list = list;
+		if (!list || !v)
+			st = QAWS_STATUS_ALLOCATION_FAILURE;
+	}
+	if (st == QAWS_STATUS_OK)
+	{
+		memcpy(c, first, sizeof *c * n);
+		for (i = 0; i < B->n; i++)
+		{
+			double o[2];
+			if (!(r[2 * i + 1] > r[2 * i]))
+				continue;
+			ob_range(o, B->q + 6 * (size_t)i, 1 - k);
+			for (j = ob_band(r[2 * i] - slack, lo, hi, n); j <= ob_band(r[2 * i + 1] + slack, lo, hi, n); j++)
+				v[c[j] - *start].far = o[1], v[c[j]++ - *start].curve = i;
+		}
+		for (j = 0; j < n; j++)
+			qsort(v + (first[j] - *start), first[j + 1] - first[j], sizeof *v, ob_farther);
+		for (i = 0; i < total - *start; i++)
+			B->list[*start + i] = v[i].curve;
+		*start = (unsigned int)total;
+	}
+	qaws_internal_free(r), qaws_internal_free(c), qaws_internal_free(longest), qaws_internal_free(v);
+	return st;
+}
+
+qaws_status qaws_outline_bands_create(qaws_outline_bands** out_bands, qaws_outline_bands_desc const* desc)
+{
+	qaws_outline_bands* B;
+	double lo[2] = { HUGE_VAL, HUGE_VAL }, hi[2] = { -HUGE_VAL, -HUGE_VAL }, tol;
+	unsigned int i, k, most, start = 0;
+	qaws_status st = QAWS_STATUS_OK;
+	if (out_bands)
+		*out_bands = NULL;
+	if (!out_bands || !desc || (desc->path_count && !desc->paths) || !(desc->tolerance >= 0) || !isfinite((double)desc->tolerance) || desc->max_bands > 4096)
+		return QAWS_STATUS_INVALID_ARGUMENT;
+	for (i = 0; i < desc->path_count; i++)
+	{
+		qaws_path_2d const* p = desc->paths + i;
+		qaws_vec2 a, b;
+		if (!p->closed || (p->curve_count && !p->curves))
+			return QAWS_STATUS_INVALID_ARGUMENT;
+		for (k = 0; k < p->curve_count; k++)
+			if (!p->curves[k] || p->curves[k]->dimension != QAWS_DIMENSION_2D)
+				return QAWS_STATUS_INVALID_ARGUMENT;
+		if (p->curve_count && qaws_path_compute_bounds_2d(&a, &b, p) == QAWS_STATUS_OK)
+			lo[0] = fmin(lo[0], a.x), lo[1] = fmin(lo[1], a.y), hi[0] = fmax(hi[0], b.x), hi[1] = fmax(hi[1], b.y);
+	}
+	most = desc->max_bands ? desc->max_bands : OB_BANDS;
+	tol = desc->tolerance > 0 ? (double)desc->tolerance : (hi[0] >= lo[0] ? 1e-5 * fmax(hi[0] - lo[0], hi[1] - lo[1]) : 0);
+	B = (qaws_outline_bands*)qaws_internal_zalloc(1, sizeof *B);
+	if (!B)
+		return QAWS_STATUS_ALLOCATION_FAILURE;
+	for (i = 0; i < desc->path_count && st == QAWS_STATUS_OK; i++)
+		st = ob_path(B, desc->paths + i, tol);
+	B->first = (unsigned int*)qaws_internal_zalloc(2 * (size_t)most + 1, sizeof *B->first);
+	if (!B->first && st == QAWS_STATUS_OK)
+		st = QAWS_STATUS_ALLOCATION_FAILURE;
+	for (k = 0; k < 2; k++)
+	{
+		/* the quadratics' own box */
+		B->lo[k] = B->n ? HUGE_VAL : 0, B->hi[k] = B->n ? -HUGE_VAL : 0;
+		for (i = 0; i < B->n; i++)
+		{
+			double r[2];
+			ob_range(r, B->q + 6 * (size_t)i, k);
+			B->lo[k] = fmin(B->lo[k], r[0]), B->hi[k] = fmax(B->hi[k], r[1]);
+		}
+		/* (read back as the caller's shader has them) */
+		B->lo[k] = (qaws_scalar)B->lo[k], B->hi[k] = (qaws_scalar)B->hi[k];
+	}
+	if (!(B->hi[0] > B->lo[0] && B->hi[1] > B->lo[1]))
+		B->n = 0;                       /* (nothing with an area) */
+	if (B->n && st == QAWS_STATUS_OK)
+		st = ob_sort(B, 1, most, &start);
+	if (B->n && st == QAWS_STATUS_OK)
+		st = ob_sort(B, 0, most, &start);
+	if (st != QAWS_STATUS_OK)
+	{
+		qaws_outline_bands_destroy(B);
+		return st;
+	}
+	*out_bands = B;
+	return QAWS_STATUS_OK;
+}
+
+void qaws_outline_bands_destroy(qaws_outline_bands* B)
+{
+	if (B)
+		qaws_internal_free(B->q), qaws_internal_free(B->first), qaws_internal_free(B->list), qaws_internal_free(B);
+}
+
+qaws_status qaws_outline_bands_get_view(qaws_outline_bands_view* out_view, qaws_outline_bands const* B)
+{
+	if (!out_view || !B)
+		return QAWS_STATUS_INVALID_ARGUMENT;
+	out_view->curves = B->q, out_view->band_first = B->first, out_view->band_curves = B->list, out_view->curve_count = B->n;
+	out_view->horizontal_count = B->count[0], out_view->vertical_count = B->count[1];
+	out_view->min_point.x = (qaws_scalar)B->lo[0], out_view->min_point.y = (qaws_scalar)B->lo[1];
+	out_view->max_point.x = (qaws_scalar)B->hi[0], out_view->max_point.y = (qaws_scalar)B->hi[1];
+	return QAWS_STATUS_OK;
+}
+
+static double ob_unit(double v)
+{
+	return v < 0 ? 0 : (v > 1 ? 1 : v);
+}
+
+/* The line through p along axis k = 0 (x) or 1 (y) against its band's curves, in pixels: the signed share of the pixel
+   ahead of the crossings, and how near the closest one is. Which roots count follows from the signs of the three control
+   values across the line alone, so that a crossing at the end of two curves counts once whatever the rounding. */
+static void ob_ray(qaws_outline_bands const* B, unsigned int k, double const* p, double const* pixel, double* cover, double* weight)
+{
+	unsigned int const* first = B->first + (k ? B->count[0] : 0);
+	unsigned int band, i, j, o = 1 - k;
+	*cover = *weight = 0;
+	if (!B->n || p[o] < B->lo[o] || p[o] > B->hi[o])
+		return;
+	band = ob_band(p[o], B->lo[o], B->hi[o], B->count[k]);
+	for (i = first[band]; i < first[band + 1]; i++)
+	{
+		qaws_scalar const* q = B->q + 6 * (size_t)B->list[i];
+		double u[3], v[3], a, b, d, t[2];
+		unsigned int code;
+		for (j = 0; j < 3; j++)
+			u[j] = ((double)q[2 * j + k] - p[k]) / pixel[k], v[j] = ((double)q[2 * j + o] - p[o]) / pixel[o];
+		if (fmax(fmax(u[0], u[1]), u[2]) < -0.5)
+		{
+			double r[2];
+			ob_range(r, q, k);
+			if ((r[1] - p[k]) / pixel[k] < -0.5)
+				break;                  /* (nor do the ones after it reach the pixel) */
+		}
+		code = 0x2e74u >> ((v[0] < 0) | (v[1] < 0) << 1 | (v[2] < 0) << 2) & 0x0101u;
+		if (!code)
+			continue;
+		a = v[0] - 2 * v[1] + v[2], b = v[0] - v[1], d = sqrt(fmax(b * b - a * v[0], 0));
+		if (fabs(a) < 1e-12 * (fabs(v[0]) + fabs(v[1]) + fabs(v[2])))
+			t[0] = t[1] = 0.5 * v[0] / b;
+		else
+			t[0] = b > 0 ? v[0] / (b + d) : (b - d) / a, t[1] = b < 0 ? v[0] / (b - d) : (b + d) / a;
+		for (j = 0; j < 2; j++)
+			if (j ? code > 1 : code & 1)
+			{
+				double x = ob_at(u, t[j]);
+				*cover += (j ? -1 : 1) * ob_unit(x + 0.5);
+				*weight = fmax(*weight, ob_unit(1 - 2 * fabs(x)));
+			}
+	}
+}
+
+/* the integral of (x held to [x0, x1]) - x0 along the part of a quadratic with y in [y0, y1], over dy */
+static double ob_strip(qaws_scalar const* q, double const* lo, double const* hi)
+{
+	double c[2][3], t[10], sum = 0;
+	unsigned int k, i, j, n = 0;
+	t[n++] = 0, t[n++] = 1;
+	for (k = 0; k < 2; k++)
+	{
+		double a, b, e;
+		c[k][0] = (double)q[k] - lo[k], c[k][1] = (double)q[2 + k] - lo[k], c[k][2] = (double)q[4 + k] - lo[k];
+		a = c[k][0] - 2 * c[k][1] + c[k][2], b = c[k][0] - c[k][1];
+		for (e = 0, i = 0; i < 2; i++, e = hi[k] - lo[k])
+		{
+			double d = b * b - a * (c[k][0] - e), w, r[2];
+			if (d < 0)
+				continue;
+			w = b + (b < 0 ? -sqrt(d) : sqrt(d));
+			r[0] = a != 0 ? w / a : -1, r[1] = w != 0 ? (c[k][0] - e) / w : -1;
+			for (j = 0; j < 2; j++)
+				if (r[j] > 0 && r[j] < 1)
+					t[n++] = r[j];
+		}
+	}
+	for (i = 1; i < n; i++)
+	{
+		double v = t[i];
+		for (j = i; j && t[j - 1] > v; j--)
+			t[j] = t[j - 1];
+		t[j] = v;
+	}
+	for (i = 0; i + 1 < n; i++)
+	{
+		double u = t[i], w = t[i + 1], m = 0.5 * (u + w), x = ob_at(c[0], m), y = ob_at(c[1], m), y0, y1, x0, x1;
+		if (!(w > u) || !(y > 0 && y < hi[1] - lo[1]) || !(x > 0))
+			continue;
+		y0 = ob_at(c[1], u), y1 = ob_at(c[1], w);
+		if (x >= hi[0] - lo[0])
+			sum += (hi[0] - lo[0]) * (y1 - y0);
+		else
+		{
+			/* x dy over a quadratic piece, from its ends and control point */
+			double kx, ky;
+			x0 = ob_at(c[0], u), x1 = ob_at(c[0], w), kx = 2 * x - 0.5 * (x0 + x1), ky = 2 * y - 0.5 * (y0 + y1);
+			sum += (x0 * (2 * ky + y1 - 3 * y0) + 2 * kx * (y1 - y0) + x1 * (3 * y1 - 2 * ky - y0)) / 6;
+		}
+	}
+	return sum;
+}
+
+static qaws_status ob_coverage(qaws_scalar* out, qaws_outline_bands const* B, qaws_vec2 const* points, unsigned int n, qaws_vec2 pixel, int exact)
+{
+	double size[2];
+	unsigned int i;
+	size[0] = pixel.x, size[1] = pixel.y;
+	if (!B || (n && (!out || !points)) || !(size[0] > 0) || !(size[1] > 0) || !isfinite(size[0]) || !isfinite(size[1]))
+		return QAWS_STATUS_INVALID_ARGUMENT;
+	for (i = 0; i < n; i++)
+	{
+		double p[2];
+		p[0] = points[i].x, p[1] = points[i].y;
+		if (!isfinite(p[0]) || !isfinite(p[1]))
+			return QAWS_STATUS_INVALID_ARGUMENT;
+		if (!exact)
+		{
+			double c[2], w[2];
+			ob_ray(B, 0, p, size, c, w), ob_ray(B, 1, p, size, c + 1, w + 1);
+			/* (the two rays turn opposite ways round the region) */
+			out[i] = (qaws_scalar)ob_unit(fmax(fabs(c[0] * w[0] - c[1] * w[1]) / fmax(w[0] + w[1], 1.0 / 65536), fmin(fabs(c[0]), fabs(c[1]))));
+		}
+		else
+		{
+			double lo[2], hi[2], sum = 0;
+			unsigned int k, j, b0, b1, b;
+			for (k = 0; k < 2; k++)
+				lo[k] = p[k] - 0.5 * size[k], hi[k] = p[k] + 0.5 * size[k];
+			out[i] = 0;
+			if (!B->n || hi[0] <= B->lo[0] || lo[0] >= B->hi[0] || hi[1] <= B->lo[1] || lo[1] >= B->hi[1])
+				continue;
+			b0 = ob_band(lo[1], B->lo[1], B->hi[1], B->count[0]), b1 = ob_band(hi[1], B->lo[1], B->hi[1], B->count[0]);
+			for (b = b0; b <= b1; b++)
+				for (j = B->first[b]; j < B->first[b + 1]; j++)
+				{
+					qaws_scalar const* q = B->q + 6 * (size_t)B->list[j];
+					double r[2];
+					ob_range(r, q, 0);
+					if (r[1] <= lo[0])
+						break;
+					/* a curve of several bands counts in the first one the pixel and it share */
+					if (b > b0)
+					{
+						ob_range(r, q, 1);
+						if (ob_band(r[0] - ob_slack(B, 1), B->lo[1], B->hi[1], B->count[0]) < b)
+							continue;
+					}
+					sum += ob_strip(q, lo, hi);
+				}
+			out[i] = (qaws_scalar)ob_unit(fabs(sum) / (size[0] * size[1]));
+		}
+	}
+	return QAWS_STATUS_OK;
+}
+
+qaws_status qaws_outline_bands_estimate_coverage(qaws_scalar* out_coverage, qaws_outline_bands const* bands, qaws_vec2 const* points,
+	unsigned int point_count, qaws_vec2 pixel)
+{
+	return ob_coverage(out_coverage, bands, points, point_count, pixel, 0);
+}
+
+qaws_status qaws_outline_bands_compute_coverage(qaws_scalar* out_coverage, qaws_outline_bands const* bands, qaws_vec2 const* points,
+	unsigned int point_count, qaws_vec2 pixel)
+{
+	return ob_coverage(out_coverage, bands, points, point_count, pixel, 1);
+}
