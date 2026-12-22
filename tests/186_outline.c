@@ -815,6 +815,120 @@ static void ot_test_overshoot(void)
 	qaws_clip_result_destroy(r), qaws_mesh_2d_destroy(m), ot_free(c, 4);
 }
 
+/* the area of p moved by (dx, dy), ~0 paths when refused */
+static double ot_embolden(qaws_path_2d const* p, double dx, double dy, qaws_join_type join, double min_width, unsigned int* n, unsigned int* held)
+{
+	qaws_outline_embolden_desc d;
+	qaws_clip_result* r = NULL;
+	double a = -1;
+	memset(&d, 0, sizeof d), d.paths = p, d.path_count = 1, d.fill_rule = QAWS_FILL_NON_ZERO;
+	d.dx = (qaws_scalar)dx, d.dy = (qaws_scalar)dy, d.join_type = join, d.min_width = (qaws_scalar)min_width;
+	*n = ~0u;
+	if (qaws_outline_embolden(&r, held, &d) == QAWS_STATUS_OK)
+		a = ot_result_area(r, n);
+	qaws_clip_result_destroy(r);
+	return a;
+}
+
+static void ot_test_embolden(void)
+{
+	double const pi = 3.14159265358979324, e = sizeof(qaws_scalar) == 4 ? 2e-4 : 2e-6;
+	/* a trapezoid with a notch, one curve of five corners: slid by 0.1 each way its rows get 0.2 longer per run, and where
+	   the notch is narrower than that it fills (thinned, the shoulders go where they are narrower) */
+	qaws_scalar q[12] = { 0, 0, 4, 0, 3, 1, 2, (qaws_scalar)0.5, 1, 1, 0, 0 };
+	struct { double dx, dy; qaws_join_type join; int shape; double area; char const* what; } const T[] = {
+		{ 0.1, 0.05, QAWS_JOIN_MITER, 0, 1.2 * 1.1, "a square, mitered" },
+		{ 0.1, 0.05, QAWS_JOIN_ROUND, 0, 1.3 + pi * 0.1 * 0.05, "a square, round corners" },
+		{ 0.1, 0, QAWS_JOIN_ROUND, 0, 1.2, "a square, across only" },
+		{ 0, 0.1, QAWS_JOIN_ROUND, 0, 1.2, "a square, up only" },
+		{ -0.1, -0.05, QAWS_JOIN_MITER, 0, 0.8 * 0.9, "a square, thinner" },
+		{ -0.1, 0, QAWS_JOIN_MITER, 0, 0.8, "a square, thinner across only" },
+		{ 0, 0, QAWS_JOIN_MITER, 0, 1, "a square, not moved" },
+		{ -0.5, -0.6, QAWS_JOIN_MITER, 0, 0, "a square, thinned away" },
+		{ 0.1, 0, QAWS_JOIN_ROUND, 1, 2.795, "a notched shape of one curve, across only" },
+		{ -0.1, 0, QAWS_JOIN_ROUND, 1, 1.65 + 3 * (13.0 / 30) * (13.0 / 30), "a notched shape of one curve, thinner across only" } };
+	qaws_curve *a[4], *poly = NULL, *bar[4];
+	qaws_path_2d p[3] = { { (qaws_curve const* const*)a, 4, 1 }, { (qaws_curve const* const*)&poly, 1, 1 }, { (qaws_curve const* const*)bar, 4, 1 } };
+	unsigned int i, n, held, h2;
+	double x, y;
+	char msg[256];
+	ot_rect(a, 0, 0, 1, 1), ot_rect(bar, 0, 0, 1, 0.02);
+	qaws_curve_create_polyline_2d(&poly, q, 6, 0);
+	for (i = 0; i < sizeof T / sizeof *T; i++)
+	{
+		x = ot_embolden(&p[T[i].shape], T[i].dx, T[i].dy, T[i].join, 0, &n, &held);
+		sprintf(msg, "%s: area %.7f (%.7f)", T[i].what, x, T[i].area);
+		printf("  %s\n", msg);
+		TEST_ASSERT(fabs(x - T[i].area) < e * (1 + T[i].area) && held == 0, msg);
+	}
+	/* a hairline that would vanish: held at the width asked for, or at its own when that is less */
+	x = ot_embolden(&p[2], -0.03, -0.03, QAWS_JOIN_MITER, 0, &n, &held);
+	TEST_ASSERT(x == 0 && n == 0, "a hairline thinned away without a minimum width");
+	x = ot_embolden(&p[2], -0.03, -0.03, QAWS_JOIN_MITER, 0.01, &n, &held);
+	y = ot_embolden(&p[2], -0.03, -0.03, QAWS_JOIN_MITER, 0.05, &i, &h2);
+	sprintf(msg, "a hairline 0.02 wide held at 0.01: area %.6f, %u path, %u held; at 0.05: area %.6f", x, n, held, y);
+	printf("  %s\n", msg);
+	TEST_ASSERT(x > 0.0092 && x < 0.0101 && n == 1 && held == 1 && y > 0.0185 && y < 0.0201 && i == 1 && h2 == 1, msg);
+	i = ot_embolden(&p[0], 0.1, -0.1, QAWS_JOIN_MITER, 0, &n, NULL) < 0;
+	i += ot_embolden(&p[0], -0.1, -0.1, QAWS_JOIN_MITER, -1, &n, NULL) < 0;
+	p[0].closed = 0, i += ot_embolden(&p[0], 0.1, 0.1, QAWS_JOIN_MITER, 0, &n, NULL) < 0;
+	TEST_ASSERT(i == 3, "opposite signs, a negative width and an open path are refused");
+	ot_free(a, 4), ot_free(bar, 4), ot_free(&poly, 1);
+}
+
+/* a curve that dips through a line and turns back to end on it: both meetings, whatever else is in the batch */
+static void ot_test_dip(void)
+{
+	double const m = sizeof(qaws_scalar) == 4 ? 8 : 1;      /* (in float the default tolerance is as wide as the small dip) */
+	qaws_scalar q[6] = { (qaws_scalar)(-0.0025 * m), (qaws_scalar)(0.0025 * m), 0, (qaws_scalar)(-0.00085 * m), 0, 0 };
+	qaws_bezier_desc b;
+	qaws_curve* c[3];
+	qaws_curve_batch_desc d;
+	qaws_curve_batch_hit_2d h[8];
+	unsigned int n = 0;
+	char msg[128];
+	memset(&b, 0, sizeof b), b.dimension = QAWS_DIMENSION_2D, b.degree = 2, b.control_points = q, b.control_point_count = 3;
+	c[0] = ot_line(0.012 * m, 0, -0.012 * m, 0), c[1] = NULL, c[2] = ot_line(0.4, 0.5, 0.41, 0.5);
+	qaws_curve_create_bezier(&c[1], &b);
+	memset(&d, 0, sizeof d), d.curves = (qaws_curve const* const*)c, d.curve_count = 3;
+	qaws_curve_batch_find_intersections_2d(h, &n, NULL, 8, &d);
+	sprintf(msg, "a dip through a line that ends on it: %u meetings (2)", n);
+	printf("  %s\n", msg);
+	TEST_ASSERT(n == 2, msg);
+	ot_free(c, 3);
+}
+
+/* a square with a loop of one curve whose two ends leave its corner the same way: twice inside, or a hole */
+static void ot_test_loop(void)
+{
+	int k;
+	for (k = 0; k < 2; k++)
+	{
+		double const s = k ? -0.05 : 0.05;
+		qaws_scalar q[12] = { (qaws_scalar)0.5, (qaws_scalar)0.5, (qaws_scalar)0.7, (qaws_scalar)0.5, (qaws_scalar)0.9, (qaws_scalar)(0.5 - s),
+			(qaws_scalar)0.9, (qaws_scalar)(0.5 + s), (qaws_scalar)0.7, (qaws_scalar)0.5, (qaws_scalar)0.5, (qaws_scalar)0.5 };
+		qaws_curve *a[4], *l = NULL;
+		qaws_path_2d p[2] = { { (qaws_curve const* const*)a, 4, 1 }, { (qaws_curve const* const*)&l, 1, 1 } };
+		qaws_bezier_desc b;
+		qaws_clip_desc d;
+		qaws_clip_result* r = NULL;
+		qaws_scalar in = 0;
+		unsigned int n;
+		double area;
+		char msg[128];
+		ot_rect(a, 0, 0, 1, 1);
+		memset(&b, 0, sizeof b), b.dimension = QAWS_DIMENSION_2D, b.degree = 5, b.control_points = q, b.control_point_count = 6;
+		qaws_curve_create_bezier(&l, &b);
+		qaws_path_compute_area_2d(&in, &p[1]);
+		memset(&d, 0, sizeof d), d.subjects = p, d.subject_count = 2, d.clip_type = QAWS_CLIP_UNION, d.fill_rule = QAWS_FILL_NON_ZERO;
+		qaws_clip_execute(&r, &d), area = ot_result_area(r, &n);
+		sprintf(msg, "a loop with one tangent at both ends (area %.6f): %u paths, area %.6f", (double)in, n, area);
+		printf("  %s\n", msg);
+		TEST_ASSERT((double)in * s > 0 && n == 1u + (unsigned int)k && fabs(area - (k ? 1 + (double)in : 1)) < 1e-5, msg);
+		qaws_clip_result_destroy(r), ot_free(a, 4), ot_free(&l, 1);
+	}
+}
+
 static void ot_test_refusals(void)
 {
 	qaws_outline* o = NULL;
@@ -847,6 +961,9 @@ int test_186_outline_main(void)
 	ot_test_place_modes();
 	ot_test_centerline();
 	ot_test_overshoot();
+	ot_test_embolden();
+	ot_test_dip();
+	ot_test_loop();
 	ot_test_refusals();
 	printf("  Results: %d passed, %d failed\n", g_pass, g_fail);
 	return g_fail;

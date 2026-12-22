@@ -18,6 +18,7 @@
 #include "qaws_status.h"
 #include "qaws_path.h"
 #include "qaws_clip.h"
+#include "qaws_offset.h"
 
 /*
  * Outlines: closed 2D shapes built from loose curves (lines, Beziers, any 2D qaws curve), as outlines of icons, cut
@@ -157,5 +158,34 @@ void qaws_outline_centerline_destroy(qaws_outline_centerline* centerline);
 unsigned int qaws_outline_centerline_get_curve_count(qaws_outline_centerline const* centerline);
 qaws_status qaws_outline_centerline_get_curve(qaws_outline_centerline_curve* out_curve, qaws_outline_centerline const* centerline, unsigned int index);
 unsigned int qaws_outline_centerline_get_node_count(qaws_outline_centerline const* centerline);
+
+/*
+ * Thicker or thinner: every side moved out (positive) or in (negative) by dx across and dy up, as an ellipse of those
+ * half axes rolled along the boundary would. A stem gets 2 dx wider, a bar 2 dy taller.
+ */
+typedef struct qaws_outline_embolden_desc
+{
+	qaws_path_2d const* paths;          /* closed paths */
+	unsigned int path_count;
+	qaws_fill_rule fill_rule;
+	qaws_scalar dx, dy;                 /* not of opposite signs (call twice for that: thicker first keeps more). With one 0
+	                                       every point slides along the other axis only; else the least counts as at least a
+	                                       64th of the other */
+	qaws_join_type join_type;           /* at the corners that open up, as qaws_offset's (a round one is the ellipse's arc);
+	                                       not used with dx or dy 0, where corners slide as they are */
+	qaws_scalar miter_limit;            /* as qaws_offset's; 0: 2 */
+	qaws_scalar min_width;              /* thinning keeps strokes at least this wide, or as wide as they are when narrower: one
+	                                       that would come out thinner is this wide round its centerline instead. 0: strokes
+	                                       may vanish */
+	qaws_scalar tolerance;              /* of the moved curves and of the unions; 0: 1e-6 of the extent (1e-5 in float) and
+	                                       the unions' default */
+	qaws_batch_executor const* executor;    /* optional, for the unions */
+} qaws_outline_embolden_desc;
+
+/* The region of the paths, thicker or thinner. A stroke held at min_width ends in a half circle and still draws back at
+   its ends; corners sharper than about 29 degrees count as strokes, wider ones draw back as they do without min_width.
+   out_held (optional): the stretches of centerline held. INVALID_ARGUMENT for a missing argument, an open path, dx and dy
+   of opposite signs, a negative width, limit or tolerance, a number not finite. */
+qaws_status qaws_outline_embolden(qaws_clip_result** out_result, unsigned int* out_held, qaws_outline_embolden_desc const* desc);
 
 #endif /* QAWS_OUTLINE_H */

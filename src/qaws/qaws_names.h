@@ -122,6 +122,8 @@
 #define qaws_outline_close_desc QAWS_SFX(qaws_outline_close_desc)
 #define qaws_outline_close_report QAWS_SFX(qaws_outline_close_report)
 #define qaws_outline_destroy QAWS_SFX(qaws_outline_destroy)
+#define qaws_outline_embolden QAWS_SFX(qaws_outline_embolden)
+#define qaws_outline_embolden_desc QAWS_SFX(qaws_outline_embolden_desc)
 #define qaws_outline_get_path QAWS_SFX(qaws_outline_get_path)
 #define qaws_outline_get_path_count QAWS_SFX(qaws_outline_get_path_count)
 #define qaws_outline_centerline QAWS_SFX(qaws_outline_centerline)

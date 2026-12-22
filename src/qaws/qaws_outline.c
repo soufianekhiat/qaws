@@ -6,6 +6,7 @@
 #include "qaws_inspect.h"
 #include "qaws_nurbs.h"
 #include "qaws_bspline.h"
+#include "qaws_arc.h"
 #include "qaws_clip_engine.h"
 #include "qaws_operations.h"
 #include "qaws_triangulate.h"
@@ -2002,4 +2003,604 @@ qaws_status qaws_outline_centerline_get_curve(qaws_outline_centerline_curve* out
 unsigned int qaws_outline_centerline_get_node_count(qaws_outline_centerline const* C)
 {
 	return C ? C->nodes : 0;
+}
+
+/* ======================================================================== */
+/*  Thicker, thinner                                                        */
+/* ======================================================================== */
+
+#define OE_STEPS 16                     /* places looked at per cubic of the centerline */
+#define OE_CORNER 0.25                  /* an end whose radius grows faster than this along the centerline is a corner's */
+#define OE_SQUASH (1.0 / 64)            /* the least of dx and dy over the other, when it is not 0 */
+#define OE_TURNS 32                     /* first room for a curve's extrema */
+
+/* a piece of a centerline curve within one of its cubics */
+typedef struct oe_piece
+{
+	qaws_curve const* c;
+	double a, b, in;                    /* its cubic's ends moved in a little: derivatives are taken between them */
+	double from, to;                    /* the way it is run */
+	double r;                           /* its discs' radius (0: the centerline's own) */
+	double side;                        /* 1: the envelope to the right of the curve's travel, -1: to the left */
+} oe_piece;
+
+/* the centerline at u: point and radius q, its unit direction and its radius's slope t */
+static void oe_axis(oe_piece const* g, double u, double* q, double* d1, double* d2)
+{
+	qaws_eval_result_3d e, f;
+	double v = u < g->a + g->in ? g->a + g->in : (u > g->b - g->in ? g->b - g->in : u);
+	qaws_curve_evaluate_3d(&e, g->c, (qaws_scalar)u, QAWS_EVAL_FLAG_POSITION);
+	qaws_curve_evaluate_3d(&f, g->c, (qaws_scalar)v, QAWS_EVAL_FLAG_D1 | QAWS_EVAL_FLAG_D2);
+	q[0] = e.position.x, q[1] = e.position.y, q[2] = g->r > 0 ? g->r : fmax((double)e.position.z, 0);
+	d1[0] = f.d1.x, d1[1] = f.d1.y, d1[2] = g->r > 0 ? 0 : f.d1.z;
+	d2[0] = f.d2.x, d2[1] = f.d2.y, d2[2] = g->r > 0 ? 0 : f.d2.z;
+}
+
+/* the discs' envelope on one side at u: c + r n, n = -s t + side sqrt(1 - s^2) m, with t the direction, m its right
+   normal and s the radius's slope */
+static void oe_side_at(void const* user, double u, double* p, double* d)
+{
+	oe_piece const* g = (oe_piece const*)user;
+	double q[3], a[3], b[3], v, s, w, dv, ds, dw, t[2], m[2], k, n[2], dn[2];
+	unsigned int i;
+	oe_axis(g, u, q, a, b);
+	v = hypot(a[0], a[1]);
+	if (!(v > 0))
+	{
+		p[0] = q[0], p[1] = q[1], d[0] = d[1] = 0;
+		return;
+	}
+	t[0] = a[0] / v, t[1] = a[1] / v, m[0] = g->side * t[1], m[1] = -g->side * t[0];
+	k = (a[0] * b[1] - a[1] * b[0]) / (v * v), dv = (a[0] * b[0] + a[1] * b[1]) / v;
+	s = a[2] / v, ds = b[2] / v - a[2] * dv / (v * v);
+	if (fabs(s) > 0.999)
+		s = s > 0 ? 0.999 : -0.999, ds = 0;
+	w = sqrt(1 - s * s), dw = -s * ds / w;
+	for (i = 0; i < 2; i++)
+	{
+		/* t' = -side k m, m' = side k t */
+		n[i] = -s * t[i] + w * m[i];
+		dn[i] = -ds * t[i] + s * g->side * k * m[i] + dw * m[i] + w * g->side * k * t[i];
+		p[i] = q[i] + q[2] * n[i], d[i] = a[i] + a[2] * n[i] + q[2] * dn[i];
+	}
+}
+
+/* a path of S being built: its start and where it has come */
+typedef struct oe_pen
+{
+	ol_set* S;
+	double tol, start[2], at[2];
+	int down;
+} oe_pen;
+
+static qaws_status oe_draw(oe_pen* P, void (*at)(void const* user, double u, double* p, double* d), void const* user, double from, double to)
+{
+	ol_fit b;
+	qaws_curve* c;
+	qaws_status st;
+	memset(&b, 0, sizeof b);
+	b.at = at, b.user = user, b.tol = P->tol, b.st = QAWS_STATUS_OK;
+	ol_fit_range(&b, from, to);
+	if (b.st == QAWS_STATUS_OK)
+	{
+		qaws_scalar* z = b.cp + 6 * b.count;
+		if (P->down)
+			b.cp[0] = (qaws_scalar)P->at[0], b.cp[1] = (qaws_scalar)P->at[1];
+		else
+			P->start[0] = b.cp[0], P->start[1] = b.cp[1], P->down = 1;
+		P->at[0] = z[0], P->at[1] = z[1];
+	}
+	st = ol_fit_end(&c, &b);
+	return st == QAWS_STATUS_OK ? ol_set_add(P->S, c) : st;
+}
+
+static qaws_status oe_line(oe_pen* P, double const* p)
+{
+	qaws_scalar l[4] = { (qaws_scalar)P->at[0], (qaws_scalar)P->at[1], (qaws_scalar)p[0], (qaws_scalar)p[1] };
+	qaws_curve* c;
+	qaws_status st;
+	if (!P->down)
+		P->start[0] = l[0], P->start[1] = l[1], P->down = 1;
+	P->at[0] = l[2], P->at[1] = l[3];
+	if (l[0] == l[2] && l[1] == l[3])
+		return QAWS_STATUS_OK;
+	st = qaws_curve_create_polyline_2d(&c, l, 2, 0);
+	return st == QAWS_STATUS_OK ? ol_set_add(P->S, c) : st;
+}
+
+/* is the envelope along a piece no more than its chord: shorter than an arc the tolerance tells from it, or running back
+   somewhere? (the discs are inscribed: a true envelope never runs back, only the centerline's fit where it ends a cubic) */
+static int oe_plain(oe_piece const* g, double tol)
+{
+	double p[2], d[2], q[3], a[3], b[3], from[2], to[2];
+	unsigned int i;
+	oe_axis(g, g->from, q, a, b);
+	oe_side_at(g, g->from, from, d), oe_side_at(g, g->to, to, d);
+	if ((to[0] - from[0]) * (to[0] - from[0]) + (to[1] - from[1]) * (to[1] - from[1]) <= 8 * q[2] * tol)
+		return 1;
+	for (i = 0; i <= 8; i++)
+	{
+		oe_side_at(g, g->from + (g->to - g->from) * i / 8, p, d), oe_axis(g, g->from + (g->to - g->from) * i / 8, q, a, b);
+		if (d[0] * a[0] + d[1] * a[1] < 0)
+			return 1;
+	}
+	return 0;
+}
+
+/* an exact arc: discs of one node, whatever is swept from it, lie on one circle */
+static qaws_status oe_arc(ol_set* S, double const* q, double from, double to)
+{
+	qaws_arc_segment g;
+	qaws_arc_desc d;
+	qaws_curve* c;
+	qaws_status st;
+	memset(&g, 0, sizeof g), memset(&d, 0, sizeof d);
+	g.center[0] = (qaws_scalar)q[0], g.center[1] = (qaws_scalar)q[1], g.radius = (qaws_scalar)q[2];
+	g.angle_start = (qaws_scalar)from, g.angle_end = (qaws_scalar)to;
+	d.dimension = QAWS_DIMENSION_2D, d.segments = &g, d.segment_count = 1;
+	st = qaws_curve_create_arc(&c, &d);
+	return st == QAWS_STATUS_OK ? ol_set_add(S, c) : st;
+}
+
+/* round the disc (q, its radius q[2]) counter-clockwise from the pen to p; a step back or a short one is left to the
+   next curve's start, which is moved to the pen */
+static qaws_status oe_round(oe_pen* P, double const* q, double const* p, int cap)
+{
+	double a = atan2(P->at[1] - q[1], P->at[0] - q[0]), z = atan2(p[1] - q[1], p[0] - q[0]);
+	if (z < a)
+		z += 6.283185307179586476925287;
+	if (hypot(p[0] - P->at[0], p[1] - P->at[1]) <= P->tol || !(q[2] > P->tol))
+		return QAWS_STATUS_OK;
+	if (!cap && z - a > 3.14159265358979323846)
+		return oe_line(P, p);
+	P->at[0] = p[0], P->at[1] = p[1];
+	return oe_arc(P->S, q, a, z);
+}
+
+/* back to the path's start */
+static qaws_status oe_shut(oe_pen* P)
+{
+	qaws_status st = oe_line(P, P->start);
+	P->down = 0;
+	return st;
+}
+
+static qaws_status oe_disc(ol_set* S, double const* q)
+{
+	qaws_status st = ol_set_path(S);
+	return st == QAWS_STATUS_OK ? oe_arc(S, q, 0, 6.283185307179586476925287) : st;
+}
+
+/* the region the pieces' discs sweep: down the right side, round the end, back up the left, round the start; a loop's
+   two sides are a path each */
+static qaws_status oe_sweep(ol_set* S, oe_piece* G, unsigned int n, int loop, double tol)
+{
+	oe_pen P;
+	unsigned int side, i;
+	double p[2], d[2], q[3], a[3], b[3];
+	qaws_status st = QAWS_STATUS_OK;
+	memset(&P, 0, sizeof P), P.S = S, P.tol = tol;
+	for (side = 0; side < 2 && st == QAWS_STATUS_OK; side++)
+	{
+		if (!side || loop)
+			st = ol_set_path(S);
+		for (i = 0; i < n && st == QAWS_STATUS_OK; i++)
+		{
+			oe_piece g = G[side ? n - 1 - i : i];
+			g.side = side ? -1 : 1;
+			if (side)
+				d[0] = g.from, g.from = g.to, g.to = d[0];
+			oe_side_at(&g, g.from, p, d), oe_axis(&g, g.from, q, a, b);
+			if (P.down)
+				st = oe_round(&P, q, p, side && !i);
+			if (st == QAWS_STATUS_OK && oe_plain(&g, tol))
+			{
+				if (!P.down)
+					P.at[0] = p[0], P.at[1] = p[1];
+				oe_side_at(&g, g.to, p, d);
+				st = oe_line(&P, p);
+			}
+			else if (st == QAWS_STATUS_OK)
+				st = oe_draw(&P, oe_side_at, &g, g.from, g.to);
+			if (st == QAWS_STATUS_OK && i + 1 == n && (side || loop))
+			{
+				oe_axis(&g, g.to, q, a, b);
+				memcpy(p, P.start, sizeof p);
+				st = oe_round(&P, q, p, !loop);
+				if (st == QAWS_STATUS_OK)
+					st = oe_shut(&P);
+			}
+		}
+	}
+	return st;
+}
+
+/* a place looked at along a centerline curve */
+typedef struct oe_stop
+{
+	double u, r, l;                     /* parameter, radius, length from the curve's start */
+	double over;                        /* what thinning leaves of the radius past half the least width */
+	unsigned int span;
+} oe_stop;
+
+typedef struct oe_pieces { oe_piece* g; unsigned int n; } oe_pieces;
+
+static void oe_piece_add(oe_pieces* L, qaws_curve const* c, unsigned int span, double from, double to, double r)
+{
+	oe_piece* g = L->g + L->n;
+	if (!(to > from))
+		return;
+	if (L->n && g[-1].a == span && g[-1].r == r)
+	{
+		g[-1].to = to;
+		return;
+	}
+	g->c = c, g->a = span, g->b = span + 1.0, g->in = sizeof(qaws_scalar) == 4 ? 1e-4 : 1e-9;
+	g->from = from, g->to = to, g->r = r, g->side = 1;
+	L->n++;
+}
+
+/* stops i to j of a centerline curve swept with discs of its own radius, half at most */
+static qaws_status oe_hold(ol_set* S, qaws_curve const* c, oe_stop const* s, unsigned int i, unsigned int j, int loop, double half, double tol)
+{
+	oe_pieces L;
+	unsigned int k, it;
+	qaws_status st;
+	L.n = 0, L.g = (oe_piece*)qaws_internal_malloc(qaws_internal_mul3(sizeof *L.g, 2, (size_t)(j - i) + 1));
+	if (!L.g)
+		return QAWS_STATUS_ALLOCATION_FAILURE;
+	for (k = i; k < j; k++)
+	{
+		int wide = s[k].r >= half, end = s[k + 1].r >= half;
+		double lo = s[k].u, hi = s[k + 1].u;
+		if (s[k + 1].span != s[k].span)
+			continue;                   /* (one place, seen from two cubics) */
+		if (wide == end)
+			lo = hi;
+		for (it = 0; it < 60 && hi > lo; it++)
+		{
+			qaws_eval_result_3d e;
+			double m = 0.5 * (lo + hi);
+			qaws_curve_evaluate_3d(&e, c, (qaws_scalar)m, QAWS_EVAL_FLAG_POSITION);
+			if (((double)e.position.z >= half) == wide)
+				lo = m;
+			else
+				hi = m;
+		}
+		oe_piece_add(&L, c, s[k].span, s[k].u, hi, wide ? half : 0);
+		oe_piece_add(&L, c, s[k].span, hi, s[k + 1].u, end ? half : 0);
+	}
+	if (L.n)
+		st = oe_sweep(S, L.g, L.n, loop, tol);
+	else
+	{
+		qaws_eval_result_3d e;
+		double q[3];
+		qaws_curve_evaluate_3d(&e, c, (qaws_scalar)s[i].u, QAWS_EVAL_FLAG_POSITION);
+		q[0] = e.position.x, q[1] = e.position.y, q[2] = fmin(half, (double)e.position.z);
+		st = oe_disc(S, q);
+	}
+	qaws_internal_free(L.g);
+	return st;
+}
+
+/* what thinning by (dx, dy) leaves of the radius at a stop, less half: the least over the disc's two nearest boundary
+   points, each moved in by the ellipse's reach along its normal */
+static void oe_look(oe_stop* s, qaws_curve const* c, double dx, double dy, double half)
+{
+	oe_piece g;
+	double q[3], a[3], b[3], v, t, w, reach = 0;
+	int k;
+	memset(&g, 0, sizeof g), g.c = c, g.a = s->span, g.b = s->span + 1.0, g.in = sizeof(qaws_scalar) == 4 ? 1e-4 : 1e-9;
+	oe_axis(&g, s->u, q, a, b);
+	v = hypot(a[0], a[1]), s->r = q[2];
+	if (v > 0)
+	{
+		t = fmax(-1, fmin(1, a[2] / v)), w = sqrt(1 - t * t), a[0] /= v, a[1] /= v;
+		for (k = -1; k < 2; k += 2)
+			reach = fmax(reach, hypot(dx * (-t * a[0] + k * w * a[1]), dy * (-t * a[1] - k * w * a[0])));
+	}
+	else
+		reach = fmax(dx, dy);
+	s->over = s->r - reach - half;
+}
+
+/* the strokes of a simple region that thinning by (dx, dy) leaves narrower than 2 half, as paths onto S (nonzero) */
+static qaws_status oe_strokes(ol_set* S, unsigned int* held, qaws_path_2d const* paths, unsigned int path_count, double dx, double dy, double half, double tol)
+{
+	qaws_outline_centerline_desc cd;
+	qaws_outline_centerline* C = NULL;
+	unsigned int *deg = NULL, i, k, n, spans, most = 0;
+	oe_stop* s = NULL;
+	qaws_status st;
+	memset(&cd, 0, sizeof cd);
+	cd.paths = paths, cd.path_count = path_count, cd.fill_rule = QAWS_FILL_NON_ZERO, cd.tolerance = (qaws_scalar)tol;
+	st = qaws_outline_centerline_create(&C, &cd);
+	if (st != QAWS_STATUS_OK)
+		return st;
+	for (i = 0; i < C->n; i++)
+	{
+		spans = qaws_curve_get_span_count(C->c[i].curve);
+		most = spans > most ? spans : most;
+	}
+	deg = (unsigned int*)qaws_internal_zalloc((size_t)C->nodes + 1, sizeof *deg);
+	s = (oe_stop*)qaws_internal_malloc(qaws_internal_mul3(sizeof *s, OE_STEPS + 1, (size_t)most + 1));
+	if (!deg || !s)
+		st = QAWS_STATUS_ALLOCATION_FAILURE;
+	for (i = 0; i < C->n && st == QAWS_STATUS_OK; i++)
+		deg[C->c[i].start]++, deg[C->c[i].end]++;
+	for (i = 0; i < C->n && st == QAWS_STATUS_OK; i++)
+	{
+		qaws_outline_centerline_curve const* c = C->c + i;
+		qaws_range range = qaws_curve_get_parameter_range(c->curve);
+		unsigned int a, b, from, to;
+		spans = range.max_value > range.min_value ? qaws_curve_get_span_count(c->curve) : 0;
+		for (n = 0, k = 0; n < (spans ? spans * (OE_STEPS + 1) : 1); n++)
+		{
+			qaws_eval_result_3d e;
+			double p[2];
+			s[n].span = n / (OE_STEPS + 1), s[n].u = s[n].span + (double)(n % (OE_STEPS + 1)) / OE_STEPS;
+			oe_look(s + n, c->curve, dx, dy, half);
+			qaws_curve_evaluate_3d(&e, c->curve, (qaws_scalar)s[n].u, QAWS_EVAL_FLAG_POSITION);
+			s[n].l = n ? s[n - 1].l + hypot(e.position.x - p[0], e.position.y - p[1]) : 0;
+			p[0] = e.position.x, p[1] = e.position.y;
+		}
+		for (a = 0; a < n && st == QAWS_STATUS_OK; a = b)
+		{
+			int first, last;
+			for (b = a; b < n && s[b].over < 0; b++)
+				;
+			if (b == a)
+			{
+				b++;
+				continue;
+			}
+			/* stops a to b - 1 come out too narrow. A run from a free end whose radius grows fast is a corner drawing back,
+			   as any corner does when thinned */
+			first = !a && deg[c->start] == 1, last = b == n && deg[c->end] == 1;
+			if (first != last)
+			{
+				unsigned int tip = first ? 0 : n - 1, root = first ? (b < n ? b : n - 1) : (a ? a - 1 : 0);
+				if (s[root].r - s[tip].r > OE_CORNER * fabs(s[root].l - s[tip].l))
+				{
+					/* (the fork it hangs from is held where it is narrow too) */
+					if (first ? b == n : !a)
+					{
+						qaws_eval_result_3d e;
+						double q[3];
+						qaws_curve_evaluate_3d(&e, c->curve, (qaws_scalar)s[root].u, QAWS_EVAL_FLAG_POSITION);
+						q[0] = e.position.x, q[1] = e.position.y, q[2] = fmin(half, s[root].r);
+						st = oe_disc(S, q);
+					}
+					continue;
+				}
+			}
+			/* on until well inside what thinning leaves */
+			for (from = a; from && s[from].over < 0.5 * half; from--)
+				;
+			for (to = b - 1; to + 1 < n && s[to].over < 0.5 * half; to++)
+				;
+			for (b = to > b ? to : b; b < n && s[b].over < 0.5 * half; b++)
+				;
+			st = oe_hold(S, c->curve, s, from, to, c->closed && !from && to + 1 == n, half, tol);
+			++*held;
+		}
+	}
+	qaws_internal_free(deg), qaws_internal_free(s);
+	qaws_outline_centerline_destroy(C);
+	return st;
+}
+
+static qaws_status oe_views(qaws_path_2d** out, unsigned int* count, qaws_clip_result const* r)
+{
+	unsigned int i;
+	qaws_status st = QAWS_STATUS_OK;
+	*count = qaws_clip_result_get_path_count(r);
+	*out = (qaws_path_2d*)qaws_internal_malloc(qaws_internal_mul2(sizeof **out, (size_t)*count + 1));
+	if (!*out)
+		return QAWS_STATUS_ALLOCATION_FAILURE;
+	for (i = 0; i < *count && st == QAWS_STATUS_OK; i++)
+		st = qaws_clip_result_get_path(*out + i, r, i);
+	return st;
+}
+
+/* the region's paths stretched by sx and sy, onto S */
+static qaws_status oe_scaled(ol_set* S, qaws_path_2d const* p, unsigned int n, double sx, double sy)
+{
+	double const m[6] = { sx, 0, 0, 0, sy, 0 };
+	unsigned int i;
+	qaws_status st = QAWS_STATUS_OK;
+	for (i = 0; i < n && st == QAWS_STATUS_OK; i++)
+		st = ol_place_path(S, p + i, m);
+	return st;
+}
+
+/* c from t0 to t1 slid by (dx, dy) and by (-dx, -dy), the region between the two as a counter-clockwise path onto S; the
+   piece crosses the direction it slides in one way only */
+static qaws_status oe_slide_piece(ol_set* S, qaws_curve const* c, double t0, double t1, double dx, double dy)
+{
+	qaws_curve *piece = NULL, *side[2] = { NULL, NULL }, *back = NULL, *l;
+	qaws_eval_result_2d e, f;
+	double x, y;
+	unsigned int k;
+	int left;
+	qaws_status st = QAWS_STATUS_OK;
+	qaws_curve_evaluate_2d(&e, c, (qaws_scalar)t0, QAWS_EVAL_FLAG_POSITION);
+	qaws_curve_evaluate_2d(&f, c, (qaws_scalar)t1, QAWS_EVAL_FLAG_POSITION);
+	x = (double)f.position.x - e.position.x, y = (double)f.position.y - e.position.y;
+	if (x * dy == y * dx)
+		return QAWS_STATUS_OK;          /* (along the direction it covers nothing) */
+	left = x * dy - y * dx > 0;
+	st = qaws_curve_extract(&piece, c, (qaws_scalar)t0, (qaws_scalar)t1);
+	for (k = 0; k < 2 && st == QAWS_STATUS_OK; k++)
+	{
+		/* side 0 on the right of travel */
+		double const s = (k == 0) == left ? -1 : 1;
+		qaws_scalar const m[6] = { 1, 0, (qaws_scalar)(s * dx), 0, 1, (qaws_scalar)(s * dy) };
+		st = qaws_curve_transform_2d(&side[k], piece, m);
+	}
+	if (st == QAWS_STATUS_OK)
+		st = qaws_curve_reverse(&back, side[1]);
+	if (st == QAWS_STATUS_OK)
+		st = ol_set_path(S);
+	if (st == QAWS_STATUS_OK)
+		st = ol_set_add(S, side[0]), side[0] = NULL;
+	for (k = 0; k < 2 && st == QAWS_STATUS_OK; k++)
+	{
+		qaws_eval_result_2d const* g = k ? &e : &f;
+		double const s = left == !k ? 1 : -1;
+		qaws_scalar const q[4] = { (qaws_scalar)(g->position.x - s * dx), (qaws_scalar)(g->position.y - s * dy),
+			(qaws_scalar)(g->position.x + s * dx), (qaws_scalar)(g->position.y + s * dy) };
+		st = qaws_curve_create_polyline_2d(&l, q, 2, 0);
+		if (st == QAWS_STATUS_OK)
+			st = ol_set_add(S, l);
+		if (st == QAWS_STATUS_OK && !k)
+			st = ol_set_add(S, back), back = NULL;
+	}
+	qaws_curve_destroy(piece), qaws_curve_destroy(side[0]), qaws_curve_destroy(side[1]), qaws_curve_destroy(back);
+	return st;
+}
+
+/* what the boundary covers as it slides along one axis, dx or dy being 0, as paths onto S (nonzero): the curves cut where
+   they run along that axis, and at every span boundary (a corner turns without running along it) */
+static qaws_status oe_slide(ol_set* S, qaws_path_2d const* paths, unsigned int path_count, double dx, double dy)
+{
+	unsigned int i, j, k, s, n, cap = OE_TURNS;
+	qaws_scalar* t = (qaws_scalar*)qaws_internal_malloc(sizeof *t * cap);
+	qaws_status st = t ? QAWS_STATUS_OK : QAWS_STATUS_ALLOCATION_FAILURE;
+	for (i = 0; i < path_count && st == QAWS_STATUS_OK; i++)
+		for (j = 0; j < paths[i].curve_count && st == QAWS_STATUS_OK; j++)
+		{
+			qaws_curve const* c = paths[i].curves[j];
+			double from = c->span_boundaries[0];
+			st = qaws_curve_find_extrema(t, &n, c, cap, dx > 0);
+			if (st == QAWS_STATUS_BUFFER_TOO_SMALL)
+			{
+				qaws_scalar* m = (qaws_scalar*)qaws_internal_realloc(t, qaws_internal_mul2(sizeof *t, n));
+				if (m)
+					t = m, cap = n;
+				st = m ? qaws_curve_find_extrema(t, &n, c, cap, dx > 0) : QAWS_STATUS_ALLOCATION_FAILURE;
+			}
+			for (k = s = 0; s < c->span_count && st == QAWS_STATUS_OK; s++)
+			{
+				double const to = c->span_boundaries[s + 1], near = (to - from) * (sizeof(qaws_scalar) == 4 ? 1e-4 : 1e-8);
+				for (; k < n && t[k] < to - near && st == QAWS_STATUS_OK; k++)
+					if (t[k] > from + near)
+						st = oe_slide_piece(S, c, from, (double)t[k], dx, dy), from = t[k];
+				if (st == QAWS_STATUS_OK)
+					st = oe_slide_piece(S, c, from, to, dx, dy);
+				from = to;
+			}
+		}
+	qaws_internal_free(t);
+	return st;
+}
+
+static qaws_status oe_set_views(qaws_path_2d** out, ol_set const* S)
+{
+	unsigned int i;
+	*out = (qaws_path_2d*)qaws_internal_malloc(qaws_internal_mul2(sizeof **out, (size_t)S->np + 1));
+	for (i = 0; *out && i < S->np; i++)
+		(*out)[i].curves = (qaws_curve const* const*)(S->c + S->first[i]), (*out)[i].curve_count = S->count[i], (*out)[i].closed = 1;
+	return *out ? QAWS_STATUS_OK : QAWS_STATUS_ALLOCATION_FAILURE;
+}
+
+qaws_status qaws_outline_embolden(qaws_clip_result** out_result, unsigned int* out_held, qaws_outline_embolden_desc const* desc)
+{
+	qaws_clip_result *simple = NULL, *moved = NULL;
+	qaws_path_2d *paths = NULL, *wide = NULL, *back = NULL, *all = NULL;
+	unsigned int count = 0, moved_count = 0, i, held = 0;
+	ol_set scaled, last;
+	qaws_clip_desc cd;
+	qaws_offset_group group;
+	qaws_offset_desc od;
+	double dx, dy, d, sx, sy, tol = 0;
+	int thin;
+	qaws_status st;
+	if (out_result)
+		*out_result = NULL;
+	if (out_held)
+		*out_held = 0;
+	if (!out_result || !desc || (desc->path_count && !desc->paths) || !isfinite((double)desc->dx) || !isfinite((double)desc->dy) ||
+		(double)desc->dx * (double)desc->dy < 0 || !(desc->min_width >= 0) || !isfinite((double)desc->min_width) || !(desc->tolerance >= 0) ||
+		!isfinite((double)desc->tolerance) || !(desc->miter_limit >= 0) || (unsigned int)desc->join_type > QAWS_JOIN_MITER)
+		return QAWS_STATUS_INVALID_ARGUMENT;
+	for (i = 0; i < desc->path_count; i++)
+		if (!desc->paths[i].closed)
+			return QAWS_STATUS_INVALID_ARGUMENT;
+	memset(&scaled, 0, sizeof scaled), memset(&last, 0, sizeof last);
+	memset(&cd, 0, sizeof cd);
+	cd.subjects = desc->paths, cd.subject_count = desc->path_count, cd.clip_type = QAWS_CLIP_UNION, cd.fill_rule = desc->fill_rule;
+	cd.tolerance = desc->tolerance, cd.executor = desc->executor;
+	st = qaws_clip_execute(&simple, &cd);
+	dx = fabs((double)desc->dx), dy = fabs((double)desc->dy), d = fmax(dx, dy);
+	if (st != QAWS_STATUS_OK || !(d > 0) || !qaws_clip_result_get_path_count(simple))
+	{
+		*out_result = simple;
+		return st;
+	}
+	st = oe_views(&paths, &count, simple);
+	for (i = 0; i < count && st == QAWS_STATUS_OK; i++)
+		tol = fmax(tol, (double)qaws_internal_flatten_extent(paths[i].curves, paths[i].curve_count, 2, NULL, 0));
+	tol = desc->tolerance > 0 ? (double)desc->tolerance : (sizeof(qaws_scalar) == 4 ? 1e-5 : 1e-6) * fmax(tol, d);
+	thin = desc->dx + desc->dy < 0;
+	sx = sy = 1;
+	if (!(dx > 0 && dy > 0))
+	{
+		/* along one axis: the region with what its boundary covers as it slides, or without it */
+		if (st == QAWS_STATUS_OK)
+			st = oe_slide(&scaled, paths, count, dx, dy);
+		if (st == QAWS_STATUS_OK && !thin)
+			st = oe_scaled(&scaled, paths, count, 1, 1);
+		if (st == QAWS_STATUS_OK)
+			st = oe_set_views(&wide, &scaled);
+		if (st == QAWS_STATUS_OK)
+		{
+			cd.fill_rule = QAWS_FILL_NON_ZERO;
+			cd.subjects = thin ? paths : wide, cd.subject_count = thin ? count : scaled.np;
+			cd.clips = thin ? wide : NULL, cd.clip_count = thin ? scaled.np : 0, cd.clip_type = thin ? QAWS_CLIP_DIFFERENCE : QAWS_CLIP_UNION;
+			st = qaws_clip_execute(&moved, &cd);
+			cd.clips = NULL, cd.clip_count = 0, cd.clip_type = QAWS_CLIP_UNION;
+		}
+	}
+	else
+	{
+		/* the ellipse of half axes dx and dy is a circle of radius d where each axis is stretched by d over its own */
+		sx = d / fmax(dx, d * OE_SQUASH), sy = d / fmax(dy, d * OE_SQUASH);
+		if (st == QAWS_STATUS_OK)
+			st = oe_scaled(&scaled, paths, count, sx, sy);
+		if (st == QAWS_STATUS_OK)
+			st = oe_set_views(&wide, &scaled);
+		if (st == QAWS_STATUS_OK)
+		{
+			memset(&group, 0, sizeof group), memset(&od, 0, sizeof od);
+			group.paths = wide, group.path_count = scaled.np, group.join_type = desc->join_type, group.end_type = QAWS_END_POLYGON;
+			od.groups = &group, od.group_count = 1, od.delta = (qaws_scalar)(thin ? -d : d), od.miter_limit = desc->miter_limit;
+			od.tolerance = (qaws_scalar)tol, od.executor = desc->executor;
+			st = qaws_offset_execute(&moved, &od);
+		}
+	}
+	if (st == QAWS_STATUS_OK && desc->min_width > 0 && thin)
+		st = oe_strokes(&last, &held, paths, count, dx, dy, 0.5 * (double)desc->min_width, tol);
+	if (st == QAWS_STATUS_OK && sx == 1 && sy == 1 && !last.np)
+		*out_result = moved, moved = NULL;
+	else if (st == QAWS_STATUS_OK)
+	{
+		st = oe_views(&back, &moved_count, moved);
+		if (st == QAWS_STATUS_OK)
+			st = oe_scaled(&last, back, moved_count, 1 / sx, 1 / sy);
+		if (st == QAWS_STATUS_OK)
+			st = oe_set_views(&all, &last);
+		if (st == QAWS_STATUS_OK)
+		{
+			cd.subjects = all, cd.subject_count = last.np, cd.fill_rule = QAWS_FILL_NON_ZERO;
+			st = qaws_clip_execute(out_result, &cd);
+		}
+	}
+	if (out_held && st == QAWS_STATUS_OK)
+		*out_held = held;
+	qaws_clip_result_destroy(simple), qaws_clip_result_destroy(moved);
+	qaws_internal_free(paths), qaws_internal_free(wide), qaws_internal_free(back), qaws_internal_free(all);
+	ol_set_free(&scaled), ol_set_free(&last);
+	return st;
 }

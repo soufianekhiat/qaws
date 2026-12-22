@@ -1,9 +1,10 @@
-# qaws_outline.h: closed shapes from loose curves, laid out, and their centerlines
+# qaws_outline.h: closed shapes from loose curves, laid out, thicker or thinner, and their centerlines
 
 Outlines of icons, cut paths and lettering come as pieces in any order, with ends that meet only roughly.
 `qaws_outline_close` joins them into closed paths; `qaws_outline_place` lays shapes out in a row or along a guide curve
 and unites them into one region (a `qaws_clip_result`, see [clip.md](clip.md)). `qaws_outline_centerline_create` finds the
-curves that run down the middle of a shape's strokes, with the half width along them.
+curves that run down the middle of a shape's strokes, with the half width along them. `qaws_outline_embolden` makes the
+strokes thicker or thinner.
 
 Declared for both precisions (see core.md). Thread-safe on immutable curves.
 
@@ -137,6 +138,33 @@ void qaws_outline_centerline_destroy(qaws_outline_centerline* centerline);
 unsigned int qaws_outline_centerline_get_curve_count(qaws_outline_centerline const* centerline);
 qaws_status qaws_outline_centerline_get_curve(qaws_outline_centerline_curve* out_curve, qaws_outline_centerline const* centerline, unsigned int index);
 unsigned int qaws_outline_centerline_get_node_count(qaws_outline_centerline const* centerline);
+
+/* thicker or thinner: every side moved out (positive) or in (negative) by dx across and dy up, as an ellipse of those half
+   axes rolled along the boundary would */
+typedef struct qaws_outline_embolden_desc
+{
+	qaws_path_2d const* paths;          /* closed paths */
+	unsigned int path_count;
+	qaws_fill_rule fill_rule;
+	qaws_scalar dx, dy;                 /* not of opposite signs (call twice for that: thicker first keeps more). With one 0
+	                                       every point slides along the other axis only; else the least counts as at least a
+	                                       64th of the other */
+	qaws_join_type join_type;           /* at the corners that open up, as qaws_offset's (a round one is the ellipse's arc);
+	                                       not used with dx or dy 0, where corners slide as they are */
+	qaws_scalar miter_limit;            /* as qaws_offset's; 0: 2 */
+	qaws_scalar min_width;              /* thinning keeps strokes at least this wide, or as wide as they are when narrower: one
+	                                       that would come out thinner is this wide round its centerline instead. 0: strokes
+	                                       may vanish */
+	qaws_scalar tolerance;              /* of the moved curves and of the unions; 0: 1e-6 of the extent (1e-5 in float) and
+	                                       the unions' default */
+	qaws_batch_executor const* executor;    /* optional, for the unions */
+} qaws_outline_embolden_desc;
+
+/* The region of the paths, thicker or thinner. A stroke held at min_width ends in a half circle and still draws back at
+   its ends; corners sharper than about 29 degrees count as strokes, wider ones draw back as they do without min_width.
+   out_held (optional): the stretches of centerline held. INVALID_ARGUMENT for a missing argument, an open path, dx and dy
+   of opposite signs, a negative width, limit or tolerance, a number not finite. */
+qaws_status qaws_outline_embolden(qaws_clip_result** out_result, unsigned int* out_held, qaws_outline_embolden_desc const* desc);
 ```
 
 ## The three ways along a guide
@@ -147,6 +175,19 @@ unsigned int qaws_outline_centerline_get_node_count(qaws_outline_centerline cons
   stretches outside and squeezes inside; stems fan out.
 - `QAWS_OUTLINE_ARAP`: between the two. The shape leans and flexes toward its morphed place and keeps its strokes' widths;
   `stiffness` sets how much. The slowest: a mesh and a solve per placement (tens of milliseconds for a letter).
+
+## Thicker, thinner
+
+`qaws_outline_embolden` moves both sides of every stroke: a stem gets `2 dx` wider, a bar `2 dy` taller. The usual ways
+to set it:
+
+- `dx = dy`: an even weight change, the same as `qaws_offset` by that distance.
+- `dx > dy`: stems gain more than bars, which keeps a small shape's openings.
+- `dy = 0`: only widths change; heights stay as they are to the last digit.
+
+Thinning alone loses every stroke narrower than twice the move. With `min_width` those are drawn again at that width round
+their centerline (as wide as they were, when they were narrower), so hairlines and thin joins stay. What tapers fast, as a
+bracketed serif or a blunt corner, still draws back. A minimum width costs a centerline: up to five times the time without.
 
 ## Example: shapes round a circle
 
