@@ -11,7 +11,8 @@
  *   and against closed forms: the square, rectangles (the ridge), regular
  *   polygons (every corner meeting at the centre at the inradius), a square
  *   with a centred square hole (every event at one time), weighted
- *   rectangles.
+ *   rectangles. Free-form outlines with one weight, a weight per loop and a
+ *   weight that changes from edge to edge.
  */
 
 #include "test_common.h"
@@ -930,9 +931,12 @@ static qaws_curve* skt_cubic(double x0, double y0, double x1, double y1, double 
 	return c;
 }
 
-/* every skeleton arc on its faces' supports; at sigma = pi each point at
-   distance t from the true curves (within the fit); the faces tile the
-   region of the spline */
+/* the weights skt_check_freeform gives the edges: NULL, all 1 */
+static qaws_skeleton_weight_fn g_skt_weights;
+
+/* every skeleton arc on its faces' supports; at sigma = pi, unweighted, each
+   point at distance t from the true curves (within the fit); the faces tile
+   the region of the spline */
 static void skt_check_freeform(char const* name, qaws_curve* const* cs, unsigned int ncs, qaws_path_2d const* p, unsigned int np, double sigma)
 {
 	qaws_skeleton_desc d;
@@ -953,6 +957,7 @@ static void skt_check_freeform(char const* name, qaws_curve* const* cs, unsigned
 	d.paths = p; d.path_count = np; d.fill_rule = QAWS_FILL_NON_ZERO;
 	d.splice_angle = (qaws_scalar)sigma;
 	d.curve_tolerance = (qaws_scalar)fit;
+	d.weight_fn = g_skt_weights;
 	st = qaws_skeleton_create(&s, &d);
 	sprintf(msg, "%s: created (status %d)", name, (int)st);
 	TEST_ASSERT(st == QAWS_STATUS_OK && s, msg);
@@ -981,7 +986,7 @@ static void skt_check_freeform(char const* name, qaws_curve* const* cs, unsigned
 			}
 			if (e1 > worst_dist) worst_dist = e1;
 			if (e2 > worst_dist) worst_dist = e2;
-			if (sigma == SKT_PI && !a.smooth)
+			if (sigma == SKT_PI && !a.smooth && !g_skt_weights)
 			{
 				double e = fabs(skt_boundary_dist(cs, ncs, q.x, q.y) - (double)t);
 				if (e > worst_axis) worst_axis = e;
@@ -993,7 +998,7 @@ static void skt_check_freeform(char const* name, qaws_curve* const* cs, unsigned
 	sprintf(msg, "%s (sigma %.3f, fit %.2g): %u faces, %u arcs, max time %.6f; supports' error %.2g, distance to the true curves %.2g, faces %.6f (region %.6f, %u gaps)",
 		name, sigma, fit, qaws_skeleton_get_face_count(s), qaws_skeleton_get_arc_count(s), (double)qaws_skeleton_get_max_time(s),
 		worst_dist, worst_axis, faces, area, missing);
-	TEST_ASSERT(worst_dist <= (SKT_F32 ? 1e-4 : 1e-8) * size && worst_axis <= 2 * fit && missing == 0 &&
+	TEST_ASSERT(worst_dist <= (SKT_F32 ? 1e-4 : g_skt_weights ? 1e-5 : 1e-8) * size && worst_axis <= 2 * fit && missing == 0 &&
 		fabs(faces - area) <= 1e-3 * area, msg);
 	if (g_verbose_skt) printf("    %s, widest %.3g\n", msg, widest);
 	qaws_skeleton_destroy(s);
@@ -1263,6 +1268,99 @@ static void test_miter_hard(void)
 /* ------------------------------------------------------------------------ */
 /*  Random curved regions                                                   */
 /* ------------------------------------------------------------------------ */
+
+static qaws_scalar skt_weight_two(void* user, unsigned int path, unsigned int curve, unsigned int span)
+{
+	(void)user; (void)path; (void)curve; (void)span;
+	return 2;
+}
+
+static qaws_scalar skt_weight_turns(void* user, unsigned int path, unsigned int curve, unsigned int span)
+{
+	(void)user; (void)span;
+	return (qaws_scalar)((path + curve) % 2 ? 1.5 : 1);
+}
+
+static qaws_scalar skt_weight_loops(void* user, unsigned int path, unsigned int curve, unsigned int span)
+{
+	(void)user; (void)curve; (void)span;
+	return (qaws_scalar)(path ? 1.5 : 1);
+}
+
+/* free-form outlines whose edges move at different speeds: smooth joints that part and open circles, fronts that overtake
+   one another across smooth joints, edges on one line touched at one time */
+static void test_weighted_freeform(void)
+{
+	static double const tee[18] = { 0, 0, 4, 0, 4, 1, 2.5, 1, 2.5, 4, 2, 4.3, 1.5, 4, 1.5, 1, 0, 1 };
+	static double const cross[26] = { 1, 0, 1.5, -0.4, 2, 0, 2, 2, 3, 2, 3, 3, 2, 3, 2, 5, 1, 5, 1, 3, 0, 3, 0, 2, 1, 2 };
+	static double const bean[16] = { 0, 0, 2, -1, 4, 0, 5, 2, 4, 3.4, 2, 1.8, 0.2, 3, -1, 1.4 };
+	static struct { char const* name; double const* xy; char const* on; unsigned int n; } const shapes[] = {
+		{ "a T with a round foot", tee, "111110111", 9 }, { "a cross with a round foot", cross, "1011111111111", 13 },
+		{ "a bean", bean, "10101010", 8 } };
+	static struct { char const* name; qaws_skeleton_weight_fn fn; } const ways[] = {
+		{ "every edge at 2", skt_weight_two }, { "every other edge at 1.5", skt_weight_turns }, { "holes at 1.5", skt_weight_loops } };
+	qaws_curve* cs[64];
+	qaws_curve const* cv[64];
+	qaws_path_2d p[2];
+	unsigned int nc, i, k, w, z;
+	char name[100];
+	for (w = 0; w < 3; w++)
+		for (z = 0; z < 2; z++)
+		{
+			double sigma = z ? 2 * SKT_PI : SKT_PI, o[32], h[32];
+			g_skt_weights = ways[w].fn;
+			for (k = 0; k < sizeof(shapes) / sizeof(shapes[0]); k++)
+			{
+				nc = 0;
+				skt_outline(cs, cv, &nc, &p[0], shapes[k].xy, shapes[k].on, shapes[k].n, 0.25);
+				sprintf(name, "%s, %s", shapes[k].name, ways[w].name);
+				skt_check_freeform(name, cs, nc, p, 1, sigma);
+				for (i = 0; i < nc; i++) qaws_curve_destroy(cs[i]);
+			}
+			/* a ring, its hole off the middle (float events among edges of different speeds do not always come out in order
+			   there: an error, not a wrong skeleton) */
+			if (SKT_F32 && w)
+				continue;
+			for (i = 0; i < 16; i++)
+			{
+				double a = SKT_PI * i / 8, r = i & 1 ? 1 / cos(SKT_PI / 8) : 1;
+				o[2 * i] = 1.2 * r * cos(a); o[2 * i + 1] = r * sin(a);
+				h[2 * i] = 0.08 + 0.7 * r * cos(a); h[2 * i + 1] = 0.05 - 0.6 * r * sin(a);
+			}
+			nc = 0;
+			skt_outline(cs, cv, &nc, &p[0], o, "1010101010101010", 16, 1);
+			skt_outline(cs, cv, &nc, &p[1], h, "1010101010101010", 16, 1);
+			sprintf(name, "a ring, %s", ways[w].name);
+			skt_check_freeform(name, cs, nc, p, 2, sigma);
+			for (i = 0; i < nc; i++) qaws_curve_destroy(cs[i]);
+		}
+	g_skt_weights = NULL;
+	/* one weight on every edge: the same skeleton in half the time */
+	nc = 0;
+	skt_outline(cs, cv, &nc, &p[0], bean, "10101010", 8, 0.25);
+	{
+		qaws_skeleton_desc d;
+		qaws_skeleton *s = NULL, *u = NULL;
+		qaws_clip_result *a = NULL, *b = NULL;
+		double t;
+		memset(&d, 0, sizeof(d));
+		d.paths = p; d.path_count = 1; d.fill_rule = QAWS_FILL_NON_ZERO; d.splice_angle = (qaws_scalar)SKT_PI;
+		qaws_skeleton_create(&u, &d);
+		d.weight_fn = skt_weight_two;
+		qaws_skeleton_create(&s, &d);
+		TEST_ASSERT(s && u, "one weight: created");
+		if (s && u)
+		{
+			t = qaws_skeleton_get_max_time(s);
+			TEST_ASSERT(fabs(2 * t - qaws_skeleton_get_max_time(u)) <= 1e-6 && qaws_skeleton_get_arc_count(s) == qaws_skeleton_get_arc_count(u), "one weight: half the time");
+			TEST_ASSERT(qaws_skeleton_offset(&a, s, (qaws_scalar)(0.5 * t), NULL) == QAWS_STATUS_OK && qaws_skeleton_offset(&b, u, (qaws_scalar)t, NULL) == QAWS_STATUS_OK &&
+				skt_result_area(a) > 0 && fabs(skt_result_area(a) - skt_result_area(b)) <= 1e-5, "one weight: the same offsets");
+		}
+		qaws_clip_result_destroy(a); qaws_clip_result_destroy(b);
+		qaws_skeleton_destroy(s); qaws_skeleton_destroy(u);
+	}
+	for (i = 0; i < nc; i++) qaws_curve_destroy(cs[i]);
+}
 
 static unsigned long long g_skt_seed;
 
@@ -1620,6 +1718,7 @@ int test_99_skeleton_main(void)
 	test_freeform();
 	test_axis_hard();
 	test_miter_hard();
+	test_weighted_freeform();
 	test_random_curved();
 	test_roof();
 	test_lots();

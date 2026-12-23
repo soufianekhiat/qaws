@@ -54,7 +54,8 @@
  * Edges that meet along a stretch (a corridor of constant width closing all
  * at once) collapse along it.
  *
- * The medial axis with every weight 1 (sigma = pi) needs no events: it is
+ * The medial axis with one weight on every edge (sigma = pi) needs no
+ * events (times are those of weight 1 over the weight): it is
  * the centres of the largest discs in the region (Aichholzer, Aigner,
  * Aurenhammer, Hackl, Juttler, Rabl, CAD 2009). The largest disc at a
  * boundary point has a closed form against each other edge and cuts the
@@ -66,7 +67,7 @@
  * are checked against the boundary's corners) free-form curves are fitted
  * 8 times finer, up to 3 times, then the events are played.
  *
- * Past pi a region with free-form curves (every weight 1) takes the same
+ * Past pi a region with free-form curves (one weight) takes the same
  * way. The reflex corners that stay corners are followed first, in the
  * order of time (as the motorcycles of Cheng and Vigneron, Algorithmica
  * 2007), until they reach another edge's front, meet, or open a circle;
@@ -85,7 +86,10 @@
  * whose smooth joints carry no skeleton. The skeleton is then exact for
  * that spline. (Where two of them meet in a cusp and cross again beside it,
  * closer than the union tells apart, the tip past the crossing is left out.)
- * Weights (lines and arcs) must be > 0. A circle opened at a
+ * Weights must be > 0. Edges of different weights always play the events:
+ * on free-form outlines of even width, the closer the weights the nearer the
+ * events come to one another, and the more often they do not come out in
+ * order (QAWS_STATUS_NUMERICAL_FAILURE). A circle opened at a
  * reflex vertex moves at the faster of its two edges' speeds, so at sigma =
  * pi the result is the weighted medial axis (each edge's distance over its
  * weight); a smooth joint whose edges part (the faster drawing away) opens

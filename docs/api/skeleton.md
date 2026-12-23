@@ -39,8 +39,9 @@ skeleton.
   The chains, sorted by angle round the point, are joined last edge to the
   next chain's first. Edges that meet along a stretch (a corridor of
   constant width closing all at once) collapse along it.
-- **The medial axis by discs.** With every weight 1 and sigma = pi no events
-  are played: the axis is the centres of the largest discs in the region
+- **The medial axis by discs.** With one weight on every edge and sigma = pi
+  no events are played (times are those of weight 1 over the weight): the
+  axis is the centres of the largest discs in the region
   (Aichholzer, Aigner, Aurenhammer, Hackl, Juttler, Rabl, CAD 2009). The
   largest disc at a boundary point has a closed form against each other
   edge and cuts the region in two; discs at the edges' joints, then where
@@ -50,8 +51,8 @@ skeleton.
   others, and loops may touch at points. Where that fails (the discs are
   checked against the boundary's corners) free-form curves are fitted 8
   times finer, up to 3 times, then the events are played.
-- **Free-form curves past pi, by discs too.** With every weight 1, a region
-  with free-form curves takes the same way at any sigma. The reflex corners
+- **Free-form curves past pi, by discs too.** With one weight on every edge,
+  a region with free-form curves takes the same way at any sigma. The reflex corners
   that stay corners are followed first, in the order of time (as the
   motorcycles of Cheng and Vigneron, Algorithmica 2007), until they reach
   another edge's front, meet, or open a circle. Their two edges are drawn
@@ -71,7 +72,11 @@ skeleton.
   carry no skeleton. The skeleton is then exact for that spline. Where two
   of them meet in a cusp and cross again beside it, closer than the union
   tells apart, the tip past the crossing is left out.
-- **Weights** (lines and arcs) must be > 0. A circle opened at a reflex
+- **Weights** must be > 0. Edges of different weights always play the
+  events. On free-form outlines of even width, letters above all, the
+  closer the weights the nearer the events come to one another, and the more
+  often they do not come out in order: the build then returns
+  `QAWS_STATUS_NUMERICAL_FAILURE`, not a wrong skeleton. A circle opened at a reflex
   vertex moves at the faster of its two edges' speeds, so at sigma = pi the
   result is the weighted medial axis (each edge's distance over its
   weight). A smooth joint whose edges part (the faster drawing away) opens
@@ -194,7 +199,7 @@ Statuses: `QAWS_STATUS_OK`; `QAWS_STATUS_INVALID_ARGUMENT` for a NULL
 [pi, 2 pi] (0 aside), or a weight that is not > 0;
 `QAWS_STATUS_NUMERICAL_FAILURE` when the run fails its checks (a loop that
 never closes, events that keep remaking one another, faces that do not
-close up) after the retries; `QAWS_STATUS_CANCELLED` (no skeleton);
+close up or are inside out) after the retries; `QAWS_STATUS_CANCELLED` (no skeleton);
 `QAWS_STATUS_ALLOCATION_FAILURE`; statuses of the region's union.
 
 ### Nodes, arcs, faces
@@ -347,6 +352,9 @@ Test 99 (`tests/99_skeleton.c`) runs in f64 and f32.
 - **Random curved regions** (double builds), 40 at each sigma: all build,
   tile their regions, and their arcs lie on their supports to 1e-5 of the
   size.
+- **Weighted free-form**, at both sigma: a T, a cross, a bean and a ring
+  with one weight, a weight that changes from edge to edge, and one per
+  loop (float builds: the ring with one weight only).
 - **Free-form**, at both sigma: an ellipse (NURBS), an ellipse with a round
   hole, and a blob of four cubics; at sigma = pi every skeleton point is
   within twice the fit tolerance of its time, against the true curves. At

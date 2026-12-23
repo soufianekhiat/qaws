@@ -170,6 +170,7 @@ struct qaws_skeleton
 	unsigned int* face_nodes;
 	qaws_curve** edges;         /* per input support, its edge as a curve */
 	double tol, tmax, sigma, ext;
+	double speed;               /* one weight on every edge: the skeleton is built at 1, times given out over this */
 	int discs;                  /* built by discs, not events: every arc runs one way in time */
 };
 
@@ -1507,8 +1508,21 @@ static double sk_splice_time(sk_run const* r, sk_corner const* c, double sigma)
 {
 	double lo = c->t0, hi = c->tend, flo, fhi;
 	unsigned int i, n = 48;
+	int parts = 0;
 	if (c->kind != SK_CONIC || !(hi < 1e299))
 		return 1e300;
+	/* edges of different speeds that turn tangent the same way part there, whatever sigma: a gap from that very moment. At
+	   sigma = pi no angle gets there otherwise (one of edges closing on each other, near 0, reads 2 pi by rounding). */
+	if (sigma <= SK_PI + 1e-9 || fabs(r->sup[c->in].w - r->sup[c->out].w) > 1e-12)
+	{
+		double p[2], a[2], b[2];
+		sk_pos(r, c, hi, p);
+		sk_dir_at(&r->sup[c->in], p, a);
+		sk_dir_at(&r->sup[c->out], p, b);
+		parts = a[0] * b[0] + a[1] * b[1] > 0;
+	}
+	if (sigma <= SK_PI + 1e-9 || (parts && sigma >= 2 * SK_PI - 1e-12))
+		return parts ? hi : 1e300;
 	if (sigma >= 2 * SK_PI - 1e-12)
 		return sk_angle(r, c, hi - 1e4 * r->eps_t - 1e-6 * (hi - lo)) > SK_PI ? hi : 1e300;
 	flo = sk_angle(r, c, lo) - sigma;
@@ -1530,7 +1544,7 @@ static double sk_splice_time(sk_run const* r, sk_corner const* c, double sigma)
 		lo = t;
 		flo = fhi;
 	}
-	return 1e300;
+	return parts ? c->tend : 1e300;
 }
 
 /* corner i's queued meeting with the supports ahead: its next kept one (a
@@ -1633,10 +1647,11 @@ static void sk_candidates(sk_run* r, unsigned int i)
 	if (k != i && r->c[k].in != c->out && r->c[k].in != c->in)
 		sk_hits(r, i, r->c[k].in);
 	/* a smooth neighbour meets this one's far support too: from this side
-	   the meeting is at the neighbour's tangency, a double root */
-	if (j != i && r->c[j].smooth && !r->c[j].fake && r->c[j].kind == SK_LINEAR && (r->sup[r->c[j].out].kind == SK_LINE || r->sup[r->c[j].in].kind == SK_LINE) && c->in != r->c[j].out && c->in != r->c[j].in)
+	   the meeting is at the neighbour's tangency, a double root (between
+	   arcs it is found all the same unless the speeds differ) */
+	if (j != i && r->c[j].smooth && !r->c[j].fake && r->c[j].kind == SK_LINEAR && (r->sup[r->c[j].out].kind == SK_LINE || r->sup[r->c[j].in].kind == SK_LINE || fabs(r->sup[c->in].w - r->sup[r->c[j].out].w) > 1e-12) && c->in != r->c[j].out && c->in != r->c[j].in)
 		sk_hits(r, j, c->in);
-	if (k != i && k != j && r->c[k].smooth && !r->c[k].fake && r->c[k].kind == SK_LINEAR && (r->sup[r->c[k].in].kind == SK_LINE || r->sup[r->c[k].out].kind == SK_LINE) && c->out != r->c[k].in && c->out != r->c[k].out)
+	if (k != i && k != j && r->c[k].smooth && !r->c[k].fake && r->c[k].kind == SK_LINEAR && (r->sup[r->c[k].in].kind == SK_LINE || r->sup[r->c[k].out].kind == SK_LINE || fabs(r->sup[c->out].w - r->sup[r->c[k].in].w) > 1e-12) && c->out != r->c[k].in && c->out != r->c[k].out)
 		sk_hits(r, k, c->out);
 	/* its circles shrinking to their centres */
 	for (e = 0; e < 2; e++)
@@ -1672,7 +1687,7 @@ static void sk_candidates(sk_run* r, unsigned int i)
 
 /* support a's touchings with supports from .. upto after floor: the earliest
    kept, the first queued */
-static void sk_touch_find(sk_run* r, unsigned int a, double floor)
+static void sk_touch_find(sk_run* r, unsigned int a, double floor, unsigned int after)
 {
 	sk_touches* lst = &r->sq[a];
 	unsigned int b, from = lst->from, upto = lst->upto;
@@ -1690,7 +1705,8 @@ static void sk_touch_find(sk_run* r, unsigned int a, double floor)
 		for (i = 0; i < n; i++)
 		{
 			double t = ts[i];
-			if (!(t > r->now + r->eps_t))
+			/* (edges on one line are touched at one time: past the last one kept, by time, then in their order) */
+			if (after == SK_NONE ? !(t > r->now + r->eps_t) : !(t > floor || (t == floor && b > after)))
 				continue;
 			if ((x->kind == SK_CIRCLE && sk_rho(x, t) < r->eps) || (y->kind == SK_CIRCLE && sk_rho(y, t) < r->eps))
 				continue;
@@ -1719,8 +1735,6 @@ static void sk_touch_find(sk_run* r, unsigned int a, double floor)
 				p[0] = x->m[0] + u * dx / dd;
 				p[1] = x->m[1] + u * dy / dd;
 			}
-			if (!(t > floor))
-				continue;
 			{
 				unsigned int j;
 				if (lst->n == SK_CANDS && t >= lst->v[lst->n - 1].t)
@@ -1760,7 +1774,7 @@ static void sk_squeezes(sk_run* r, unsigned int a, unsigned int from)
 		memset(r->sq + n, 0, sizeof(sk_touches) * (r->capsq - n));
 	r->sq[a].from = from;
 	r->sq[a].upto = r->nsup;
-	sk_touch_find(r, a, -1e300);
+	sk_touch_find(r, a, -1e300, SK_NONE);
 }
 
 /* support a's queued touching came and went (tag: the event's 1 + index): the next */
@@ -1776,7 +1790,7 @@ static void sk_next_touch(sk_run* r, unsigned int a, unsigned int tag)
 	if (l->i < l->n)
 		sk_push(r, SK_EV_SQUEEZE, l->v[l->i].t, l->v[l->i].p, 1 + l->i, a, l->v[l->i].b);
 	else if (l->more)
-		sk_touch_find(r, a, l->v[l->n - 1].t);
+		sk_touch_find(r, a, l->v[l->n - 1].t, l->v[l->n - 1].b);
 }
 
 static void sk_event_at(sk_run* r, double const* p, double t);
@@ -2084,10 +2098,17 @@ static void sk_spike(sk_run* r, unsigned int i, double t)
 	}
 }
 
+/* a circle opened at p at time t */
+static int sk_opened_at(sk_sup const* e, double const* p, double t)
+{
+	return e->kind == SK_CIRCLE && !e->input && sk_rho(e, t) == 0 && e->m[0] == p[0] && e->m[1] == p[1];
+}
+
 static void sk_settle(sk_run* r, unsigned int i, int spike, double t)
 {
 	sk_corner* c;
 	double q[2];
+	int fresh;
 	if (i == SK_NONE || !r->c[i].alive)
 		return;
 	c = &r->c[i];
@@ -2144,9 +2165,11 @@ static void sk_settle(sk_run* r, unsigned int i, int spike, double t)
 			}
 		}
 	}
+	/* (a circle just opened here leaves nothing open beside it, whatever the rounding says) */
+	fresh = sk_opened_at(&r->sup[c->in], c->p, t) || sk_opened_at(&r->sup[c->out], c->p, t);
 	/* supports that touch here and part at once (a smooth joint between edges of different weights, the faster drawing
 	   away): a gap, which a circle opened here fills */
-	if (c->kind == SK_CONIC && fabs(r->sup[c->in].w - r->sup[c->out].w) > 1e-12)
+	if (c->kind == SK_CONIC && fabs(r->sup[c->in].w - r->sup[c->out].w) > 1e-12 && !fresh)
 	{
 		double qx[4];
 		if (sk_cross(&r->sup[c->in], &r->sup[c->out], t + 1e3 * r->eps_t, r->eps, qx) == 0)
@@ -2156,7 +2179,7 @@ static void sk_settle(sk_run* r, unsigned int i, int spike, double t)
 		}
 	}
 	/* a reflex corner past the splice angle opens at once */
-	if (!c->smooth && r->s->sigma < 2 * SK_PI - 1e-12 && sk_angle(r, c, c->kind == SK_CONIC ? t + 1e3 * r->eps_t : t) > r->s->sigma + 1e-9)
+	if (!c->smooth && !fresh && r->s->sigma < 2 * SK_PI - 1e-12 && sk_angle(r, c, c->kind == SK_CONIC ? t + 1e3 * r->eps_t : t) > r->s->sigma + 1e-9)
 	{
 		sk_splice(r, i, t);
 		return;
@@ -2252,6 +2275,18 @@ collect:
 			continue;
 		}
 		if (sk_at(r, c, p, t))
+		{
+			r->tag[i] = stamp;
+			cons[ncons++] = i;
+		}
+	}
+	/* but one between two corners that meet here meets with them: a sliver that closes right after it was cut off */
+	for (k = 0; k < r->nfound && skipped; k++)
+	{
+		sk_corner const* c;
+		i = r->found[k];
+		c = &r->c[i];
+		if (c->alive && r->tag[i] != stamp && c->prev != c->next && r->tag[c->prev] == stamp && r->tag[c->next] == stamp && sk_at(r, c, p, t))
 		{
 			r->tag[i] = stamp;
 			cons[ncons++] = i;
@@ -4817,9 +4852,13 @@ static qaws_status sk_faces(qaws_skeleton* s)
 	for (f = 0; f < s->nsup; f++)
 	{
 		unsigned int cur = s->sup[f].nb, guard = 0, na = s->sup[f].na;
-		double din[2] = { 0, 0 };
+		double din[2] = { 0, 0 }, area = 0, o[2], at[2];
 		unsigned int last = SK_NONE;
 		int have_dir = 0;
+		o[0] = (double)s->nodes[na].position.x; o[1] = (double)s->nodes[na].position.y;
+		at[0] = (double)s->nodes[cur].position.x - o[0]; at[1] = (double)s->nodes[cur].position.y - o[1];
+		if (s->sup[f].input && s->sup[f].kind == SK_CIRCLE)
+			area = 0.5 * s->sup[f].r0 * s->sup[f].r0 * (s->sup[f].sweep - sin(s->sup[f].sweep));
 		s->face_first[f] = total;
 		s->face_nodes[total++] = na;
 		if (cur != na)
@@ -4893,6 +4932,14 @@ static qaws_status sk_faces(qaws_skeleton* s)
 			{
 				int fwd = s->arcs[best].node_a == cur;
 				double x[2], tt, y[2], l;
+				unsigned int k;
+				for (k = 1; k <= 16; k++)
+				{
+					sk_arc_eval(s, best, (fwd ? k : 16 - k) / 16.0, x, &tt);
+					x[0] -= o[0]; x[1] -= o[1];
+					area += 0.5 * (at[0] * x[1] - x[0] * at[1]);
+					at[0] = x[0]; at[1] = x[1];
+				}
 				cur = fwd ? s->arcs[best].node_b : s->arcs[best].node_a;
 				sk_arc_eval(s, best, fwd ? 1 - 1e-4 : 1e-4, x, &tt);
 				y[0] = (double)s->nodes[cur].position.x; y[1] = (double)s->nodes[cur].position.y;
@@ -4902,7 +4949,8 @@ static qaws_status sk_faces(qaws_skeleton* s)
 			if (cur != na)
 				s->face_nodes[total++] = cur;
 		}
-		if (cur != na)
+		/* (inside out: a loop that should have closed ran on) */
+		if (cur != na || area < -1e-4 * s->ext * s->ext)
 			open = 1;
 	}
 	s->face_first[s->nsup] = total;
@@ -4911,8 +4959,8 @@ static qaws_status sk_faces(qaws_skeleton* s)
 		if (s->arcs[i].face_a != s->arcs[i].face_b && !(walks[2 * i] && walks[2 * i + 1]))
 			open = 1;
 	qaws_internal_free(cnt); qaws_internal_free(first); qaws_internal_free(list); qaws_internal_free(used); qaws_internal_free(back); qaws_internal_free(walks);
-	/* a face whose walk never came back, or an arc left out: arcs that do
-	   not meet as a skeleton */
+	/* a face whose walk never came back or is inside out, or an arc left out:
+	   arcs that do not meet as a skeleton */
 	return open ? QAWS_STATUS_NUMERICAL_FAILURE : QAWS_STATUS_OK;
 }
 
@@ -5283,6 +5331,7 @@ static qaws_status sk_create(qaws_skeleton** out, qaws_skeleton_desc const* desc
 		qaws_clip_result_destroy(region);
 		return QAWS_STATUS_ALLOCATION_FAILURE;
 	}
+	s->speed = 1;
 	s->sigma = desc->splice_angle != 0 ? (double)desc->splice_angle : 2 * SK_PI;
 	if (fabs(s->sigma - SK_PI) < 1e-6)
 		s->sigma = SK_PI;       /* (a float pi is over it) */
@@ -5596,8 +5645,16 @@ static qaws_status sk_create(qaws_skeleton** out, qaws_skeleton_desc const* desc
 		else
 			memcpy(inputs, s->sup, sizeof(sk_sup) * s->ninput);
 		discs = 1;
-		for (pi = 0; pi < s->ninput; pi++)
-			discs = discs && s->sup[pi].w == 1;
+		for (pi = 1; pi < s->ninput; pi++)
+			discs = discs && s->sup[pi].w == s->sup[0].w;
+		if (discs && s->ninput)
+		{
+			s->speed = s->sup[0].w;
+			for (pi = 0; pi < s->ninput; pi++)
+				s->sup[pi].w = 1;
+			if (inputs)
+				memcpy(inputs, s->sup, sizeof(sk_sup) * s->ninput);
+		}
 		if (discs && attempts && (fitted || s->sigma <= SK_PI + 1e-9))
 		{
 			qaws_skeleton* again = NULL;
@@ -5707,13 +5764,14 @@ qaws_status qaws_skeleton_create(qaws_skeleton** out, qaws_skeleton_desc const* 
 unsigned int qaws_skeleton_get_node_count(qaws_skeleton const* s) { return s ? s->nnodes : 0; }
 unsigned int qaws_skeleton_get_arc_count(qaws_skeleton const* s) { return s ? s->narcs : 0; }
 unsigned int qaws_skeleton_get_face_count(qaws_skeleton const* s) { return s ? s->nsup : 0; }
-qaws_scalar qaws_skeleton_get_max_time(qaws_skeleton const* s) { return s ? (qaws_scalar)s->tmax : 0; }
+qaws_scalar qaws_skeleton_get_max_time(qaws_skeleton const* s) { return s ? (qaws_scalar)(s->tmax / s->speed) : 0; }
 
 qaws_status qaws_skeleton_get_node(qaws_skeleton_node* out, qaws_skeleton const* s, unsigned int i)
 {
 	if (!s || !out || i >= s->nnodes)
 		return QAWS_STATUS_INVALID_ARGUMENT;
 	*out = s->nodes[i];
+	out->time = (qaws_scalar)((double)out->time / s->speed);
 	return QAWS_STATUS_OK;
 }
 
@@ -5734,7 +5792,7 @@ qaws_status qaws_skeleton_get_face(qaws_skeleton_face* out, qaws_skeleton const*
 	out->path = s->sup[i].path;
 	out->curve = s->sup[i].curve;
 	out->span = s->sup[i].span;
-	out->weight = (qaws_scalar)s->sup[i].w;
+	out->weight = (qaws_scalar)(s->sup[i].w * s->speed);
 	out->edge = i < s->ninput ? s->edges[i] : NULL;
 	out->circle = s->sup[i].kind == SK_CIRCLE;
 	out->center.x = (qaws_scalar)s->sup[i].m[0];
@@ -5800,7 +5858,7 @@ qaws_status qaws_skeleton_evaluate_arc(qaws_vec2* point, qaws_scalar* time, qaws
 	sk_arc_eval(s, i, (double)u, p, &t);
 	point->x = (qaws_scalar)p[0];
 	point->y = (qaws_scalar)p[1];
-	if (time) *time = (qaws_scalar)t;
+	if (time) *time = (qaws_scalar)(t / s->speed);
 	return QAWS_STATUS_OK;
 }
 
@@ -6070,6 +6128,7 @@ qaws_status qaws_skeleton_offset(qaws_clip_result** out, qaws_skeleton const* s,
 	if (!s || !out || !(time >= 0))
 		return QAWS_STATUS_INVALID_ARGUMENT;
 	*out = NULL;
+	T *= s->speed;
 	qaws_pg_init(&pg, progress, names, 1);
 	if (qaws_pg_stage(&pg, 0, 0))
 		return QAWS_STATUS_CANCELLED;
