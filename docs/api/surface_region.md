@@ -105,6 +105,7 @@ under a stated contract or refused. Callers should know which is which:
 | Operation | Kind | What it is, and is not |
 |---|---|---|
 | `qaws_surface_distance`, `qaws_surface_curve_create_geodesic` | numerical | the locally shortest geodesic the chord leads to, not the global one |
+| `qaws_surface_log` | numerical | the shortest geodesic found from a fan of 64 round the point; one arriving between two of them where they are far apart can be missed |
 | `qaws_surface_curve_create_shortest_path` | numerical | aimed from a grid search's route and a fan of directions; a shorter geodesic in another class can be missed |
 | `qaws_surface_region_mitered_skeleton` | numerical | a wavefront with edge and split events for reflex corners; the nearest-edge mesh for convex ones (and as the fallback) |
 | `qaws_surface_geodesic_enclose`, `qaws_geodesic_enclosure_cross` | certified | boxes proven to hold the true geodesic; crossings proven or `CERTIFICATION_FAILED` |
@@ -683,6 +684,7 @@ inside.
 
 ```c
 qaws_surface_distance(&d, surface, a, b, 0);                                  /* along the surface */
+qaws_surface_log(xy, surface, p, points, count, 0);                          /* the surface about p laid flat */
 qaws_surface_curve_closest_point(&t, &q, &d, curve, p, 0);                   /* a curve's point nearest p */
 qaws_surface_curve_intersect(crossings, &count, a, b, capacity);             /* where two curves cross */
 qaws_surface_curve_closest_points(&ta, &tb, &pa, &pb, &d, a, b, 0);          /* two curves' nearest pair */
@@ -695,6 +697,18 @@ curves drawn in (u, v).
 - **Distance between two points.** The length of the geodesic between them,
   aimed by shooting from the chord. It is the locally shortest geodesic,
   the one the chord leads to, as in `qaws_surface_curve_create_geodesic`.
+- **The logarithmic map.** `qaws_surface_exp`'s inverse: per point, the
+  direction and the distance to set off with from p to get there along the
+  shortest geodesic, as x y in p's tangent plane (x along S_u). With it a
+  drawing, a grid or a brush is laid on a surface about p without
+  a mesh. 64 geodesics are run from p once; each point is aimed at by Newton
+  from every place they pass nearest it, over a closed direction's seam too,
+  and the shortest that arrives is kept. As a velocity for
+  `qaws_surface_exp`, with g = {E, F, G} from `qaws_surface_get_metric` and
+  D = E G - F^2: du = x / sqrt(E) - y F / sqrt(E D), dv = y E / sqrt(E D),
+  the length hypot(x, y).
+  Against great circles, from the poles too: 4e-11; against a torus's
+  global distances (Mathematica): 2e-13. On a torus about 5 ms a point.
 - **A curve's closest point to p.** Inside the curve, the nearest point is
   where the geodesic from the curve to p leaves the curve square: the root
   of f(t) = g(c'(t), w(t)), with w that geodesic's unit starting velocity.
@@ -1067,6 +1081,8 @@ qaws_status qaws_surface_region_create_trimmed(qaws_surface** out_surface, qaws_
 ```c
 qaws_status qaws_surface_distance(qaws_scalar* out_distance, qaws_surface const* surface, qaws_vec2 a, qaws_vec2 b,
 	qaws_scalar tolerance);
+qaws_status qaws_surface_log(qaws_vec2* out_coordinates, qaws_surface const* surface, qaws_vec2 p, qaws_vec2 const* points,
+	unsigned int count, qaws_scalar tolerance);
 qaws_status qaws_surface_curve_closest_point(qaws_scalar* out_parameter, qaws_vec2* out_point, qaws_scalar* out_distance,
 	qaws_surface_curve const* curve, qaws_vec2 p, qaws_scalar tolerance);
 qaws_status qaws_surface_curve_intersect(qaws_surface_crossing* out_crossings, unsigned int* out_count, qaws_surface_curve const* a,

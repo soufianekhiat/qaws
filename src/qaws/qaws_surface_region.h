@@ -377,6 +377,16 @@ qaws_surface const* qaws_surface_region_get_surface(qaws_surface_region const* r
 qaws_status qaws_surface_distance(qaws_scalar* out_distance, qaws_surface const* surface, qaws_vec2 a, qaws_vec2 b,
 	qaws_scalar tolerance);
 
+/* The logarithmic map, the exponential map's inverse: per point the direction and the distance to set off with from p to
+   get there along the shortest geodesic, as x y in p's tangent plane (x along S_u, y a quarter turn from it about
+   S_u x S_v, their length the distance): the surface about p laid flat. count points in (u, v), one x y each.
+   The shortest of the geodesics found from a fan of 64 round p, over a closed direction's seam too: one that arrives
+   between two of the fan's where they are far apart can be missed. HUGE_VAL twice where none arrives (past a border that
+   bends inward, or from one pole to the other). At a pole x is along the meridian u = u0 and the angles are the
+   meridians', counter-clockwise seen from outside. */
+qaws_status qaws_surface_log(qaws_vec2* out_coordinates, qaws_surface const* surface, qaws_vec2 p, qaws_vec2 const* points,
+	unsigned int count, qaws_scalar tolerance);
+
 /* The point of a curve nearest p along the surface: its parameter (of the
    (u, v) image), its (u, v) and the geodesic distance (any may be NULL).
    Inside the curve it is where the geodesic to p leaves the curve square

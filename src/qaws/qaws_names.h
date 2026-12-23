@@ -1253,6 +1253,7 @@
 #define qaws_surface_divide QAWS_SFX(qaws_surface_divide)
 #define qaws_surface_divide_desc QAWS_SFX(qaws_surface_divide_desc)
 #define qaws_surface_divide_point QAWS_SFX(qaws_surface_divide_point)
+#define qaws_surface_log QAWS_SFX(qaws_surface_log)
 #define qaws_surface_silhouette QAWS_SFX(qaws_surface_silhouette)
 #define qaws_surface_silhouette_create QAWS_SFX(qaws_surface_silhouette_create)
 #define qaws_surface_silhouette_desc QAWS_SFX(qaws_surface_silhouette_desc)

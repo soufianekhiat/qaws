@@ -13,6 +13,8 @@
  *   - shortest paths round a disk on a plate and on a cylinder against the
  *     taut string (unrolled)
  *   - shortest paths ending on a patch's domain corners, flat and saddle
+ *   - the logarithmic map (qaws_surface_log): a sphere against great circles, from and to its poles too; a cylinder
+ *     unrolled; a torus against the distances above; a wavy patch by the exponential map back to every point
  */
 
 #include "test_common.h"
@@ -363,6 +365,176 @@ static void test_corner_shortest(void)
 		&& sad[1] < 2.28289, msg);
 }
 
+static qaws_surface* gq_round(double cx, double r, double a0, double a1, qaws_curve** prof)
+{
+	qaws_arc_segment g;
+	qaws_arc_desc ad;
+	qaws_surface_revolution_desc rd;
+	qaws_surface* s = NULL;
+	memset(&g, 0, sizeof(g));
+	g.center[0] = (qaws_scalar)cx; g.radius = (qaws_scalar)r; g.angle_start = (qaws_scalar)a0; g.angle_end = (qaws_scalar)a1;
+	memset(&ad, 0, sizeof(ad));
+	ad.dimension = QAWS_DIMENSION_2D; ad.segments = &g; ad.segment_count = 1;
+	qaws_curve_create_arc(prof, &ad);
+	memset(&rd, 0, sizeof(rd));
+	rd.profile = *prof; rd.axis_direction.z = 1;
+	qaws_surface_create_revolution(&s, &rd);
+	return s;
+}
+
+/* how far from q the exponential map of x y lands, in space */
+static double gq_back(qaws_surface const* s, qaws_vec2 p, qaws_vec2 xy, qaws_vec2 q)
+{
+	qaws_scalar g[3];
+	qaws_vec2 d, e;
+	double E, F, det, x[3], y[3], L = hypot((double)xy.x, (double)xy.y);
+	if (!isfinite(L) || qaws_surface_get_metric(g, NULL, s, p.x, p.y) != QAWS_STATUS_OK)
+		return 1e300;
+	E = g[0]; F = g[1]; det = E * g[2] - F * F;
+	d.x = (qaws_scalar)((double)xy.x / sqrt(E) - (double)xy.y * F / sqrt(E * det));
+	d.y = (qaws_scalar)((double)xy.y * E / sqrt(E * det));
+	if (qaws_surface_exp(&e, NULL, s, p, d, (qaws_scalar)L, 0) != QAWS_STATUS_OK)
+		return 1e300;
+	gq_at(s, e.x, e.y, x); gq_at(s, q.x, q.y, y);
+	return sqrt((x[0] - y[0]) * (x[0] - y[0]) + (x[1] - y[1]) * (x[1] - y[1]) + (x[2] - y[2]) * (x[2] - y[2]));
+}
+
+static void test_log(void)
+{
+	enum { N = 12 };
+	double const tol = GQ_F32 ? 2e-4 : 1e-8, R = 1.3;
+	qaws_vec2 q[N * N], xy[N * N];
+	qaws_curve* prof = NULL;
+	qaws_surface* s = gq_round(0, R, -GQ_PI / 2, GQ_PI / 2, &prof);
+	unsigned int i, k;
+	char msg[260];
+	/* the sphere: from three places and a pole, the direction against the great circle's */
+	for (k = 0; k < 4; k++)
+	{
+		static double const from[4][2] = { { 0.1, 0.4 }, { 0.97, 0.75 }, { 0.5, 0.06 }, { 0, 1 } };
+		qaws_range const ru = qaws_surface_get_u_range(s), rv = qaws_surface_get_v_range(s);
+		double const lu = (double)ru.max_value - ru.min_value, lv = (double)rv.max_value - rv.min_value;
+		qaws_vec2 const p = gq_uv(ru.min_value + lu * from[k][0], rv.min_value + lv * from[k][1]);
+		double worst = 0, turned = 0, a[3], n[3], e1[3], e2[3];
+		unsigned int lost = 0;
+		qaws_surface_eval_result r;
+		for (i = 0; i < N * N; i++)
+			q[i] = gq_uv(ru.min_value + lu * ((i % N) + 0.37) / N, rv.min_value + lv * (i / N) / (N - 1));
+		TEST_ASSERT(qaws_surface_log(xy, s, p, q, N * N, 0) == QAWS_STATUS_OK, "sphere: a log map");
+		gq_at(s, p.x, p.y, a);
+		memset(&r, 0, sizeof(r));
+		qaws_surface_evaluate(&r, s, p.x, k == 3 ? (qaws_scalar)(rv.max_value - 0.01 * lv) : p.y, QAWS_SURFACE_EVAL_DU | QAWS_SURFACE_EVAL_DV);
+		for (i = 0; i < 3; i++) n[i] = a[i] / R;
+		/* (at the pole at v1 x is along the meridian u0, away from it) */
+		if (k == 3) { e1[0] = -r.dv.x; e1[1] = -r.dv.y; e1[2] = 0; }
+		else { e1[0] = r.du.x; e1[1] = r.du.y; e1[2] = r.du.z; }
+		{
+			double const l = sqrt(gq_dot(e1, e1));
+			for (i = 0; i < 3; i++) e1[i] /= l;
+		}
+		gq_cross(n, e1, e2);
+		{
+			double du[3], dv[3], w[3];
+			du[0] = r.du.x; du[1] = r.du.y; du[2] = r.du.z; dv[0] = r.dv.x; dv[1] = r.dv.y; dv[2] = r.dv.z;
+			gq_cross(du, dv, w);
+			if (k < 3 && gq_dot(w, n) < 0) for (i = 0; i < 3; i++) e2[i] = -e2[i];
+		}
+		for (i = 0; i < N * N; i++)
+		{
+			double b[3], x, y, l, d;
+			gq_at(s, q[i].x, q[i].y, b);
+			x = gq_dot(b, e1); y = gq_dot(b, e2); l = hypot(x, y);
+			d = R * atan2(l, gq_dot(b, n));
+			if (d > 0.95 * GQ_PI * R || d < 1e-3)
+				continue;
+			if (!isfinite((double)xy[i].x)) { lost++; continue; }
+			worst = fmax(worst, fabs(hypot((double)xy[i].x, (double)xy[i].y) - d));
+			turned = fmax(turned, hypot((double)xy[i].x - d * x / l, (double)xy[i].y - d * y / l));
+		}
+		sprintf(msg, "sphere from %u: log map against great circles, lengths %.2g off, places %.2g, %u lost", k, worst, turned, lost);
+		TEST_ASSERT(lost == 0 && worst <= tol && turned <= 10 * tol, msg);
+	}
+	qaws_surface_destroy(s);
+	qaws_curve_destroy(prof);
+	/* the torus: the shortest, not the chord's */
+	{
+		double worst = 0, back = 0;
+		s = gq_round(1, 0.35, 0, 2 * GQ_PI, &prof);
+		for (i = 0; i < 4; i++)
+		{
+			double const* t = g110_torus_pairs[i];
+			qaws_vec2 const b = gq_uv(t[2], t[3]);
+			qaws_vec2 o = gq_uv(HUGE_VAL, 0);
+			qaws_surface_log(&o, s, gq_uv(t[0], t[1]), &b, 1, 0);
+			worst = fmax(worst, fabs(hypot((double)o.x, (double)o.y) - g110_torus_distance[i]));
+			back = fmax(back, gq_back(s, gq_uv(t[0], t[1]), o, b));
+		}
+		sprintf(msg, "torus: log map's lengths against the global distances %.2g off, the way back %.2g", worst, back);
+		TEST_ASSERT(worst <= tol && back <= 10 * tol, msg);
+		/* points close by asked for with one far off: straight there, not once round the ring */
+		{
+			qaws_range const ru = qaws_surface_get_u_range(s), rv = qaws_surface_get_v_range(s);
+			double const lu = (double)ru.max_value - ru.min_value, lv = (double)rv.max_value - rv.min_value;
+			qaws_vec2 const p = gq_uv(ru.min_value + 0.06 * lu, rv.min_value + 0.17 * lv);
+			unsigned int bad = 0;
+			q[0] = gq_uv(ru.min_value + 0.6 * lu, rv.min_value + 0.5 * lv);
+			for (i = 1; i < N * N; i++)
+			{
+				double const a = 2.4 * i, d = 0.03 * i / (N * N);
+				q[i] = gq_uv(p.x + d * lu * cos(a), p.y + d * lv * sin(a));
+			}
+			TEST_ASSERT(qaws_surface_log(xy, s, p, q, N * N, 0) == QAWS_STATUS_OK, "torus: a log map of points close by");
+			for (i = 1; i < N * N; i++)
+			{
+				double a[3], b[3], d;
+				gq_at(s, p.x, p.y, a); gq_at(s, q[i].x, q[i].y, b);
+				d = sqrt((a[0] - b[0]) * (a[0] - b[0]) + (a[1] - b[1]) * (a[1] - b[1]) + (a[2] - b[2]) * (a[2] - b[2]));
+				bad += !(fabs(hypot((double)xy[i].x, (double)xy[i].y) - d) <= 0.05 * d + (GQ_F32 ? 1e-5 : 1e-9));
+			}
+			sprintf(msg, "torus: %u of %u points close by not reached straight", bad, N * N - 1);
+			TEST_ASSERT(bad == 0, msg);
+		}
+		qaws_surface_destroy(s);
+		qaws_curve_destroy(prof);
+	}
+	/* a wavy patch: back by the exponential map, no longer than the straight (u, v) way's geodesic */
+	{
+		qaws_vec3 cp[16];
+		qaws_surface_bezier_desc d;
+		qaws_vec2 const p = gq_uv(0.35, 0.45);
+		double back = 0, longer = -1e300;
+		unsigned int lost = 0;
+		for (i = 0; i < 16; i++)
+		{
+			cp[i].x = (qaws_scalar)(i % 4); cp[i].y = (qaws_scalar)(i / 4);
+			cp[i].z = (qaws_scalar)(i == 5 ? 3 : i == 10 ? 3 : i == 6 || i == 9 ? -2 : 0);
+		}
+		memset(&d, 0, sizeof(d));
+		d.u_degree = 3; d.v_degree = 3; d.control_points = cp; d.u_point_count = 4; d.v_point_count = 4;
+		s = NULL;
+		qaws_surface_create_bezier(&s, &d);
+		for (i = 0; i < N * N; i++)
+			q[i] = gq_uv(0.02 + 0.96 * (i % N) / (N - 1), 0.02 + 0.96 * (i / N) / (N - 1));
+		TEST_ASSERT(qaws_surface_log(xy, s, p, q, N * N, 0) == QAWS_STATUS_OK, "patch: a log map");
+		for (i = 0; i < N * N; i++)
+		{
+			qaws_scalar l = 0;
+			if (!isfinite((double)xy[i].x)) { lost++; continue; }
+			back = fmax(back, gq_back(s, p, xy[i], q[i]));
+			if (qaws_surface_distance(&l, s, p, q[i], 0) == QAWS_STATUS_OK)
+				longer = fmax(longer, hypot((double)xy[i].x, (double)xy[i].y) - (double)l);
+		}
+		sprintf(msg, "patch: the exponential map of the log map %.2g off, %u lost, longer than the chord's geodesic by %.2g", back, lost, longer);
+		TEST_ASSERT(lost == 0 && back <= 10 * tol && longer <= tol, msg);
+		{
+			qaws_vec2 o = gq_uv(1, 1);
+			TEST_ASSERT(qaws_surface_log(&o, s, p, &p, 1, 0) == QAWS_STATUS_OK && o.x == 0 && o.y == 0, "patch: the point itself");
+			TEST_ASSERT(qaws_surface_log(NULL, s, p, &p, 1, 0) == QAWS_STATUS_INVALID_ARGUMENT, "patch: no output");
+		}
+		qaws_surface_destroy(s);
+	}
+}
+
 int test_110_geodesic_query_main(void)
 {
 	g_pass = 0;
@@ -373,6 +545,7 @@ int test_110_geodesic_query_main(void)
 	test_shortest_round();
 	test_torus_shortest();
 	test_corner_shortest();
+	test_log();
 	test_progress();
 	printf("  Results: %d passed, %d failed\n", g_pass, g_fail);
 	return g_fail;

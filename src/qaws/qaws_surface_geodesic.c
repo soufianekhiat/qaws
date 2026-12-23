@@ -1440,3 +1440,219 @@ qaws_status qaws_internal_sg_shoot(double* end, double* vel, double const* a, do
 {
 	return sg_shoot(c, a, th, L, end, vel);
 }
+
+/* ------------------------------------------------------------------------ */
+/*  The logarithmic map                                                     */
+/* ------------------------------------------------------------------------ */
+
+#define SG_RAYS 64
+#define SG_STOPS 48
+
+/* geodesics from p at even angles, their points every `step` of length: stop j of ray i at [i][j], the first at p */
+typedef struct sg_fan
+{
+	double step;
+	unsigned int n[SG_RAYS];            /* stops reached, p's included */
+	double uv[SG_RAYS][SG_STOPS + 1][2];
+	qaws_vec3 x[SG_RAYS][SG_STOPS + 1];
+} sg_fan;
+
+static double sg_apart(qaws_vec3 a, qaws_vec3 b)
+{
+	double const x = (double)a.x - b.x, y = (double)a.y - b.y, z = (double)a.z - b.z;
+	return sqrt(x * x + y * y + z * z);
+}
+
+static void sg_fan_out(sg_ctx const* c, double const* p, int pole, qaws_vec3 at, double reach, sg_fan* f)
+{
+	unsigned int i, j;
+	f->step = reach / SG_STOPS;
+	for (i = 0; i < SG_RAYS; i++)
+	{
+		double y[4];
+		qaws_status st = sg_ray(c, p, pole, 2 * SG_PI * i / SG_RAYS, f->step, y);
+		f->uv[i][0][0] = p[0]; f->uv[i][0][1] = p[1];
+		f->x[i][0] = at;
+		for (j = 1; j <= SG_STOPS && st == QAWS_STATUS_OK; j++)
+		{
+			qaws_surface_eval_result r;
+			if (j > 1 && (st = sg_integrate(c, y, f->step)) != QAWS_STATUS_OK)
+				break;
+			if ((st = sg_eval(c, y[0], y[1], QAWS_SURFACE_EVAL_POSITION, &r)) != QAWS_STATUS_OK)
+				break;
+			f->uv[i][j][0] = y[0]; f->uv[i][j][1] = y[1];
+			f->x[i][j] = r.position;
+		}
+		f->n[i] = j;
+	}
+}
+
+/* the angle and length of the fan's stop [i][j] moved to where the fan's lines about it, taken straight, pass nearest q */
+static void sg_fan_guess(sg_fan const* f, unsigned int i, unsigned int j, qaws_vec3 at, double* th, double* L)
+{
+	unsigned int const a = (i + SG_RAYS - 1) % SG_RAYS, b = (i + 1) % SG_RAYS, lo = j < f->n[a] ? a : i, hi = j < f->n[b] ? b : i;
+	unsigned int const last = j + 1 < f->n[i] ? j + 1 : j;
+	double const dth = 2 * SG_PI / SG_RAYS * ((lo != i) + (hi != i)), ds = f->step * (last - (j - 1));
+	qaws_vec3 const *x = &f->x[i][j], *t0 = &f->x[lo][j], *t1 = &f->x[hi][j], *s0 = &f->x[i][j - 1], *s1 = &f->x[i][last];
+	qaws_vec3 t, s, d;
+	double tt, ts, ss, td, sd, det, mt, ms;
+	if (!(dth > 0))
+		return;
+	t.x = t1->x - t0->x; t.y = t1->y - t0->y; t.z = t1->z - t0->z;
+	s.x = s1->x - s0->x; s.y = s1->y - s0->y; s.z = s1->z - s0->z;
+	d.x = at.x - x->x; d.y = at.y - x->y; d.z = at.z - x->z;
+	tt = sg_dot(t, t); ts = sg_dot(t, s); ss = sg_dot(s, s); td = sg_dot(t, d); sd = sg_dot(s, d);
+	det = tt * ss - ts * ts;
+	if (!(det > 1e-3 * tt * ss))
+		return;
+	/* (no farther than the next stops) */
+	mt = (ss * td - ts * sd) / det * dth;
+	ms = (tt * sd - ts * td) / det * ds;
+	*th += fmax(-2 * SG_PI / SG_RAYS, fmin(2 * SG_PI / SG_RAYS, mt));
+	*L += fmax(-0.9 * f->step, fmin(f->step, ms));
+}
+
+/* the shortest geodesic from p to q aimed from the fan's stops nearer q than those about them, the ones that look shortest first */
+static int sg_fan_aim(sg_ctx const* c, sg_fan const* f, double const* p, double const* q, qaws_vec3 at, double* th, double* L)
+{
+	/* shortcut: the 32 that come first by length, more when a surface folds over itself more often than that within reach */
+	struct { double th, L; unsigned int i, j; } aim[32];
+	int found = 0;
+	unsigned int i, j, k, n = 0;
+	double const straight = sg_apart(f->x[0][0], at);
+	/* (nearer than the first stops, or about there: straight at it) */
+	if (straight < 2 * f->step)
+	{
+		int const pole = sg_pole(c, p);
+		double d[2], to[2];
+		sg_near_copy(c, p, q, to);
+		d[0] = to[0] - p[0]; d[1] = to[1] - p[1];
+		if (pole)
+			aim[0].th = 2 * SG_PI * (q[0] - c->u0) / (c->pu * pole);
+		if (pole || sg_angle(c, p[0], p[1], d, &aim[0].th) == QAWS_STATUS_OK)
+		{
+			aim[0].L = straight; aim[0].i = aim[0].j = 0;
+			n = 1;
+		}
+	}
+	for (j = 1; j <= SG_STOPS && n < 32; j++)
+		for (i = 0; i < SG_RAYS && n < 32; i++)
+		{
+			double d, wide = 0;
+			int least = j < f->n[i];
+			if (!least)
+				continue;
+			d = sg_apart(f->x[i][j], at);
+			for (k = 0; k < 4 && least; k++)
+			{
+				unsigned int const ni = k < 2 ? (i + (k ? 1 : SG_RAYS - 1)) % SG_RAYS : i, nj = k < 2 ? j : k == 2 ? j - 1 : j + 1;
+				if (nj >= f->n[ni])
+					continue;
+				least = d <= sg_apart(f->x[ni][nj], at);
+				wide = fmax(wide, sg_apart(f->x[ni][nj], f->x[i][j]));
+			}
+			if (!least || d > 2 * wide)
+				continue;
+			aim[n].th = 2 * SG_PI * i / SG_RAYS; aim[n].L = f->step * j; aim[n].i = i; aim[n].j = j;
+			sg_fan_guess(f, i, j, at, &aim[n].th, &aim[n].L);
+			n++;
+		}
+	while (n)
+	{
+		double t, l, to[2];
+		for (k = 0, i = 1; i < n; i++)
+			if (aim[i].L < aim[k].L)
+				k = i;
+		/* (a guess is within a stop of its geodesic's length) */
+		if (found && aim[k].L > *L + f->step)
+			break;
+		t = aim[k].th; l = aim[k].L;
+		sg_near_copy(c, f->uv[aim[k].i][aim[k].j], q, to);
+		if (!aim[k].j && sg_pole(c, p))
+			to[0] = q[0];
+		if (sg_newton(c, p, to, &t, &l) && (!found || l < *L))
+		{
+			*th = t; *L = l;
+			found = 1;
+		}
+		aim[k] = aim[--n];
+	}
+	return found;
+}
+
+qaws_status qaws_surface_log(qaws_vec2* out_coordinates, qaws_surface const* surface, qaws_vec2 p, qaws_vec2 const* points,
+	unsigned int count, qaws_scalar tolerance)
+{
+	sg_ctx c;
+	sg_fan* f;
+	qaws_surface_eval_result r;
+	double a[2], reach = 0;
+	unsigned int i;
+	int pole;
+	qaws_status st;
+	if (!surface || (count && (!out_coordinates || !points)))
+		return QAWS_STATUS_INVALID_ARGUMENT;
+	if ((st = sg_init(&c, surface, (double)tolerance)) != QAWS_STATUS_OK)
+		return st;
+	a[0] = (double)p.x; a[1] = (double)p.y;
+	pole = sg_pole(&c, a);
+	if (!pole && (st = sg_metric(&c, a[0], a[1], NULL, NULL)) != QAWS_STATUS_OK)
+		return st;
+	if ((st = sg_eval(&c, a[0], a[1], QAWS_SURFACE_EVAL_POSITION, &r)) != QAWS_STATUS_OK)
+		return st;
+	/* no farther than the straight (u, v) way to the farthest */
+	for (i = 0; i < count; i++)
+	{
+		double q[2], to[2];
+		q[0] = (double)points[i].x; q[1] = (double)points[i].y;
+		if (!isfinite(q[0]) || !isfinite(q[1]))
+			return QAWS_STATUS_INVALID_ARGUMENT;
+		sg_near_copy(&c, a, q, to);
+		reach = fmax(reach, 1.02 * sg_chord_length(&c, a, to));
+	}
+	f = (sg_fan*)qaws_internal_zalloc(1, sizeof(sg_fan));
+	if (!f)
+		return QAWS_STATUS_ALLOCATION_FAILURE;
+	if (reach > 0)
+		sg_fan_out(&c, a, pole, r.position, reach, f);
+	for (i = 0; i < count; i++)
+	{
+		qaws_surface_eval_result e;
+		double q[2], th = 0, L = 0;
+		int ok;
+		q[0] = (double)points[i].x; q[1] = (double)points[i].y;
+		if ((st = sg_eval(&c, q[0], q[1], QAWS_SURFACE_EVAL_POSITION, &e)) != QAWS_STATUS_OK)
+			break;
+		if (sg_apart(e.position, r.position) <= 1e-3 * c.tol)
+		{
+			out_coordinates[i].x = out_coordinates[i].y = 0;
+			continue;
+		}
+		if (sg_pole(&c, q))
+		{
+			/* to a pole: from it along p's meridian (no shot can be aimed to end on one), the way back turned round */
+			double end[2], v[2];
+			int const side = sg_pole(&c, q);
+			th = 2 * SG_PI * (a[0] - c.u0) / (c.pu * side);
+			L = sg_apart(e.position, r.position);
+			ok = !pole && qaws_internal_sg_reach(&th, &L, q, a, &c) && sg_shoot(&c, q, th, L, end, v) == QAWS_STATUS_OK;
+			if (ok)
+			{
+				v[0] = -v[0]; v[1] = -v[1];
+				ok = sg_angle(&c, a[0], a[1], v, &th) == QAWS_STATUS_OK;
+			}
+		}
+		else if (!(ok = sg_fan_aim(&c, f, a, q, e.position, &th, &L)) && !pole)
+		{
+			double d[2], to[2];
+			sg_near_copy(&c, a, q, to);
+			d[0] = to[0] - a[0]; d[1] = to[1] - a[1];
+			L = sg_chord_length(&c, a, to);
+			ok = sg_angle(&c, a[0], a[1], d, &th) == QAWS_STATUS_OK && qaws_internal_sg_reach(&th, &L, a, q, &c);
+		}
+		out_coordinates[i].x = (qaws_scalar)(ok ? L * cos(th) : HUGE_VAL);
+		out_coordinates[i].y = (qaws_scalar)(ok ? L * sin(th) : HUGE_VAL);
+	}
+	qaws_internal_free(f);
+	return st;
+}
