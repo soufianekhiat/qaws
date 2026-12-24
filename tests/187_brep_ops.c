@@ -19,7 +19,10 @@
  *     back to the faces, edges and vertices it had;
  *   - edges rounded: boxes, a step, an L, a boss, a hole and a tube's rims,
  *     whose volumes are known, one edge at a time and round corners, inner
- *     and outer, overlapping rounds, a ball too large refused;
+ *     and outer, overlapping rounds, a ball too large refused; the greatest
+ *     ball that fits under a rim and beside a border accepted, a little more
+ *     refused; thin plates, slots and cups; no rounded solid reaches out of
+ *     its box;
  *   - faces trimmed again by their edges: a box of planes larger than it, and
  *     shells stripped of their trims, back to what they were; an edge off its
  *     face refused; an atlas of trimmed faces;
@@ -670,6 +673,81 @@ static void bt_rebuilt(char const* name, qaws_brep_shell const* s)
 	qaws_brep_destroy(bare);
 }
 
+/* the box of the shell's faces, by samples of their sides and inside them */
+static void bt_extent(double* lo, double* hi, qaws_brep_shell const* s)
+{
+	static double q[4 * 33 * 256 + 33 * 33][2], to[4 * 33 * 256][2];
+	unsigned int f, l, c, i, j, k;
+	for (k = 0; k < 3; k++)
+		lo[k] = 1e30, hi[k] = -1e30;
+	for (f = 0; f < qaws_brep_get_face_count(s); f++)
+	{
+		qaws_surface const *g = NULL, *b;
+		qaws_range u, v;
+		unsigned int n = 0, sides;
+		qaws_brep_get_face_surface(&g, s, f);
+		b = qaws_internal_trim_base(g);
+		b = b ? b : g;
+		u = qaws_surface_get_u_range(b), v = qaws_surface_get_v_range(b);
+		for (l = 0; l < qaws_internal_trim_loop_count(g); l++)
+		{
+			unsigned int m = 0;
+			int out = 0;
+			qaws_curve const* const* cv = qaws_internal_trim_loop(&m, &out, g, l);
+			for (c = 0; c < m && n + 256 <= 4 * 33 * 256; c++)
+				for (i = 0; i < 256; i++, n++)
+				{
+					qaws_range const t = qaws_curve_get_parameter_range(cv[c]);
+					double p[2][2];
+					for (k = 0; k < 2; k++)
+					{
+						qaws_eval_result_2d e;
+						memset(&e, 0, sizeof e);
+						qaws_curve_evaluate_2d(&e, cv[c], t.min_value + (t.max_value - t.min_value) * (qaws_scalar)(i + k) / 256, QAWS_EVAL_FLAG_POSITION);
+						p[k][0] = e.position.x, p[k][1] = e.position.y;
+					}
+					q[n][0] = p[0][0], q[n][1] = p[0][1];
+					to[n][0] = p[1][0], to[n][1] = p[1][1];
+				}
+		}
+		sides = n;
+		for (i = 0; i < 33; i++)
+			for (j = 0; j < 33; j++)
+			{
+				double const x = u.min_value + (u.max_value - u.min_value) * i / 32.0, y = v.min_value + (v.max_value - v.min_value) * j / 32.0;
+				int in = !sides;
+				for (k = 0; k < sides; k++)
+					if ((q[k][1] <= y) != (to[k][1] <= y) && q[k][0] + (y - q[k][1]) / (to[k][1] - q[k][1]) * (to[k][0] - q[k][0]) < x)
+						in = !in;
+				if (in)
+					q[n][0] = x, q[n][1] = y, n++;
+			}
+		for (i = 0; i < n; i++)
+		{
+			qaws_surface_eval_result x;
+			memset(&x, 0, sizeof x);
+			qaws_surface_evaluate(&x, b, (qaws_scalar)q[i][0], (qaws_scalar)q[i][1], QAWS_SURFACE_EVAL_POSITION);
+			for (j = 0; j < 3; j++)
+			{
+				double const y = j == 0 ? x.position.x : j == 1 ? x.position.y : x.position.z;
+				lo[j] = y < lo[j] ? y : lo[j], hi[j] = y > hi[j] ? y : hi[j];
+			}
+		}
+	}
+}
+
+/* rounding takes off outside and fills inside: nothing of o reaches out of the box of s */
+static int bt_within(qaws_brep_shell const* o, qaws_brep_shell const* s)
+{
+	double a[2][3], b[2][3];
+	unsigned int k;
+	int in = 1;
+	bt_extent(a[0], a[1], o), bt_extent(b[0], b[1], s);
+	for (k = 0; k < 3; k++)
+		in = in && a[0][k] >= b[0][k] - BT(1e-4, 1e-3) && a[1][k] <= b[1][k] + BT(1e-4, 1e-3);
+	return in;
+}
+
 static qaws_brep_shell* bt_round(char const* name, qaws_brep_shell const* s, double const* p, double const* q, double radius, unsigned int faces, double volume)
 {
 	unsigned int e[64];
@@ -679,6 +757,7 @@ static qaws_brep_shell* bt_round(char const* name, qaws_brep_shell const* s, dou
 	double const off = o ? bt_volume(o) - volume : HUGE_VAL;
 	printf("  %s: %u edges, status %d, %u faces, volume %.3g off\n", name, n, (int)st, o ? qaws_brep_get_face_count(o) : 0, off);
 	TEST_ASSERT(o && bt_is_closed(o) && qaws_brep_get_face_count(o) == faces && fabs(off) <= BT(1e-7, 1e-4), "edges rounded");
+	TEST_ASSERT(o && bt_within(o, s), "a rounded solid stays in its box");
 	return o;
 }
 
@@ -712,6 +791,7 @@ static void test_fillet(void)
 	qaws_brep_destroy(o);
 	qaws_brep_destroy(s);
 #if !QAWS_SCALAR_IS_FLOAT
+	/* (refused in single precision: where two rounds meet, their ends and those of the walls behind are one edge there) */
 	s = bt_bool(bt_box(id, 1, 1, 1), bt_box(bt_turn(0.25, 0.25, 0.5, 0, 0), 0.5, 0.5, 1), QAWS_BREP_UNION);
 	o = bt_round("a step's foot", s, foot[0], foot[1], r, 15, 1.125 + 2 * a + 4 * g);
 	qaws_brep_destroy(o);
@@ -731,6 +811,79 @@ static void test_fillet(void)
 	qaws_brep_destroy(s);
 	qaws_brep_destroy(b);
 	bt_done();
+}
+
+/* the greatest ball that fits: accepted just below that radius, refused just above */
+static void bt_fits(char const* name, qaws_brep_shell* s, double const* p, double const* q, double radius)
+{
+	unsigned int e[64], k;
+	unsigned int const n = bt_pick(e, s, p, q);
+	for (k = 0; k < 2; k++)
+	{
+		qaws_brep_shell* o = NULL;
+		double const r = radius * (k ? 1.005 : 0.995);
+		qaws_status const st = qaws_brep_fillet(&o, NULL, s, e, n, (qaws_scalar)r, NULL);
+		printf("  %s, radius %.6f of %.6f: status %d\n", name, r, radius, (int)st);
+		if (k)
+			TEST_ASSERT(st == QAWS_STATUS_OUT_OF_RANGE && !o, "a ball past a side of its face is refused");
+		else
+			TEST_ASSERT(o && bt_is_closed(o) && bt_within(o, s), "a ball that just fits");
+		qaws_brep_destroy(o);
+	}
+	qaws_brep_destroy(s);
+	bt_done();
+}
+
+static void test_fillet_limits(void)
+{
+	bt_frame const id = bt_turn(0, 0, 0, 0, 0);
+	double const lean[2][3] = { { -0.7, -0.7, -0.9 }, { 0.7, 0.7, 0.9 } }, foot[2][3] = { { 0.1, 0.1, 1 }, { 0.9, 0.9, 1 } };
+	double const tall[3] = { 0.7, 0.7, 1.5 };
+	/* where the leaning tube's upper line meets the wall, in the plane of both axes; the ball touches the wall that angle's
+	   half's cotangent higher: at the rim */
+	double const z = (0.5 + 0.3 * cos(0.9)) / tan(0.9) + 0.3 * sin(0.9);
+	bt_fits("a leaning tube under a rim", bt_bool(bt_tube(bt_turn(0, 0, -1, 0, 0), 0.5, 2), bt_tube(bt_turn(0, 0, 0, 0.3, 0.9), 0.3, 1.4), QAWS_BREP_UNION),
+		lean[0], lean[1], (1 - z) * tan(0.45));
+	/* (its seam turned, so that it comes nearest to the box's sides at no even part of the way round) */
+	bt_fits("a tube leaning less", bt_bool(bt_tube(bt_turn(0, 0, -1, 0, 0), 0.5, 2.6), bt_tube(bt_turn(0, 0, 0, 0.7, 0.6), 0.25, 1.9), QAWS_BREP_UNION),
+		lean[0], tall, (1.6 - (0.5 + 0.25 * cos(0.6)) / tan(0.6) - 0.25 * sin(0.6)) * tan(0.3));
+	bt_fits("a boss's foot by the box's sides", bt_bool(bt_box(id, 1, 1, 1), bt_tube(bt_turn(0.5, 0.5, 0.5, 0.4, 0), 0.3, 1), QAWS_BREP_UNION),
+		foot[0], foot[1], 0.2);
+	/* rounds much thinner than the solid, and a foot not along the axes */
+	{
+		double const t = 0.03, a = (1 - BT_PI / 4) * t * t, m = (t * t * (0.3 - t / 2) - BT_PI / 4 * t * t * (0.3 - t + 4 * t / (3 * BT_PI))) / a;
+		double const top[2][3] = { { -0.4, -0.4, 1 }, { 0.4, 0.4, 1 } }, x = cos(0.6), y = sin(0.6), u[3] = { 0.5, 0.2, 1 }, v[3] = { 0.5 + 0.4 * x, 0.2 + 0.4 * y, 1 };
+		qaws_brep_shell* s = bt_tube(id, 0.3, 1);
+		qaws_brep_destroy(bt_round("a tube's thin rim", s, top[0], top[1], t, 4, BT_PI * 0.09 - 2 * BT_PI * m * a));
+		qaws_brep_destroy(s);
+		s = bt_bool(bt_box(id, 1, 1, 1), bt_box(bt_turn(0.5, 0.2, 0.5, 0.6, 0), 0.4, 0.35, 1), QAWS_BREP_UNION);
+		qaws_brep_destroy(bt_round("a turned step's foot", s, u, v, t, 12, 1 + 0.4 * 0.35 * 0.5 + 0.4 * a));
+		qaws_brep_destroy(bt_round("a turned step's foot", s, u, v, 0.1, 12, 1 + 0.4 * 0.35 * 0.5 + 0.4 * (1 - BT_PI / 4) * 0.01));
+		qaws_brep_destroy(s);
+		bt_done();
+	}
+	/* material and gaps much thinner than the ball: nothing of the rounding comes out behind */
+	{
+		double const r = 0.1, a = (1 - BT_PI / 4) * r * r;
+		double const in = (r * r * (0.3 + r / 2) - BT_PI / 4 * r * r * (0.3 + r - 4 * r / (3 * BT_PI))) / a;
+		double const cup = (r * r * (0.4 - r / 2) - BT_PI / 4 * r * r * (0.4 - r + 4 * r / (3 * BT_PI))) / a;
+		double const slot[2][3] = { { 0.4, 0, 1 }, { 0.4, 1, 1 } }, base[2][3] = { { -0.5, -0.5, 0.2 }, { 0.5, 0.5, 0.2 } };
+		unsigned int k;
+		for (k = 0; k < 2; k++)
+		{
+			double const h = k ? 0.005 : 0.02;
+			qaws_brep_shell* s = bt_bool(bt_box(bt_turn(0, 0, 1 - h, 0, 0), 1, 1, h), bt_tube(bt_turn(0.5, 0.5, 1 - h, 0, 0), 0.3, h + 0.5), QAWS_BREP_UNION);
+			qaws_brep_destroy(bt_round("a boss on a thin plate", s, foot[0], foot[1], r, 9, h + BT_PI * 0.045 + 2 * BT_PI * in * a));
+			qaws_brep_destroy(s);
+			s = bt_bool(bt_box(id, 1, 1, 1), bt_box(bt_turn(0.4, -1, 0.5, 0, 0), h, 3, 2), QAWS_BREP_DIFFERENCE);
+			qaws_brep_destroy(bt_round("an edge of a narrow slot", s, slot[0], slot[1], r, 11, 1 - 0.5 * h - a));
+			qaws_brep_destroy(s);
+			s = bt_bool(bt_tube(id, 0.4 + h, 1), bt_tube(bt_turn(0, 0, 0.2, 0, 0), 0.4, 1), QAWS_BREP_DIFFERENCE);
+			qaws_brep_destroy(bt_round("a thin cup's floor", s, base[0], base[1], r, 6, BT_PI * (0.4 + h) * (0.4 + h) - BT_PI * 0.128 + 2 * BT_PI * cup * a));
+			qaws_brep_destroy(s);
+			bt_done();
+		}
+	}
 }
 
 static void test_rebuild(void)
@@ -809,6 +962,7 @@ int test_187_brep_ops_main(void)
 	test_aligned();
 	test_merge();
 	test_fillet();
+	test_fillet_limits();
 	test_rebuild();
 	printf("  Results: %d passed, %d failed\n", g_pass, g_fail);
 	return g_fail;

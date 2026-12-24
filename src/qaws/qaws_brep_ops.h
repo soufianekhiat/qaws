@@ -108,9 +108,10 @@ qaws_status qaws_brep_rebuild_trims(qaws_brep_shell** out_shell, qaws_brep_ops_r
    all rounded, all convex or all concave, the ball's own surface closes it. Rounds overlapping one another cross in a
    ridge. Where material was added, or a round cut off at its end, faces going on from one another are made one as by
    qaws_brep_merge_faces.
-   OUT_OF_RANGE when the ball does not fit: it touches a face outside its sides, or finds no place. INVALID_ARGUMENT for an
-   edge without two faces meeting at an angle. UNSUPPORTED_OPERATION for an end the ball cannot stop at (a face there
-   nearly along the edge, or none), and where a convex and a concave edge asked for meet: round them in two calls.
+   OUT_OF_RANGE when the ball does not fit: anywhere along the edge it touches a face outside its sides, or finds no
+   place. INVALID_ARGUMENT for an edge without two faces meeting at an angle. UNSUPPORTED_OPERATION for an end the
+   ball cannot stop at (a face there nearly along the edge, or none), and where a convex and a concave edge asked for meet:
+   round them in two calls.
    shortcut: in single precision rounds touching several faces at one point can be refused (INVALID_TOPOLOGY), use double
    precision there. */
 qaws_status qaws_brep_fillet(qaws_brep_shell** out_shell, qaws_brep_ops_report* out_report, qaws_brep_shell const* shell,

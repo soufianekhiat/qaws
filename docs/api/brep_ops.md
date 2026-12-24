@@ -138,9 +138,10 @@ along to the tolerance.
   surface closes it. Rounds overlapping one another cross in a ridge.
 - A convex and a concave edge meeting at a corner cannot be rounded in one
   call (`QAWS_STATUS_UNSUPPORTED_OPERATION`): round one, then the other.
-- `QAWS_STATUS_OUT_OF_RANGE` when the ball does not fit: it touches a face
-  outside its sides, or finds no place. `QAWS_STATUS_INVALID_ARGUMENT` for an
-  edge without two faces meeting at an angle.
+- `QAWS_STATUS_OUT_OF_RANGE` when the ball does not fit: anywhere along the
+  edge it touches a face outside its sides, or finds no place.
+  `QAWS_STATUS_INVALID_ARGUMENT` for an edge without two faces meeting at an
+  angle.
   `QAWS_STATUS_UNSUPPORTED_OPERATION` for an end the ball cannot stop at (a
   face there nearly along the edge, or none).
 - In single precision, rounds touching several faces at one point can be

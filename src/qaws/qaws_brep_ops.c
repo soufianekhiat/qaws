@@ -2587,7 +2587,7 @@ static qaws_status bo_poles(bo* B)
 				e[0] = b[0] - a[0], e[1] = b[1] - a[1];
 				l = e[0] * e[0] + e[1] * e[1];
 				s = ((uv[0] - a[0]) * e[0] + (uv[1] - a[1]) * e[1]) / l;
-				if (s > 1e-6 && s < 1 - 1e-6 && fabs((uv[0] - a[0]) * e[1] - (uv[1] - a[1]) * e[0]) <= 1e-3 * l)
+				if (fmin(s, 1 - s) > fmax(1e-6, BO_EPS) && fabs((uv[0] - a[0]) * e[1] - (uv[1] - a[1]) * e[0]) <= 1e-3 * l)
 					st = bo_split_at(P, P->t0 + s * (P->t1 - P->t0), P->sp[0].v);
 			}
 		}
@@ -2850,7 +2850,28 @@ static double bo_loop_area(bo const* B, bo_walk const* W, bo_loop const* L, doub
 	return a;
 }
 
-/* a point well inside the piece: the middle of the widest stretch of a few lines across its loops l0 .. l1 */
+/* the least square distance from q to the loops l0 .. l1, or something below least */
+static double bo_clear_of(bo const* B, bo_walk const* W, unsigned int l0, unsigned int l1, double const* q, double least)
+{
+	double d = HUGE_VAL;
+	unsigned int i, j, l;
+	for (l = l0; l < l1; l++)
+		for (i = 0; i < B->l[l].count; i++)
+		{
+			unsigned int const u = B->h[B->l[l].first + i].use;
+			for (j = W->off[u]; j + 1 < W->off[u + 1] && d > least; j++)
+			{
+				double const* a = W->xy + 2 * (size_t)j;
+				double const e[2] = { a[2] - a[0], a[3] - a[1] }, w[2] = { q[0] - a[0], q[1] - a[1] }, n = e[0] * e[0] + e[1] * e[1];
+				double const t = n > 0 ? bo_clamp((w[0] * e[0] + w[1] * e[1]) / n, 0, 1) : 0;
+				d = fmin(d, (w[0] - t * e[0]) * (w[0] - t * e[0]) + (w[1] - t * e[1]) * (w[1] - t * e[1]));
+			}
+		}
+	return d;
+}
+
+/* a point well inside the piece: of the middles of the stretches of a few lines across its loops l0 .. l1, the one
+   farthest from them */
 static qaws_status bo_inner(bo const* B, bo_walk const* W, unsigned int l0, unsigned int l1, double* out)
 {
 	double lo = HUGE_VAL, hi = -HUGE_VAL, best = -1, *xs;
@@ -2889,8 +2910,11 @@ static qaws_status bo_inner(bo const* B, bo_walk const* W, unsigned int l0, unsi
 			xs[j] = t;
 		}
 		for (i = 0; i + 1 < m; i += 2)
-			if (xs[i + 1] - xs[i] > best)
-				best = xs[i + 1] - xs[i], out[0] = 0.5 * (xs[i] + xs[i + 1]), out[1] = y;
+		{
+			double const q[2] = { 0.5 * (xs[i] + xs[i + 1]), y }, d = bo_clear_of(B, W, l0, l1, q, best);
+			if (d > best)
+				best = d, out[0] = q[0], out[1] = q[1];
+		}
 	}
 	qaws_internal_free(xs);
 	return QAWS_STATUS_OK;
@@ -3078,8 +3102,10 @@ static int bo_on(bo const* B, unsigned int solid, double const* x, double const*
 /* f, at uv lying on y's base, only touches it there: some way from it they part. x: that point of f then */
 static int bo_parts(bo const* B, bo_face const* f, double const* uv, bo_face const* y, double* x)
 {
-	unsigned int i, j, k;
-	for (i = 2; i <= 8; i *= 2)
+	double i;
+	unsigned int j, k;
+	/* (short steps first: they stay in thin pieces) */
+	for (i = 0.25; i <= 8; i *= 2)
 		for (j = 0; j < 4; j++)
 		{
 			double a[2][3], z[3], w[2], q[2];
@@ -3092,6 +3118,9 @@ static int bo_parts(bo const* B, bo_face const* f, double const* uv, bo_face con
 			bo_at(f, w[0], w[1], z, NULL, NULL);
 			if (bo_closest(y, z, q) > 4 * B->tol)
 			{
+				/* (past y's end: that is not leaving it) */
+				if ((y->per[0] <= 0 && (q[0] <= y->lo[0] || q[0] >= y->hi[0])) || (y->per[1] <= 0 && (q[1] <= y->lo[1] || q[1] >= y->hi[1])))
+					continue;
 				memcpy(x, z, sizeof z);
 				return 1;
 			}
@@ -4425,7 +4454,6 @@ qaws_status qaws_brep_merge_faces(qaws_brep_shell** out_shell, qaws_brep_ops_rep
    a concave one. Where three such edges meet, a solid between the ball at rest there and the corner does the same. */
 
 #define BO_ENDS 16                     /* faces an edge ends on, at most */
-#define BO_RIDGE 1.25                  /* how far the ridge is from the ball's centre, over the tangent planes' meeting line */
 
 /* the ball at one place of its way */
 typedef struct bo_ball
@@ -4440,6 +4468,7 @@ typedef struct bo_round
 	unsigned int f[2], v[2];           /* the faces; the vertices at its ends */
 	double sign;                       /* 1: a convex edge, the ball inside; -1 a concave one */
 	double r;
+	double deep;                       /* how far the ridge is past the edge, of the way from the ball's centre to it */
 	qaws_curve const* curve;           /* the edge, or the line x[0] x[1] */
 	double x[2][3];
 	double t[2];                       /* the edge's range */
@@ -4606,17 +4635,24 @@ static int bo_put(bo const* B, bo_round const* R, double t, int first, bo_ball* 
 /* the ball rolled to t, a sixteenth of the edge at most at a time */
 static int bo_roll(bo const* B, bo_round const* R, double t, int first, bo_ball* b)
 {
-	double const from = b->t;
-	unsigned int const n = first ? 1 : (unsigned int)bo_clamp(ceil(16 * fabs(t - from) / (R->t[1] - R->t[0])), 1, 256);
+	bo_ball const from = *b;
+	unsigned int n = first ? 1 : (unsigned int)bo_clamp(ceil(16 * fabs(t - from.t) / (R->t[1] - R->t[0])), 1, 256);
 	unsigned int i;
-	for (i = 1; i <= n; i++)
-		if (!bo_put(B, R, i == n ? t : from + (t - from) * i / n, first, b))
+	/* finer when it is lost: the ball goes fast where the faces are nearly along each other */
+	for (;; n *= 4)
+	{
+		*b = from;
+		for (i = 1; i <= n && bo_put(B, R, i == n ? t : from.t + (t - from.t) * i / n, first, b); i++)
+			;
+		if (i > n)
+			return 1;
+		if (first || n > 256)
 			return 0;
-	return 1;
+	}
 }
 
 /* the arc between two contacts of the ball round c as a rational quadratic, and the ridge: a, the middle point times its
-   weight, that weight, b, the ridge */
+   weight, that weight, b, where the tangent planes there meet */
 static int bo_arc(double const* c, double const* a, double const* b, double r, double* y)
 {
 	double u[3], v[3], cs;
@@ -4630,8 +4666,24 @@ static int bo_arc(double const* c, double const* a, double const* b, double r, d
 	for (k = 0; k < 3; k++)
 	{
 		double const m = (u[k] + v[k]) / (1 + cs);
-		y[k] = a[k], y[3 + k] = y[6] * (c[k] + m), y[7 + k] = b[k], y[10 + k] = c[k] + BO_RIDGE * m;
+		y[k] = a[k], y[3 + k] = y[6] * (c[k] + m), y[7 + k] = b[k], y[10 + k] = c[k] + m;
 	}
+	return 1;
+}
+
+/* the ridge moved past the edge itself, not the tangent planes' line: where the faces are round the edge is farther */
+static int bo_ridge(bo_round const* R, double t, double const* c, double* y)
+{
+	double x[3], d[3];
+	double const l = bo_dist(y + 10, c);
+	unsigned int k;
+	bo_rail(R, t, x, d);
+	for (k = 0; k < 3; k++)
+		d[k] = x[k] - c[k];
+	if (bo_unit(d) < 1e-9 * R->r)
+		return 0;
+	for (k = 0; k < 3; k++)
+		y[10 + k] = x[k] + R->deep * l * d[k];
 	return 1;
 }
 
@@ -4639,14 +4691,13 @@ static int bo_arc(double const* c, double const* a, double const* b, double r, d
 
 static int bo_row(bo const* B, bo_round const* R, double t, bo_ball* b, double* y)
 {
-	return bo_roll(B, R, t, 0, b) && bo_arc(b->c, b->x[0], b->x[1], R->r, y);
+	return bo_roll(B, R, t, 0, b) && bo_arc(b->c, b->x[0], b->x[1], R->r, y) && bo_ridge(R, t, b->c, y);
 }
 
 /* the rows and their derivatives at n + 1 even places over the ball's way, more until the cubics through them are right in
    their middles */
 static qaws_status bo_rows(bo const* B, bo_round const* R, double** out, unsigned int* count)
 {
-	double const h = (QAWS_SCALAR_IS_FLOAT ? 2e-2 : 1e-3) * (R->t[1] - R->t[0]);
 	double* w = (double*)qaws_internal_malloc(sizeof(double) * 2 * BO_ROW * (BO_FIT_MAX / 4 + 1));
 	unsigned int n, i, j, k;
 	*out = NULL;
@@ -4655,6 +4706,8 @@ static qaws_status bo_rows(bo const* B, bo_round const* R, double** out, unsigne
 	for (n = 2;; n *= 2)
 	{
 		double const dt = (R->to[1] - R->to[0]) / n;
+		/* (no wider than the spans: the ball goes fast where the faces are nearly along each other) */
+		double const h = fmin((QAWS_SCALAR_IS_FLOAT ? 2e-2 : 1e-3) * (R->t[1] - R->t[0]), 0.25 * dt);
 		double worst = 0;
 		bo_ball b;
 		int ok = bo_roll(B, R, 0.5 * (R->t[0] + R->t[1]), 1, &b);
@@ -5191,7 +5244,7 @@ static qaws_status bo_corner_solid(bo const* B, bo_rounds* L, unsigned int const
 		for (j = 0; j < 2; j++)
 			for (m[j] = 0; f[m[j]] != R[i]->f[j]; m[j]++)
 				;
-		if (!bo_arc(c, x[m[0]], x[m[1]], R[i]->r, y[i]))
+		if (!bo_arc(c, x[m[0]], x[m[1]], R[i]->r, y[i]) || !bo_ridge(R[i], t, c, y[i]))
 			return QAWS_STATUS_UNSUPPORTED_OPERATION;
 		/* its flat end, facing away from the corner: along the edge */
 		for (k = 0; k < 3; k++)
@@ -5206,7 +5259,7 @@ static qaws_status bo_corner_solid(bo const* B, bo_rounds* L, unsigned int const
 	{
 		for (k = 0; k < 3; k++)
 			n[i][k] = (x[i][k] - c[k]) / R[0]->r;
-		d[i] = BO_RIDGE * R[0]->r;
+		d[i] = (1 + R[0]->deep) * R[0]->r;
 	}
 	if (!bo_planes(z, (double const (*)[3])n, d))
 	{
@@ -5454,19 +5507,107 @@ static void bo_rounds_free(bo_rounds* L)
 	qaws_internal_free((void*)L->skip);
 }
 
-qaws_status qaws_brep_fillet(qaws_brep_shell** out_shell, qaws_brep_ops_report* out_report, qaws_brep_shell const* shell,
-	qaws_brep_edge_id const* edges, unsigned int count, qaws_scalar radius, qaws_brep_ops_desc const* desc)
+/* x at q, a point of the face's surface, is in the shell there: in the face, or in one going on over the same surface; how
+   far it is from the face's sides, and the nearest of them */
+static int bo_held(bo const* B, unsigned int face, double const* x, double const* q, double* d, unsigned int* side)
+{
+	bo_face const* f = &B->f[face];
+	unsigned int i;
+	double t;
+	*d = HUGE_VAL, *side = BO_NONE;
+	for (i = f->ps; i < f->ps + f->npth; i++)
+	{
+		double const e = B->p[i].point ? bo_dist(B->p[i].x, x) : bo_near(B, &B->p[i], B->p[i].t0, B->p[i].t1, x, &t);
+		if (e < *d)
+			*d = e, *side = i;
+	}
+	if (*d <= B->tol)
+		return 1;
+	for (i = 0; i < B->nf; i++)
+		if (B->f[i].base == f->base && bo_inside(B, i, q))
+			return 1;
+	return 0;
+}
+
+/* the ball rolled from a to t, its contacts all the way inside its faces' sides: a stretch longer than the way to the nearest
+   side is halved. 1: they are; 0: the ball finds no place; -1: a contact leaves, over *side; the ball at t in *to */
+static int bo_stays(bo const* B, bo_round const* R, bo_ball const* a, double t, unsigned int depth, bo_ball* to, unsigned int* side)
+{
+	unsigned int k, near = 0;
+	*to = *a;
+	if (!bo_roll(B, R, t, 0, to))
+		return 0;
+	for (k = 0; k < 2; k++)
+	{
+		double d0, d1;
+		unsigned int s0;
+		bo_held(B, R->f[k], a->x[k], a->q[k], &d0, &s0);
+		if (!bo_held(B, R->f[k], to->x[k], to->q[k], &d1, side))
+		{
+			/* (the side it went over is the one next to the place it left at) */
+			if (!depth)
+			{
+				*side = s0;
+				return -1;
+			}
+			near = 1;
+		}
+		near |= fmin(d0, d1) <= 1.5 * bo_dist(a->x[k], to->x[k]);
+	}
+	if (near && depth)
+	{
+		bo_ball m;
+		int const g = bo_stays(B, R, a, 0.5 * (a->t + t), depth - 1, &m, side);
+		return g == 1 ? bo_stays(B, R, &m, t, depth - 1, to, side) : g;
+	}
+	return 1;
+}
+
+/* the ball touches both faces inside their sides all along the edge. Towards an open end a contact may leave over a side
+   from the vertex there: the end face or the next round takes it up; not before the last quarter */
+static int bo_fits(bo const* B, bo_round const* R)
+{
+	unsigned int const n = 32;
+	double const h = (R->t[1] - R->t[0]) / (2 * n);
+	unsigned int e, i, k, side;
+	bo_ball mid, a, b;
+	double d;
+	if (!bo_roll(B, R, 0.5 * (R->t[0] + R->t[1]), 1, &mid))
+		return 0;
+	for (k = 0; k < 2; k++)
+		if (!bo_held(B, R->f[k], mid.x[k], mid.q[k], &d, &side))
+			return 0;
+	for (e = 0; e < 2; e++)
+		for (a = mid, i = 1; i <= n; i++, a = b)
+		{
+			int const g = bo_stays(B, R, &a, i == n ? R->t[e] : mid.t + (e ? h : -h) * i, 8, &b, &side);
+			bo_path const* P;
+			if (g == 1)
+				continue;
+			if (g == 0 && (R->closed || 2 * i <= n))
+				return 0;
+			if (g == 0)
+				break;
+			P = &B->p[side];
+			if (R->closed || 2 * i <= n || (bo_dist(P->x, R->x[e]) > B->tol && bo_dist(P->x + 3 * (size_t)(P->n - 1), R->x[e]) > B->tol))
+				return 0;
+			break;
+		}
+	return 1;
+}
+
+/* the fillet with its solids' ridges that deep; *bare: a part of their walls was left in the result */
+static qaws_status bo_fillet(qaws_brep_shell** out_shell, qaws_brep_ops_report* out_report, qaws_brep_shell const* shell,
+	qaws_brep_edge_id const* edges, unsigned int count, double r, double deep, int* bare, qaws_brep_ops_desc const* desc)
 {
 	bo B;
 	bo_rounds L;
 	qaws_brep_ops_desc d;
 	qaws_brep_shell* S = NULL;
 	unsigned int i, j, e, g;
-	double const r = (double)radius;
 	qaws_status st;
 	bo_clear(out_shell, out_report);
-	if (!out_shell || !shell || !edges || !count || !(r > 0) || !qaws_brep_get_face_count(shell))
-		return QAWS_STATUS_INVALID_ARGUMENT;
+	*bare = 0;
 	memset(&L, 0, sizeof L);
 	bo_start(&B, desc);
 	st = bo_add_shell(&B, shell, 0);
@@ -5480,13 +5621,9 @@ qaws_status qaws_brep_fillet(qaws_brep_shell** out_shell, qaws_brep_ops_report* 
 	for (i = 0; i < L.n && st == QAWS_STATUS_OK; i++)
 	{
 		bo_round* R = &L.a[i];
-		/* the ball has to touch both faces inside their sides, away from the ends at least */
-		for (j = 1; j < 4 && st == QAWS_STATUS_OK; j++)
-		{
-			bo_ball b;
-			if (!bo_roll(&B, R, R->t[0] + (R->t[1] - R->t[0]) * j / 4, 1, &b) || !bo_inside(&B, R->f[0], b.q[0]) || !bo_inside(&B, R->f[1], b.q[1]))
-				st = QAWS_STATUS_OUT_OF_RANGE;
-		}
+		R->deep = deep;
+		if (!bo_fits(&B, R))
+			st = QAWS_STATUS_OUT_OF_RANGE;
 		for (j = 0; j < L.n; j++)
 			for (e = 0; e < 2; e++)
 				for (g = 0; g < 2 && (i != j || e != g); g++)
@@ -5575,6 +5712,25 @@ qaws_status qaws_brep_fillet(qaws_brep_shell** out_shell, qaws_brep_ops_report* 
 			out_report->cut_count += rep.cut_count, out_report->overlap_count += rep.overlap_count;
 		}
 	}
+	/* the walls from the contacts to the ridge are inside what was added to, outside what was taken from: none is seen */
+	for (g = 0; st == QAWS_STATUS_OK && g < qaws_brep_get_face_count(S); g++)
+	{
+		qaws_surface const *s = NULL, *base;
+		qaws_brep_get_face_surface(&s, S, g);
+		base = qaws_internal_trim_base(s);
+		base = base ? base : s;
+		for (i = 0; i < L.n; i++)
+			*bare |= base == L.a[i].s[1] || base == L.a[i].s[2];
+		for (i = 0; i < L.nmore; i++)
+			for (j = 0; L.more[i].ball && j + 1 < qaws_brep_get_face_count(L.more[i].solid); j++)
+			{
+				qaws_surface const* w = NULL;
+				qaws_brep_get_face_surface(&w, L.more[i].solid, j);
+				*bare |= base == w || base == qaws_internal_trim_base(w);
+			}
+	}
+	if (*bare)
+		st = QAWS_STATUS_OUT_OF_RANGE;
 	/* an added part's flat ends, and what is left where one was cut off, go on from the faces round them */
 	for (i = 0; i < L.n && L.a[i].sign > 0 && !L.a[i].ncut[0] && !L.a[i].ncut[1]; i++)
 		;
@@ -5595,4 +5751,20 @@ qaws_status qaws_brep_fillet(qaws_brep_shell** out_shell, qaws_brep_ops_report* 
 	}
 	*out_shell = S;
 	return QAWS_STATUS_OK;
+}
+
+qaws_status qaws_brep_fillet(qaws_brep_shell** out_shell, qaws_brep_ops_report* out_report, qaws_brep_shell const* shell,
+	qaws_brep_edge_id const* edges, unsigned int count, qaws_scalar radius, qaws_brep_ops_desc const* desc)
+{
+	/* a shallow ridge stays in thin material, a deep one behind faces bending away */
+	static double const deep[4] = { 0.25, 0.05, 0.6, 0.01 };
+	unsigned int i;
+	int bare = 0;
+	qaws_status st = QAWS_STATUS_OUT_OF_RANGE;
+	bo_clear(out_shell, out_report);
+	if (!out_shell || !shell || !edges || !count || !(radius > 0) || !qaws_brep_get_face_count(shell))
+		return QAWS_STATUS_INVALID_ARGUMENT;
+	for (i = 0; i < 4 && (!i || bare || st == QAWS_STATUS_INVALID_TOPOLOGY); i++)
+		st = bo_fillet(out_shell, out_report, shell, edges, count, (double)radius, deep[i], &bare, desc);
+	return st;
 }
