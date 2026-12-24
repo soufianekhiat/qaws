@@ -82,7 +82,6 @@ For concepts and design, start at [../index.md](../index.md).
 | [surface_tspline.md](surface_tspline.md) | `qaws_surface_tspline.h` |
 | [surface_subdiv.md](surface_subdiv.md) | `qaws_surface_subdiv.h` |
 | [brep.md](brep.md) | `qaws_brep.h` |
-| [brep_ops.md](brep_ops.md) | `qaws_brep_ops.h` |
 | [shatter.md](shatter.md) | `qaws_shatter.h` |
 
 ## 2D regions
