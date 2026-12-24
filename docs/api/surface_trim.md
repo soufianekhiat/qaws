@@ -28,7 +28,7 @@ typedef struct qaws_surface_trim_desc {
 
 - A trim loop is a closed sequence of 2D curves in parameter space.
 - Points inside an outer loop are kept; points inside a hole are removed.
-- With no outer loop, the full [0,1] x [0,1] domain is the outer boundary.
+- With no outer loop, the base's whole domain is the outer boundary.
 - The base surface and the trim curves are borrowed: they must outlive the
   trimmed surface.
 

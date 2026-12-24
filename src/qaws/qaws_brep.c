@@ -1,5 +1,10 @@
 #include "qaws_brep.h"
+#include "internal/qaws_internal_brep.h"
 #include "internal/qaws_internal_memory.h"
+#include "internal/qaws_internal_surface.h"
+#include "internal/qaws_internal_types.h"
+#include "qaws_eval.h"
+#include "qaws_curve.h"
 #include "qaws_surface.h"
 #include "qaws_inspect.h"
 #include <stdlib.h>
@@ -12,7 +17,6 @@
  * =================================================================== */
 
 #define BREP_INITIAL_CAPACITY 8
-#define BREP_VOLUME_SAMPLES 20
 
 typedef struct brep_vertex
 {
@@ -37,6 +41,16 @@ typedef struct brep_face
 	unsigned int edge_count;
 } brep_face;
 
+/* geometry shells own together: freed with the last of them */
+typedef struct brep_pool
+{
+	long volatile holders;
+	qaws_surface** surfaces;
+	unsigned int surface_count, surface_capacity;
+	qaws_curve** curves;
+	unsigned int curve_count, curve_capacity;
+} brep_pool;
+
 struct qaws_brep_shell
 {
 	brep_vertex* vertices;
@@ -50,6 +64,11 @@ struct qaws_brep_shell
 	brep_face* faces;
 	unsigned int face_count;
 	unsigned int face_capacity;
+
+	brep_pool** pools;              /* its own among them */
+	unsigned int pool_count;
+	unsigned int pool_capacity;
+	brep_pool* own;
 };
 
 /* ===================================================================
@@ -138,6 +157,28 @@ qaws_status qaws_brep_create(qaws_brep_shell** out_shell)
 	return QAWS_STATUS_OK;
 }
 
+#if defined(_MSC_VER)
+#include <intrin.h>
+#define BREP_ADD(p, d) (_InterlockedExchangeAdd((p), (d)) + (d))
+#else
+#define BREP_ADD(p, d) __atomic_add_fetch((p), (d), __ATOMIC_ACQ_REL)
+#endif
+
+static void brep_pool_release(brep_pool* pool)
+{
+	unsigned int i;
+	if (BREP_ADD(&pool->holders, -1) > 0)
+		return;
+	/* (the trimmed surfaces before the curves they borrow) */
+	for (i = pool->surface_count; i-- > 0;)
+		qaws_surface_destroy(pool->surfaces[i]);
+	for (i = 0; i < pool->curve_count; i++)
+		qaws_curve_destroy(pool->curves[i]);
+	qaws_internal_free(pool->surfaces);
+	qaws_internal_free(pool->curves);
+	qaws_internal_free(pool);
+}
+
 void qaws_brep_destroy(qaws_brep_shell* shell)
 {
 	unsigned int i;
@@ -150,10 +191,93 @@ void qaws_brep_destroy(qaws_brep_shell* shell)
 		qaws_internal_free(shell->faces[i].edge_orientations);
 	}
 
+	for (i = 0; i < shell->pool_count; i++)
+		brep_pool_release(shell->pools[i]);
+
+	qaws_internal_free(shell->pools);
 	qaws_internal_free(shell->vertices);
 	qaws_internal_free(shell->edges);
 	qaws_internal_free(shell->faces);
 	qaws_internal_free(shell);
+}
+
+static int brep_grow(void** list, unsigned int* capacity, unsigned int count, size_t size)
+{
+	unsigned int cap;
+	void* grown;
+	if (count < *capacity)
+		return 1;
+	cap = qaws_internal_grow(*capacity, (size_t)count + 1, BREP_INITIAL_CAPACITY);
+	grown = cap ? qaws_internal_realloc(*list, qaws_internal_mul2(cap, size)) : NULL;
+	if (!grown)
+		return 0;
+	*list = grown;
+	*capacity = cap;
+	return 1;
+}
+
+static qaws_status brep_hold(qaws_brep_shell* shell, brep_pool* pool)
+{
+	unsigned int i;
+	for (i = 0; i < shell->pool_count; i++)
+		if (shell->pools[i] == pool)
+			return QAWS_STATUS_OK;
+	if (!brep_grow((void**)&shell->pools, &shell->pool_capacity, shell->pool_count, sizeof *shell->pools))
+		return QAWS_STATUS_ALLOCATION_FAILURE;
+	BREP_ADD(&pool->holders, 1);
+	shell->pools[shell->pool_count++] = pool;
+	return QAWS_STATUS_OK;
+}
+
+static brep_pool* brep_own_pool(qaws_brep_shell* shell)
+{
+	if (!shell->own) {
+		brep_pool* pool = (brep_pool*)qaws_internal_zalloc(1, sizeof(brep_pool));
+		if (!pool)
+			return NULL;
+		if (brep_hold(shell, pool) != QAWS_STATUS_OK) {
+			qaws_internal_free(pool);
+			return NULL;
+		}
+		shell->own = pool;
+	}
+	return shell->own;
+}
+
+qaws_status qaws_internal_brep_own_surface(qaws_brep_shell* shell, qaws_surface* surface)
+{
+	brep_pool* pool = brep_own_pool(shell);
+	if (!pool || !brep_grow((void**)&pool->surfaces, &pool->surface_capacity, pool->surface_count, sizeof *pool->surfaces)) {
+		qaws_surface_destroy(surface);
+		return QAWS_STATUS_ALLOCATION_FAILURE;
+	}
+	pool->surfaces[pool->surface_count++] = surface;
+	return QAWS_STATUS_OK;
+}
+
+qaws_status qaws_internal_brep_own_curve(qaws_brep_shell* shell, qaws_curve* curve)
+{
+	brep_pool* pool = brep_own_pool(shell);
+	if (!pool || !brep_grow((void**)&pool->curves, &pool->curve_capacity, pool->curve_count, sizeof *pool->curves)) {
+		qaws_curve_destroy(curve);
+		return QAWS_STATUS_ALLOCATION_FAILURE;
+	}
+	pool->curves[pool->curve_count++] = curve;
+	return QAWS_STATUS_OK;
+}
+
+qaws_status qaws_internal_brep_share(qaws_brep_shell* shell, qaws_brep_shell const* from)
+{
+	unsigned int i;
+	qaws_status st = QAWS_STATUS_OK;
+	for (i = 0; i < from->pool_count && st == QAWS_STATUS_OK; i++)
+		st = brep_hold(shell, from->pools[i]);
+	return st;
+}
+
+int qaws_internal_brep_face_reversed(qaws_brep_shell const* shell, qaws_brep_face_id face)
+{
+	return shell->faces[face].is_reversed;
 }
 
 /* ===================================================================
@@ -612,6 +736,9 @@ qaws_status qaws_brep_validate(
 		if (e->face_left == QAWS_BREP_INVALID_ID ||
 			e->face_right == QAWS_BREP_INVALID_ID)
 			continue;
+		/* (a face closing on itself takes each side once) */
+		if (e->face_left == e->face_right)
+			continue;
 
 		/* For a properly oriented shell, the left face uses orientation +1
 		   and the right face uses orientation -1. We verify this by checking
@@ -672,95 +799,136 @@ qaws_status qaws_brep_euler_characteristic(
 }
 
 /* ===================================================================
- * Volume computation (divergence theorem)
+ * Measures
  * =================================================================== */
+
+unsigned int qaws_internal_curve_spans(double* out, qaws_curve const* curve)
+{
+	unsigned int i, j, n = 0;
+	if (curve->kind != QAWS_CURVE_KIND_COMPOSITE) {
+		for (i = 0; out && i <= curve->span_count; i++)
+			out[i] = (double)curve->span_boundaries[i];
+		return curve->span_count;
+	}
+	for (i = 0; i < curve->span_count; i++) {
+		qaws_curve const* g = ((qaws_composite_impl const*)curve->impl)->segments[i];
+		unsigned int const m = qaws_internal_curve_spans(out ? out + n : NULL, g);
+		if (out) {
+			double const a = out[n], w = out[n + m] - a, c = (double)curve->span_boundaries[i], d = (double)curve->span_boundaries[i + 1];
+			for (j = 0; j < m; j++)
+				out[n + j] = c + (d - c) * (out[n + j] - a) / w;
+			out[n + m] = d;
+		}
+		n += m;
+	}
+	return n;
+}
+
+/* the integral along u from the domain's start to u of the face's share of 3 volumes (x . n, x from o) or of its area
+   (|n|), n = S_u x S_v, at v */
+static double brep_strip(qaws_surface const* s, double u0, double u, double width, double v, double const* o, int area)
+{
+	static double const node[5] = { -0.90617984593866399, -0.53846931010568309, 0, 0.53846931010568309, 0.90617984593866399 };
+	static double const weight[5] = { 0.23692688505618909, 0.47862867049936647, 0.56888888888888889, 0.47862867049936647, 0.23692688505618909 };
+	unsigned int const n = (unsigned int)(16 * fabs(u - u0) / width) + 1;
+	double const h = (u - u0) / n;
+	double sum = 0;
+	unsigned int i, k;
+	for (i = 0; i < n; i++)
+		for (k = 0; k < 5; k++) {
+			qaws_surface_eval_result r;
+			double a[3];
+			memset(&r, 0, sizeof(r));
+			qaws_surface_evaluate(&r, s, (qaws_scalar)(u0 + h * (i + 0.5 + 0.5 * node[k])), (qaws_scalar)v,
+				QAWS_SURFACE_EVAL_POSITION | QAWS_SURFACE_EVAL_DU | QAWS_SURFACE_EVAL_DV);
+			a[0] = (double)r.du.y * r.dv.z - (double)r.du.z * r.dv.y;
+			a[1] = (double)r.du.z * r.dv.x - (double)r.du.x * r.dv.z;
+			a[2] = (double)r.du.x * r.dv.y - (double)r.du.y * r.dv.x;
+			sum += 0.5 * h * weight[k] * (area ? sqrt(a[0] * a[0] + a[1] * a[1] + a[2] * a[2])
+				: ((double)r.position.x - o[0]) * a[0] + ((double)r.position.y - o[1]) * a[1] + ((double)r.position.z - o[2]) * a[2]);
+		}
+	return sum;
+}
+
+/* that integral over the face's trimmed domain: round its loops, by Green's theorem */
+static double brep_face_integral(qaws_surface const* surface, double const* o, int area)
+{
+	static double const node[5] = { -0.90617984593866399, -0.53846931010568309, 0, 0.53846931010568309, 0.90617984593866399 };
+	static double const weight[5] = { 0.23692688505618909, 0.47862867049936647, 0.56888888888888889, 0.47862867049936647, 0.23692688505618909 };
+	qaws_surface const* base = qaws_internal_trim_base(surface);
+	unsigned int const loops = qaws_internal_trim_loop_count(surface);
+	qaws_range ru, rv;
+	double u0, u1, v0, v1, total = 0;
+	unsigned int l, c, s, i, k;
+	int outer = 0;
+	if (!base)
+		base = surface;
+	ru = qaws_surface_get_u_range(base);
+	rv = qaws_surface_get_v_range(base);
+	u0 = (double)ru.min_value, u1 = (double)ru.max_value, v0 = (double)rv.min_value, v1 = (double)rv.max_value;
+	for (l = 0; l < loops; l++) {
+		unsigned int count = 0;
+		int out = 0;
+		double sum = 0, turn = 0;
+		qaws_curve const* const* curves = qaws_internal_trim_loop(&count, &out, surface, l);
+		outer |= out;
+		for (c = 0; c < count; c++) {
+			qaws_curve const* g = curves[c];
+			unsigned int const spans = qaws_internal_curve_spans(NULL, g), per = spans < 16 ? (16 + spans - 1) / spans : 1;
+			double* at = (double*)qaws_internal_malloc(qaws_internal_mul2(sizeof(double), (size_t)spans + 1));
+			if (!at)
+				return NAN;
+			qaws_internal_curve_spans(at, g);
+			for (s = 0; s < spans; s++)
+				for (i = 0; i < per; i++) {
+					double const a = at[s], w = (at[s + 1] - a) / per;
+					for (k = 0; k < 5; k++) {
+						qaws_eval_result_2d r;
+						double d;
+						memset(&r, 0, sizeof(r));
+						qaws_curve_evaluate_2d(&r, g, (qaws_scalar)(a + w * (i + 0.5 + 0.5 * node[k])), QAWS_EVAL_FLAG_POSITION | QAWS_EVAL_FLAG_D1);
+						d = 0.5 * w * weight[k] * (double)r.d1.y;
+						turn += d * ((double)r.position.x - u0);
+						sum += d * brep_strip(base, u0, (double)r.position.x, u1 - u0, (double)r.position.y, o, area);
+					}
+				}
+			qaws_internal_free(at);
+		}
+		total += (turn > 0) == (out != 0) ? sum : -sum;
+	}
+	if (!outer)
+		for (i = 0; i < 16; i++)
+			for (k = 0; k < 5; k++)
+				total += 0.5 * (v1 - v0) / 16 * weight[k]
+					* brep_strip(base, u0, u1, u1 - u0, v0 + (v1 - v0) * (i + 0.5 + 0.5 * node[k]) / 16, o, area);
+	return total;
+}
 
 qaws_status qaws_brep_compute_volume(
 	qaws_scalar* out_volume,
 	qaws_brep_shell const* shell)
 {
-	unsigned int fi;
+	double total = 0, o[3] = { 0, 0, 0 };
 	unsigned int i;
-	unsigned int j;
-	unsigned int n;
-	qaws_scalar total_volume;
 
 	if (!shell || !out_volume)
 		return QAWS_STATUS_INVALID_ARGUMENT;
 
-	n = BREP_VOLUME_SAMPLES;
-	total_volume = QAWS_ZERO;
-
-	for (fi = 0; fi < shell->face_count; fi++) {
-		brep_face const* face = &shell->faces[fi];
-		qaws_surface const* surf = face->surface;
-		qaws_range u_range;
-		qaws_range v_range;
-		qaws_scalar u_min, u_max, v_min, v_max;
-		qaws_scalar du, dv;
-		qaws_scalar face_vol;
-		qaws_scalar sign;
-
-		if (!surf)
-			continue;
-
-		u_range = qaws_surface_get_u_range(surf);
-		v_range = qaws_surface_get_v_range(surf);
-		u_min = u_range.min_value;
-		u_max = u_range.max_value;
-		v_min = v_range.min_value;
-		v_max = v_range.max_value;
-		du = (u_max - u_min) / (qaws_scalar)n;
-		dv = (v_max - v_min) / (qaws_scalar)n;
-
-		(void)sign;
-		face_vol = QAWS_ZERO;
-
-		/* Use the divergence theorem: V = (1/3) integral x.n dA.
-		   For each grid cell, evaluate position and normal, and sum
-		   x*nx + y*ny + z*nz weighted by the surface element area.
-		   This correctly handles arbitrary surface orientations. */
-		for (i = 0; i < n; i++) {
-			for (j = 0; j < n; j++) {
-				qaws_scalar u_c = u_min + ((qaws_scalar)i + QAWS_LITERAL(0.5)) * du;
-				qaws_scalar v_c = v_min + ((qaws_scalar)j + QAWS_LITERAL(0.5)) * dv;
-				qaws_surface_eval_result rc;
-				qaws_status s;
-				qaws_scalar nx, ny, nz, area_elem, dot_val;
-
-				memset(&rc, 0, sizeof(rc));
-				s = qaws_surface_evaluate(&rc, surf, u_c,
-					v_c,
-					QAWS_SURFACE_EVAL_POSITION | QAWS_SURFACE_EVAL_DU | QAWS_SURFACE_EVAL_DV);
-				if (s != QAWS_STATUS_OK) continue;
-
-				/* Surface element normal (unnormalized = du x dv, length = area element) */
-				nx = rc.du.y * rc.dv.z - rc.du.z * rc.dv.y;
-				ny = rc.du.z * rc.dv.x - rc.du.x * rc.dv.z;
-				nz = rc.du.x * rc.dv.y - rc.du.y * rc.dv.x;
-
-				/* Flip for reversed faces */
-				if (face->is_reversed) {
-					nx = -nx; ny = -ny; nz = -nz;
-				}
-
-				/* Divergence theorem: dV = (1/3) * (x*nx + y*ny + z*nz) * du * dv */
-				dot_val = rc.position.x * nx + rc.position.y * ny + rc.position.z * nz;
-				area_elem = du * dv;
-				face_vol += dot_val * area_elem / QAWS_LITERAL(3.0);
-			}
+	/* (about a vertex: far from the origin the shares would cancel) */
+	if (shell->vertex_count) {
+		o[0] = (double)shell->vertices[0].position.x;
+		o[1] = (double)shell->vertices[0].position.y;
+		o[2] = (double)shell->vertices[0].position.z;
+	}
+	for (i = 0; i < shell->face_count; i++)
+		if (shell->faces[i].surface) {
+			double const v = brep_face_integral(shell->faces[i].surface, o, 0) / 3;
+			total += shell->faces[i].is_reversed ? -v : v;
 		}
 
-		total_volume += face_vol;
-	}
-
-	*out_volume = QAWS_FABS(total_volume);
+	*out_volume = (qaws_scalar)fabs(total);
 	return QAWS_STATUS_OK;
 }
-
-/* ===================================================================
- * Surface area computation
- * =================================================================== */
 
 qaws_status qaws_brep_compute_surface_area(
 	qaws_scalar* out_area,
@@ -782,7 +950,12 @@ qaws_status qaws_brep_compute_surface_area(
 		if (!surf)
 			continue;
 
-		s = qaws_surface_compute_area(&face_area, surf);
+		s = QAWS_STATUS_OK;
+		if (qaws_internal_trim_base(surf)) {
+			double const o[3] = { 0, 0, 0 };
+			face_area = (qaws_scalar)brep_face_integral(surf, o, 1);
+		} else
+			s = qaws_surface_compute_area(&face_area, surf);
 		if (s != QAWS_STATUS_OK)
 			return s;
 

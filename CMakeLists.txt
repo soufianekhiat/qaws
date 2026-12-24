@@ -136,6 +136,7 @@ src/qaws/qaws_transform.c
   src/qaws/qaws_surface_tspline.c
   src/qaws/qaws_surface_subdiv.c
   src/qaws/qaws_brep.c
+  src/qaws/qaws_brep_ops.c
   src/qaws/qaws_inline.c
   src/qaws/qaws_prepare.c
   src/qaws/qaws_diff.c
@@ -572,6 +573,7 @@ if(QAWS_INSTALL)
       src/qaws/qaws_surface_tspline.h
       src/qaws/qaws_surface_subdiv.h
       src/qaws/qaws_brep.h
+      src/qaws/qaws_brep_ops.h
       src/qaws/qaws_boolean_2d.h
       src/qaws/qaws_path.h
       src/qaws/qaws_clip.h

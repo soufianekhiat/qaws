@@ -24,6 +24,7 @@ use the unsuffixed names (see [precision.md](precision.md)).
 | 2D paths, regions, clipping and Booleans on curves | `qaws_path.h`, `qaws_clip.h`, `qaws_boolean_2d.h` | [regions_2d.md](regions_2d.md) |
 | Seams and shatter of curved surfaces | `qaws_shatter.h` | [shatter.md](shatter.md) |
 | B-rep shell: faces, edges, vertices over borrowed surfaces | `qaws_brep.h` | [brep.md](brep.md) |
+| B-rep operations: sewing, Booleans, cutting by a sheet, merging faces | `qaws_brep_ops.h` | [api/brep_ops.md](api/brep_ops.md) |
 | Exact kernel: certified predicates, exact curves and surfaces | `qaws_exact.h` | [exact_kernel.md](exact_kernel.md) |
 | Differentiation with respect to control points, knots, weights and parameters | `qaws_diff*.h` | [differentiation.md](differentiation.md) |
 | Motions over t in [0, 1]: rigid (poses, along a curve) and per vertex | `qaws_motion.h` | [api/motion.md](api/motion.md) |

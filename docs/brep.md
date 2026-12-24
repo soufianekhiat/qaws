@@ -71,11 +71,12 @@ out of range returns `OUT_OF_RANGE`.
 The measures:
 
 - `qaws_brep_euler_characteristic` returns V - E + F, which is 2 for a closed genus-0 shell.
-- `qaws_brep_compute_surface_area` sums `qaws_surface_compute_area` over the faces.
-- `qaws_brep_compute_volume` applies the divergence theorem on a 20 x 20 midpoint grid over each face's parameter
-  domain. A reversed face counts with its normal flipped. The function returns the absolute value. It is meaningful
-  only for closed shells, and its accuracy is that of the grid. It integrates over each face's full domain, so a trimmed
-  face counts as its whole square.
+- `qaws_brep_compute_surface_area` sums the faces' areas: `qaws_surface_compute_area` for a whole face, an integral
+  round the trim loops for a trimmed one.
+- `qaws_brep_compute_volume` applies the divergence theorem. Each face's integral is taken round its trim loops (its
+  domain's border when it has none) by Green's theorem, with Gauss points on every span of every trim curve, so a
+  trimmed face counts for what is left of it. A reversed face counts with its normal flipped. The function returns the
+  absolute value. It is meaningful only for closed shells.
 
 ## Trimmed surfaces
 
@@ -90,11 +91,10 @@ The `_ex` variant takes an allocator (see [memory.md](memory.md)).
 
 ### Domain and evaluation
 
-The trimmed surface's domain is `[0, 1] x [0, 1]`:
+The trimmed surface's domain is its base's:
 
-- Evaluation clamps (u, v) to that square and evaluates the base there.
-- Evaluation does not test the trim. Every function that evaluates a surface sees the whole base over the unit square.
-- A base whose domain is not the unit square is reached only where the two overlap.
+- Evaluation clamps (u, v) to that rectangle and evaluates the base there.
+- Evaluation does not test the trim. Every function that evaluates a surface sees the whole base.
 
 ### Testing a point against the trim
 

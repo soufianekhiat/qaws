@@ -69,6 +69,7 @@
 #include "qaws_surface_subdiv.h"
 #include "qaws_surface_batch.h"
 #include "qaws_brep.h"
+#include "qaws_brep_ops.h"
 #include "qaws_boolean_2d.h"
 #include "qaws_path.h"
 #include "qaws_clip.h"

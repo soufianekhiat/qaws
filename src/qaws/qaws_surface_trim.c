@@ -156,8 +156,8 @@ qaws_status qaws_surface_create_trimmed_ex(
 		}
 	}
 
-	u_range.min_value = 0; u_range.max_value = 1;
-	v_range.min_value = 0; v_range.max_value = 1;
+	u_range = qaws_surface_get_u_range(desc->base);
+	v_range = qaws_surface_get_v_range(desc->base);
 
 	surface = qaws_internal_surface_alloc_ex(QAWS_SURFACE_KIND_TRIMMED,
 		0, 0, u_range, v_range,

@@ -24,7 +24,7 @@
    The outer boundary defines the kept region (points inside are kept).
    Inner loops define holes (points inside are removed).
 
-   If no outer loop is provided, the full [0,1]x[0,1] domain is the outer boundary.
+   If no outer loop is provided, the base's whole domain is the outer boundary.
    The base surface is borrowed (not owned). Trim curves are borrowed. */
 
 typedef struct qaws_trim_loop

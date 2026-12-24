@@ -183,10 +183,10 @@ qaws_status qaws_brep_compute_surface_area(qaws_scalar* out_area, qaws_brep_shel
 ```
 
 - **Volume** is meaningful for closed shells only. It uses the divergence
-  theorem, V = 1/3 of the integral of x . n dA over the faces, sampled on a
-  midpoint grid over each face's (u, v) domain, with the normal flipped on
-  reversed faces; the absolute value is returned.
-- **Surface area** is the sum of the faces' areas
-  (`qaws_surface_compute_area`, [inspect.md](inspect.md)); an error
-  from a face is returned.
+  theorem, V = 1/3 of the integral of x . n dA over the faces, each taken
+  round the face's trim loops (its domain's border when it has none), with
+  the normal flipped on reversed faces; the absolute value is returned.
+- **Surface area** is the sum of the faces' areas: for a whole face
+  `qaws_surface_compute_area` ([inspect.md](inspect.md)), whose error is
+  returned; for a trimmed one an integral round its loops.
 - Faces without a surface are skipped by both.
