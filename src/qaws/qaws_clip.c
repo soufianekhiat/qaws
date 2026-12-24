@@ -202,7 +202,7 @@ static int cl_is_line(qaws_curve const* c)
 
 /* the new curve's end control points moved onto the vertices, so pieces meet
    exactly (curves interpolating their end control points only) */
-static qaws_status cl_snap(qaws_curve** c, double const* p0, double const* p1)
+static qaws_status cl_snap_ends(qaws_curve** c, double const* p0, double const* p1)
 {
 	qaws_curve* old = *c;
 	qaws_scalar buf[2 * 64];
@@ -476,7 +476,7 @@ qaws_status cl_emit_pieces(cl_ctx* x, cl_piece const* pc, unsigned int n, int cl
 				s = qaws_curve_create_polyline_2d(&e, ends, 2, 0);
 			}
 			if (s == QAWS_STATUS_OK)
-				s = cl_snap(&e, x->v[pc[i].va].p, x->v[pc[j - 1].vb].p);
+				s = cl_snap_ends(&e, x->v[pc[i].va].p, x->v[pc[j - 1].vb].p);
 			if (s == QAWS_STATUS_OK)
 				s = cl_res_curve(r, e);
 			else

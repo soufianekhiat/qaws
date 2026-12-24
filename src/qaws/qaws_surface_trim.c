@@ -33,50 +33,63 @@ static int winding_edge(qaws_scalar x1, qaws_scalar y1, qaws_scalar x2, qaws_sca
 	return y2 <= py && cross < QAWS_ZERO ? -1 : 0;
 }
 
-/* Sample a trim loop into a polygon and test containment: the winding number summed edge by edge as the samples come (closed by the
+static void loop_point(qaws_scalar* p, qaws_curve const* crv, qaws_scalar t)
+{
+	qaws_eval_result_2d r;
+	memset(&r, 0, sizeof r);
+	p[0] = p[1] = QAWS_ZERO;
+	if (qaws_curve_evaluate_2d(&r, crv, t, QAWS_EVAL_FLAG_POSITION) == QAWS_STATUS_OK)
+		p[0] = r.position.x, p[1] = r.position.y;
+}
+
+/* the curve's part between two of its points: its chord's, halved while (u, v) is near enough to lie between the two */
+static int winding_part(qaws_curve const* crv, qaws_scalar t0, qaws_scalar const* p, qaws_scalar t1, qaws_scalar const* q,
+	qaws_scalar u, qaws_scalar v, unsigned int depth)
+{
+	qaws_scalar const dx = p[0] < q[0] ? q[0] - p[0] : p[0] - q[0], dy = p[1] < q[1] ? q[1] - p[1] : p[1] - q[1];
+	qaws_scalar const m = (dx + dy) / 2, t = (t0 + t1) / 2;
+	qaws_scalar c[2];
+	if (!depth || (u < p[0] - m && u < q[0] - m) || (u > p[0] + m && u > q[0] + m) || (v < p[1] - m && v < q[1] - m)
+		|| (v > p[1] + m && v > q[1] + m) || !(t > t0 && t < t1))
+		return winding_edge(p[0], p[1], q[0], q[1], u, v);
+	loop_point(c, crv, t);
+	return winding_part(crv, t0, p, t, c, u, v, depth - 1) + winding_part(crv, t, c, t1, q, u, v, depth - 1);
+}
+
+/* Sample a trim loop into a polygon, finer near the point, and test containment: the winding number summed edge by edge as the samples come (closed by the
    edge from the last sample back to the first), so a query allocates nothing */
 static int loop_contains_point(
 	qaws_trim_loop_internal const* loop,
 	qaws_scalar u, qaws_scalar v)
 {
-	unsigned int samples_per_curve = 100;
-	unsigned int ci, count = 0;
-	qaws_scalar x0 = QAWS_ZERO, y0 = QAWS_ZERO, xp = QAWS_ZERO, yp = QAWS_ZERO;
+	unsigned int const samples_per_curve = 100;
+	unsigned int ci, si;
+	qaws_scalar first[2] = { QAWS_ZERO, QAWS_ZERO }, last[2] = { QAWS_ZERO, QAWS_ZERO };
 	int winding = 0;
 
 	for (ci = 0; ci < loop->curve_count; ++ci)
 	{
 		qaws_curve const* crv = loop->curves[ci];
-		qaws_range range = qaws_curve_get_parameter_range(crv);
-		qaws_scalar span = range.max_value - range.min_value;
-		unsigned int si;
-
-		for (si = 0; si < samples_per_curve; ++si)
+		qaws_range const range = qaws_curve_get_parameter_range(crv);
+		qaws_scalar t0 = range.min_value, p[2];
+		loop_point(p, crv, t0);
+		if (ci)
+			winding += winding_edge(last[0], last[1], p[0], p[1], u, v);
+		else
+			first[0] = p[0], first[1] = p[1];
+		for (si = 1; si <= samples_per_curve; ++si)
 		{
-			qaws_scalar t_frac = (qaws_scalar)si / (qaws_scalar)samples_per_curve;
-			qaws_scalar t = range.min_value + t_frac * span;
-			qaws_eval_result_2d r2d;
-			qaws_scalar x = QAWS_ZERO, y = QAWS_ZERO;
-
-			memset(&r2d, 0, sizeof(r2d));
-			if (qaws_curve_evaluate_2d(&r2d, crv, t, QAWS_EVAL_FLAG_POSITION) == QAWS_STATUS_OK)
-			{
-				x = r2d.position.x;
-				y = r2d.position.y;
-			}
-			if (count++ == 0)
-			{
-				x0 = x;
-				y0 = y;
-			}
-			else
-				winding += winding_edge(xp, yp, x, y, u, v);
-			xp = x;
-			yp = y;
+			qaws_scalar const t1 = si == samples_per_curve ? range.max_value
+				: range.min_value + (qaws_scalar)si / (qaws_scalar)samples_per_curve * (range.max_value - range.min_value);
+			qaws_scalar q[2];
+			loop_point(q, crv, t1);
+			winding += winding_part(crv, t0, p, t1, q, u, v, 40);
+			t0 = t1, p[0] = q[0], p[1] = q[1];
 		}
+		last[0] = p[0], last[1] = p[1];
 	}
-	if (count)
-		winding += winding_edge(xp, yp, x0, y0, u, v);
+	if (loop->curve_count)
+		winding += winding_edge(last[0], last[1], first[0], first[1], u, v);
 
 	return (winding != 0) ? 1 : 0;
 }

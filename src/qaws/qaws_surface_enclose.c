@@ -673,7 +673,16 @@ static qaws_status en_curve(en_iv* out, int* cut, qaws_curve const* curve, doubl
 	dim = (unsigned int)curve->dimension;
 	if (dim < 1 || dim > 3)
 		return QAWS_STATUS_UNSUPPORTED_OPERATION;
-	for (s = 0; s < curve->span_count; s++)
+	/* from the first span that reaches t0 */
+	for (s = 0, d = curve->span_count; s < d;)
+	{
+		unsigned int const m = s + (d - s) / 2;
+		if ((double)curve->span_boundaries[m + 1] < t0)
+			s = m + 1;
+		else
+			d = m;
+	}
+	for (; s < curve->span_count && (double)curve->span_boundaries[s] <= t1; s++)
 	{
 		double const ta = (double)curve->span_boundaries[s], tb = (double)curve->span_boundaries[s + 1], a0 = fmax(t0, ta), a1 = fmin(t1, tb);
 		en_iv win[EN_MAX * 4], X[4][4], C[12], W;

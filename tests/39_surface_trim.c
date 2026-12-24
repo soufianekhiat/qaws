@@ -170,6 +170,26 @@ static void test_surface_trim_contains(void)
 	TEST_ASSERT_STATUS(s);
 	TEST_ASSERT(inside == 0, "trim corner is outside");
 
+	/* points beside the edge, taken off the edge's own curves: told right however near */
+	{
+		unsigned int k, j, wrong = 0;
+		double const off = sizeof(qaws_scalar) == sizeof(double) ? 1e-9 : 1e-5;
+		for (k = 0; k < 4; k++)
+			for (j = 1; j < 60; j++)
+			{
+				qaws_range const r = qaws_curve_get_parameter_range(arcs[k]);
+				qaws_eval_result_2d e;
+				double x, y;
+				int in = -1, out = -1;
+				qaws_curve_evaluate_2d(&e, arcs[k], (qaws_scalar)(r.min_value + (r.max_value - r.min_value) * j / 60.3), QAWS_EVAL_FLAG_POSITION);
+				x = (double)e.position.x - 0.5, y = (double)e.position.y - 0.5;
+				qaws_surface_trim_contains(&in, trimmed, (qaws_scalar)(0.5 + x * (1 - off)), (qaws_scalar)(0.5 + y * (1 - off)));
+				qaws_surface_trim_contains(&out, trimmed, (qaws_scalar)(0.5 + x * (1 + off)), (qaws_scalar)(0.5 + y * (1 + off)));
+				wrong += in != 1 || out != 0;
+			}
+		TEST_ASSERT(wrong == 0, "points just inside and just outside the edge told apart");
+	}
+
 	/* Eval at center should match base surface eval */
 	memset(&r_base, 0, sizeof(r_base));
 	memset(&r_trim, 0, sizeof(r_trim));

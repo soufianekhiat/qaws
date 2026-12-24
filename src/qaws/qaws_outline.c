@@ -1392,7 +1392,7 @@ static void oc_direction(oc_foot const* p, oc_foot const* q, double* dir)
 
 /* the axis's point across edge k of triangle i, going out of i: from between the circumcentres, moved along the edge to
    where both sides are equally far */
-static void oc_cross(oc_axis const* X, unsigned int i, unsigned int k, oc_point* o)
+static void oc_line_cross(oc_axis const* X, unsigned int i, unsigned int k, oc_point* o)
 {
 	unsigned int a = X->t[3 * i + k], b = X->t[3 * i + (k + 1) % 3], j = X->nb[3 * i + k], it;
 	double const *A = X->v + 2 * a, *B = X->v + 2 * b;
@@ -1702,7 +1702,7 @@ static qaws_status oc_between(oc_axis const* X, oc_points* Q, oc_point const* a,
 }
 
 /* the points as one 3D curve, as few cubics as keep within tol, added between two nodes */
-static qaws_status oc_add(qaws_outline_centerline* C, oc_point const* P, unsigned int n, double tol, unsigned int start, unsigned int end, int closed)
+static qaws_status oc_line_add(qaws_outline_centerline* C, oc_point const* P, unsigned int n, double tol, unsigned int start, unsigned int end, int closed)
 {
 	qaws_scalar *cp = (qaws_scalar*)qaws_internal_malloc(qaws_internal_mul3(sizeof(qaws_scalar), 9, (size_t)n + 1)), *kn;
 	unsigned int a = 0, m = 0, i, k;
@@ -1848,7 +1848,7 @@ static qaws_status oc_trace(qaws_outline_centerline* C, oc_axis* X, double tol, 
 			memset(&P[0], 0, sizeof P[0]);
 			oc_fork(X, i, P[0].p, f);
 			P[0].p[2] = fmin(f[0].d, fmin(f[1].d, f[2].d)), P[1] = P[0];
-			st = oc_add(C, P, 2, tol, C->nodes, C->nodes, 0), C->nodes++;
+			st = oc_line_add(C, P, 2, tol, C->nodes, C->nodes, 0), C->nodes++;
 		}
 	for (pass = 0; pass < 2; pass++)
 		for (i = 0; i < X->nt && st == QAWS_STATUS_OK; i++)
@@ -1865,7 +1865,7 @@ static qaws_status oc_trace(qaws_outline_centerline* C, oc_axis* X, double tol, 
 				for (;;)
 				{
 					unsigned int g = X->nb[3 * j + out];
-					oc_cross(X, j, out, &P[n++]);
+					oc_line_cross(X, j, out, &P[n++]);
 					in = oc_back(X, g, j);
 					X->live[3 * j + out] = X->live[3 * g + in] = 0;
 					j = g;
@@ -1907,7 +1907,7 @@ static qaws_status oc_trace(qaws_outline_centerline* C, oc_axis* X, double tol, 
 					for (a = 0; a < C->n; a++)
 						C->c[a].start = C->c[a].start == gone ? kept : C->c[a].start, C->c[a].end = C->c[a].end == gone ? kept : C->c[a].end;
 					if (deg[i] == 1 && deg[j] == 1)
-						P[1] = P[0], st = oc_add(C, P, 2, tol, kept, kept, 0);
+						P[1] = P[0], st = oc_line_add(C, P, 2, tol, kept, kept, 0);
 				}
 				if (n > 1)
 				{
@@ -1916,7 +1916,7 @@ static qaws_status oc_trace(qaws_outline_centerline* C, oc_axis* X, double tol, 
 					for (a = 1; a < n && st == QAWS_STATUS_OK; a++)
 						st = oc_between(X, &Q, &P[a - 1], &P[a], tol, 12);
 					if (st == QAWS_STATUS_OK)
-						st = oc_add(C, Q.p, Q.n, tol, node[i], node[j], closed);
+						st = oc_line_add(C, Q.p, Q.n, tol, node[i], node[j], closed);
 				}
 			}
 	/* the nodes in use numbered on */
