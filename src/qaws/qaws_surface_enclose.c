@@ -2,12 +2,15 @@
  * Guaranteed ranges of a surface or a curve and its derivatives over a parameter box (qaws_surface_enclose,
  * qaws_curve_enclose): per knot span the B-spline window - its derivatives' windows for the derivatives - blossomed over
  * the span's part of the box into a Bezier net, in interval arithmetic rounded outward; the nets' hulls bound the
- * homogeneous values, the quotient rule in intervals the rational ones.
+ * homogeneous values, the quotient rule in intervals the rational ones. Arcs and the surfaces made from curves
+ * (revolution, extrusion, ruled) and corners (bilinear) by their own formulas in the same arithmetic, sines and cosines
+ * by their series.
  */
 
 #include "internal/qaws_internal_closest.h"
 #include "internal/qaws_internal_surface.h"
 #include "internal/qaws_internal_types.h"
+#include "internal/qaws_internal_kinds.h"
 #include "qaws_inspect.h"
 #include "qaws_surface.h"
 #include "qaws_platform.h"
@@ -233,6 +236,195 @@ static void en_net(qaws_internal_surface_net const* m, int poly, unsigned int ku
 		}
 }
 
+/* ---- sines and cosines ---- */
+
+/* cos x and sin x of a double: x less the nearest multiple of pi / 2 (pi / 2 a double and what is left of it), then their
+   series, whose tail after the terms kept lies in [1/2, 1] of its first one */
+static void en_trig_at(double x, en_iv* c, en_iv* s)
+{
+	double const k = floor(x / 1.5707963267948966 + 0.5), d = fma(-k, 1.5707963267948966, x);
+	en_iv rest, r, r2, p, q;
+	int i;
+	if (!(fabs(k) <= 1e6))
+	{
+		c->lo = s->lo = -1, c->hi = s->hi = 1;
+		return;
+	}
+	rest.lo = 6.1232339957367e-17, rest.hi = 6.1232339957368e-17;
+	r = en_sub(k == 0 ? en_exact(d) : en_out(d, d), en_mul(en_exact(k), rest));
+	r2 = en_mul(r, r);
+	r2.lo = en_max(r2.lo, 0);
+	p.lo = q.lo = 0.5, p.hi = q.hi = 1;
+	for (i = 10; i >= 1; i--)
+	{
+		p = en_sub(en_exact(1), en_div(en_mul(r2, p), en_exact((2.0 * i - 1) * (2 * i))));
+		q = en_sub(en_exact(1), en_div(en_mul(r2, q), en_exact((2.0 * i) * (2 * i + 1))));
+	}
+	q = en_mul(r, q);
+	switch ((int)(k - 4 * floor(k / 4)))
+	{
+	case 0: *c = p, *s = q; break;
+	case 1: *c = en_sub(en_exact(0), q), *s = p; break;
+	case 2: *c = en_sub(en_exact(0), p), *s = en_sub(en_exact(0), q); break;
+	default: *c = q, *s = en_sub(en_exact(0), p); break;
+	}
+}
+/* over an interval: its ends' and, where it holds a multiple of pi / 2 (or passes within rounding of one), 1 or -1 there */
+static void en_trig(en_iv x, en_iv* c, en_iv* s)
+{
+	en_iv c1, s1;
+	double k;
+	en_trig_at(x.lo, c, s);
+	if (x.hi > x.lo)
+	{
+		en_trig_at(x.hi, &c1, &s1);
+		*c = en_hull(*c, c1), *s = en_hull(*s, s1);
+	}
+	if (!(x.hi - x.lo < 7) || !(fabs(x.lo) < 1e6))
+	{
+		c->lo = s->lo = -1, c->hi = s->hi = 1;
+		return;
+	}
+	for (k = ceil(x.lo / 1.5707963267948966 - 1e-9); k <= x.hi / 1.5707963267948966 + 1e-9; k++)
+	{
+		int const m = (int)(k - 4 * floor(k / 4));
+		en_iv* const w = m % 2 ? s : c;
+		if (m < 2)
+			w->hi = 1;
+		else
+			w->lo = -1;
+	}
+	c->lo = en_max(c->lo, -1), c->hi = en_min(c->hi, 1);
+	s->lo = en_max(s->lo, -1), s->hi = en_min(s->hi, 1);
+}
+
+/* ---- surfaces from curves and corners ---- */
+
+static qaws_status en_curve(en_iv* C, int* cut, qaws_curve const* curve, double t0, double t1, unsigned int order);
+
+/* a + x len, a point where the doubles hold it (a box that ends on a joint of the curve does not reach past it) */
+static en_iv en_place(double a, double x, en_iv len)
+{
+	double const p = x * len.lo, t = a + p, q = t - a;
+	if (len.lo == len.hi && (x == 0 || fabs(p) > 1e-250) && fma(x, len.lo, -p) == 0 && (a - (t - q)) + (p - q) == 0)
+		return en_exact(t);
+	return en_add(en_exact(a), en_mul(en_exact(x), len));
+}
+
+/* the curve's place and derivatives by a surface's parameter x in [a, b] of [0, 1] running over all its range: slots of its
+   dimension, the third derivative with order 3 */
+static qaws_status en_along(en_iv* C, int* cut, qaws_curve const* curve, qaws_range r, double a, double b, unsigned int order)
+{
+	double const lo = (double)r.min_value, hi = (double)r.max_value, l = hi - lo, e = l - hi;
+	/* (the range's length a point when the difference is exact) */
+	en_iv const len = (hi - (l - e)) + (-lo - e) == 0 ? en_exact(l) : en_sub(en_exact(hi), en_exact(lo));
+	en_iv const t0 = en_place(lo, a, len), t1 = en_place(lo, b, len);
+	unsigned int const dim = (unsigned int)curve->dimension;
+	unsigned int d, i, k;
+	qaws_status const st = en_curve(C, cut, curve, a == 0 ? lo : en_min(en_max(t0.lo, lo), hi), b == 1 ? hi : en_max(en_min(t1.hi, hi), lo),
+		order);
+	for (d = 1; st == QAWS_STATUS_OK && d <= order; d++)
+		for (i = 0; i < d; i++)
+			for (k = 0; k < dim; k++)
+				C[d * dim + k] = en_mul(C[d * dim + k], len);
+	return st;
+}
+
+/* S and its partials by the surface's formula; the slots' orders in u and v: S, u, v, uu, uv, vv, uuu, uuv, uvv, vvv.
+   UNSUPPORTED_OPERATION for a surface without one here */
+static qaws_status en_formula(en_iv* S, int* cut, qaws_surface const* surface, double u0, double u1, double v0, double v1, unsigned int order)
+{
+	static unsigned char const du[10] = { 0, 1, 0, 2, 1, 0, 3, 2, 1, 0 }, dv[10] = { 0, 0, 1, 0, 1, 2, 0, 1, 2, 3 };
+	unsigned int const slots = order == 0 ? 1u : order == 1 ? 3u : order == 2 ? 6u : 10u;
+	en_iv const one = en_exact(1);
+	en_iv u, v;
+	unsigned int i, k;
+	qaws_status st;
+	u.lo = u0, u.hi = u1, v.lo = v0, v.hi = v1;
+	*cut = 0;
+	if (surface->kind == QAWS_SURFACE_KIND_BILINEAR)
+	{
+		qaws_surface_bilinear_impl const* m = (qaws_surface_bilinear_impl const*)surface->impl;
+		for (k = 0; k < 3; k++)
+		{
+			en_iv const a = en_exact((double)(&m->p00.x)[k]), b = en_exact((double)(&m->p10.x)[k]);
+			en_iv const c = en_exact((double)(&m->p01.x)[k]), d = en_exact((double)(&m->p11.x)[k]);
+			en_iv const p = en_sub(b, a), q = en_sub(c, a), w = en_sub(en_sub(d, c), p);
+			for (i = 0; i < slots; i++)
+				S[3 * i + k] = i == 0 ? en_add(a, en_add(en_mul(u, p), en_mul(v, en_add(q, en_mul(u, w))))) : i == 1 ? en_add(p, en_mul(v, w))
+					: i == 2 ? en_add(q, en_mul(u, w)) : i == 4 ? w : en_exact(0);
+		}
+		return QAWS_STATUS_OK;
+	}
+	if (surface->kind == QAWS_SURFACE_KIND_EXTRUSION)
+	{
+		qaws_surface_extrusion_impl const* m = (qaws_surface_extrusion_impl const*)surface->impl;
+		unsigned int const dim = m->profile_is_2d ? 2 : 3;
+		en_iv C[12];
+		st = en_along(C, cut, m->profile, m->prof_range, u0, u1, order);
+		if (st != QAWS_STATUS_OK)
+			return st;
+		for (k = 0; k < 3; k++)
+		{
+			en_iv const e = en_mul(en_exact((double)(&m->dir.x)[k]), en_exact((double)m->length));
+			for (i = 0; i < slots; i++)
+				S[3 * i + k] = dv[i] == 0 && k < dim ? C[du[i] * dim + k] : i == 2 ? e : en_exact(0);
+			S[k] = en_add(S[k], en_mul(v, e));
+		}
+		return QAWS_STATUS_OK;
+	}
+	if (surface->kind == QAWS_SURFACE_KIND_RULED)
+	{
+		qaws_surface_ruled_impl const* m = (qaws_surface_ruled_impl const*)surface->impl;
+		en_iv A[12], B[12];
+		int more = 0;
+		if (qaws_curve_get_dimension(m->curve_a) != QAWS_DIMENSION_3D || qaws_curve_get_dimension(m->curve_b) != QAWS_DIMENSION_3D)
+			return QAWS_STATUS_UNSUPPORTED_OPERATION;
+		st = en_along(A, cut, m->curve_a, m->range_a, u0, u1, order);
+		if (st == QAWS_STATUS_OK)
+			st = en_along(B, &more, m->curve_b, m->range_b, u0, u1, order);
+		if (st != QAWS_STATUS_OK)
+			return st;
+		*cut |= more;
+		for (i = 0; i < slots; i++)
+			for (k = 0; k < 3; k++)
+			{
+				en_iv const a = A[3 * du[i] + k], b = B[3 * du[i] + k];
+				S[3 * i + k] = dv[i] == 0 ? en_add(en_mul(en_sub(one, v), a), en_mul(v, b)) : dv[i] == 1 ? en_sub(b, a) : en_exact(0);
+			}
+		return QAWS_STATUS_OK;
+	}
+	if (surface->kind == QAWS_SURFACE_KIND_REVOLUTION)
+	{
+		qaws_surface_revolution_impl const* m = (qaws_surface_revolution_impl const*)surface->impl;
+		en_iv const w = en_exact((double)m->angle);
+		en_iv C[8], c, s, e[4][3], f = one;
+		st = en_along(C, cut, m->profile, m->prof_range, v0, v1, order);
+		if (st != QAWS_STATUS_OK)
+			return st;
+		en_trig(en_mul(u, w), &c, &s);
+		for (i = 0; i < 4; i++, f = en_mul(f, w))
+			for (k = 0; k < 3; k++)
+			{
+				/* (the turn's derivatives: e, then a quarter further each time) */
+				en_iv const x = en_exact((double)(&m->X_axis.x)[k]), y = en_exact((double)(&m->Y_axis.x)[k]);
+				en_iv const g = i % 2 ? en_sub(en_mul(c, y), en_mul(s, x)) : en_add(en_mul(c, x), en_mul(s, y));
+				e[i][k] = en_mul(f, i < 2 ? g : en_sub(en_exact(0), g));
+			}
+		for (i = 0; i < slots; i++)
+			for (k = 0; k < 3; k++)
+			{
+				S[3 * i + k] = en_mul(C[2 * dv[i]], e[du[i]][k]);
+				if (du[i] == 0)
+					S[3 * i + k] = en_add(S[3 * i + k], en_mul(C[2 * dv[i] + 1], en_exact((double)(&m->Z_axis.x)[k])));
+				if (i == 0)
+					S[k] = en_add(S[k], en_exact((double)(&m->origin.x)[k]));
+			}
+		return QAWS_STATUS_OK;
+	}
+	return QAWS_STATUS_UNSUPPORTED_OPERATION;
+}
+
 qaws_status qaws_surface_enclose(double* out_lo, double* out_hi, qaws_surface const* surface, double u0, double u1, double v0, double v1,
 	unsigned int order)
 {
@@ -251,7 +443,13 @@ qaws_status qaws_surface_enclose(double* out_lo, double* out_hi, qaws_surface co
 	if (u0 < (double)ur.min_value || u1 > (double)ur.max_value || v0 < (double)vr.min_value || v1 > (double)vr.max_value)
 		return QAWS_STATUS_INVALID_ARGUMENT;
 	if (!qaws_internal_surface_net_init(surface, &m))
-		return QAWS_STATUS_UNSUPPORTED_OPERATION;
+	{
+		int cut;
+		qaws_status const st = en_formula(acc, &cut, surface, u0, u1, v0, v1, order);
+		for (q = 0; q < count && st == QAWS_STATUS_OK; q++)
+			out_lo[q] = q >= 18 && cut ? -INFINITY : acc[q].lo, out_hi[q] = q >= 18 && cut ? INFINITY : acc[q].hi;
+		return st;
+	}
 	poly = m.cp && !m.w;
 	for (ku = m.p[0]; ku < m.n[0]; ku++)
 	{
@@ -419,12 +617,55 @@ static int en_curve_window(qaws_curve const* c, unsigned int s, unsigned int* p,
 	}
 }
 
-qaws_status qaws_curve_enclose(double* out_lo, double* out_hi, qaws_curve const* curve, double t0, double t1, unsigned int order)
+/* arc span s: centre + radius (cos a X + sin a Y), a from the span's first angle to its last evenly in t */
+static void en_arc(en_iv* C, qaws_curve const* curve, unsigned int s, double t0, double t1, unsigned int order)
+{
+	qaws_arc_segment const* g = ((qaws_arc_impl const*)curve->impl)->segments + s;
+	unsigned int const dim = (unsigned int)curve->dimension;
+	double const ta = (double)curve->span_boundaries[s], tb = (double)curve->span_boundaries[s + 1];
+	en_iv const a0 = en_exact((double)g->angle_start), r = en_exact((double)g->radius);
+	en_iv const w = en_div(en_sub(en_exact((double)g->angle_end), a0), en_sub(en_exact(tb), en_exact(ta)));
+	en_iv t, c, n, f = r;
+	unsigned int d, k;
+	t.lo = t0, t.hi = t1;
+	en_trig(en_add(a0, en_mul(en_sub(t, en_exact(ta)), w)), &c, &n);
+	for (d = 0; d <= order; d++, f = en_mul(f, w))
+		for (k = 0; k < dim; k++)
+		{
+			en_iv const x = en_exact(dim == 2 ? (double)(k == 0) : (double)g->axis_u[k]), y = en_exact(dim == 2 ? (double)(k == 1) : (double)g->axis_v[k]);
+			en_iv const e = en_mul(f, d % 2 ? en_sub(en_mul(c, y), en_mul(n, x)) : en_add(en_mul(c, x), en_mul(n, y)));
+			C[d * dim + k] = d == 0 ? en_add(en_exact((double)g->center[k]), e) : d == 1 ? e : en_sub(en_exact(0), e);
+		}
+}
+
+/* a composite's segment, its own range run over [ta, tb] evenly, over [a0, a1] */
+static qaws_status en_segment(en_iv* C, int* cut, qaws_curve const* g, double ta, double tb, double a0, double a1, unsigned int order)
+{
+	qaws_range const r = qaws_curve_get_parameter_range(g);
+	double const lo = (double)r.min_value, hi = (double)r.max_value;
+	en_iv const w = en_div(en_sub(en_exact(hi), en_exact(lo)), en_sub(en_exact(tb), en_exact(ta)));
+	int const same = lo == ta && hi == tb;
+	en_iv const x0 = same ? en_exact(a0) : a0 == ta ? en_exact(lo) : en_add(en_exact(lo), en_mul(en_sub(en_exact(a0), en_exact(ta)), w));
+	en_iv const x1 = same ? en_exact(a1) : a1 == tb ? en_exact(hi) : en_add(en_exact(lo), en_mul(en_sub(en_exact(a1), en_exact(ta)), w));
+	qaws_status const st = en_curve(C, cut, g, en_min(en_max(x0.lo, lo), hi), en_max(en_min(x1.hi, hi), lo), order);
+	unsigned int d, i, k;
+	for (d = 1; st == QAWS_STATUS_OK && !same && d <= order; d++)
+		for (i = 0; i < d; i++)
+			for (k = 0; k < (unsigned int)g->dimension; k++)
+				C[d * (unsigned int)g->dimension + k] = en_mul(C[d * (unsigned int)g->dimension + k], w);
+	return st;
+}
+
+/* C and its derivatives up to the third over [t0, t1], in slots of its dimension; *cut (may be NULL): a joint of spans
+   inside, across which C may not be C2 */
+static qaws_status en_curve(en_iv* out, int* cut, qaws_curve const* curve, double t0, double t1, unsigned int order)
 {
 	qaws_range r;
 	unsigned int dim, s, any = 0, q, c, d;
-	en_iv acc[9];
-	if (!out_lo || !out_hi || !curve || order > 2 || !(t0 <= t1) || !isfinite(t0) || !isfinite(t1))
+	en_iv* const acc = out;
+	if (cut)
+		*cut = 0;
+	if (!curve || !(t0 <= t1) || !isfinite(t0) || !isfinite(t1))
 		return QAWS_STATUS_INVALID_ARGUMENT;
 	r = qaws_curve_get_parameter_range(curve);
 	if (t0 < (double)r.min_value || t1 > (double)r.max_value)
@@ -435,14 +676,37 @@ qaws_status qaws_curve_enclose(double* out_lo, double* out_hi, qaws_curve const*
 	for (s = 0; s < curve->span_count; s++)
 	{
 		double const ta = (double)curve->span_boundaries[s], tb = (double)curve->span_boundaries[s + 1], a0 = fmax(t0, ta), a1 = fmin(t1, tb);
-		en_iv win[EN_MAX * 4], X[3][4], C[9], W;
+		en_iv win[EN_MAX * 4], X[4][4], C[12], W;
 		double uk[2 * EN_MAX];
 		unsigned int p, nc;
 		int poly = 1;
 		if (!(tb > ta) || a0 > a1)
 			continue;
+		if (curve->kind == QAWS_CURVE_KIND_ARC || curve->kind == QAWS_CURVE_KIND_COMPOSITE)
+		{
+			int inner = 0;
+			qaws_status st = QAWS_STATUS_OK;
+			if (curve->kind == QAWS_CURVE_KIND_ARC)
+				en_arc(C, curve, s, a0, a1, order);
+			else
+				st = en_segment(C, &inner, ((qaws_composite_impl const*)curve->impl)->segments[s], ta, tb, a0, a1, order);
+			if (st != QAWS_STATUS_OK)
+				return st;
+			if (cut)
+				*cut |= inner || (ta > t0 && ta < t1);
+			for (q = 0; q < (order + 1) * dim; q++)
+				acc[q] = any ? en_hull(acc[q], C[q]) : C[q];
+			any = 1;
+			continue;
+		}
 		if (!en_curve_window(curve, s, &p, win, uk))
 			return QAWS_STATUS_UNSUPPORTED_OPERATION;
+		if (cut && ta > t0 && ta < t1)
+		{
+			for (q = 0, c = 0; q < p; q++)
+				c += uk[q] == ta;
+			*cut |= c + 2 > p;
+		}
 		for (q = 0; q <= p; q++)
 			poly = poly && win[q * 4 + dim].lo == 1 && win[q * 4 + dim].hi == 1;
 		nc = poly ? dim : dim + 1;
@@ -483,22 +747,37 @@ qaws_status qaws_curve_enclose(double* out_lo, double* out_hi, qaws_curve const*
 		W = X[0][dim];
 		if (!(W.lo > 0))
 			return QAWS_STATUS_NUMERICAL_FAILURE;
-		/* X = C W: C' = (X' - C W') / W, C'' = (X'' - 2 C' W' - C W'') / W */
+		/* X = C W: C' = (X' - C W') / W, C'' = (X'' - 2 C' W' - C W'') / W, C''' = (X''' - 3 C'' W' - 3 C' W'' - C W''') / W */
 		for (c = 0; order >= 1 && c < dim; c++)
 			C[dim + c] = poly ? X[1][c] : en_div(en_sub(X[1][c], en_mul(C[c], X[1][dim])), W);
 		for (c = 0; order >= 2 && c < dim; c++)
 			C[2 * dim + c] = poly ? X[2][c]
 				: en_div(en_sub(en_sub(X[2][c], en_mul(en_exact(2), en_mul(C[dim + c], X[1][dim]))), en_mul(C[c], X[2][dim])), W);
+		for (c = 0; order >= 3 && c < dim; c++)
+		{
+			en_iv const e = en_add(en_mul(C[2 * dim + c], X[1][dim]), en_mul(C[dim + c], X[2][dim]));
+			C[3 * dim + c] = poly ? X[3][c] : en_div(en_sub(en_sub(X[3][c], en_mul(en_exact(3), e)), en_mul(C[c], X[3][dim])), W);
+		}
 		for (q = 0; q < (order + 1) * dim; q++)
 			acc[q] = any ? en_hull(acc[q], C[q]) : C[q];
 		any = 1;
 	}
-	if (!any)
+	return any ? QAWS_STATUS_OK : QAWS_STATUS_INVALID_ARGUMENT;
+}
+
+qaws_status qaws_curve_enclose(double* out_lo, double* out_hi, qaws_curve const* curve, double t0, double t1, unsigned int order)
+{
+	en_iv C[12];
+	unsigned int q;
+	int cut;
+	qaws_status st;
+	if (!out_lo || !out_hi || !curve || order > 3)
 		return QAWS_STATUS_INVALID_ARGUMENT;
-	for (q = 0; q < (order + 1) * dim; q++)
+	st = en_curve(C, &cut, curve, t0, t1, order);
+	for (q = 0; st == QAWS_STATUS_OK && q < (order + 1) * (unsigned int)curve->dimension; q++)
 	{
-		out_lo[q] = acc[q].lo;
-		out_hi[q] = acc[q].hi;
+		int const wild = cut && q >= 3 * (unsigned int)curve->dimension;
+		out_lo[q] = wild ? -INFINITY : C[q].lo, out_hi[q] = wild ? INFINITY : C[q].hi;
 	}
-	return QAWS_STATUS_OK;
+	return st;
 }

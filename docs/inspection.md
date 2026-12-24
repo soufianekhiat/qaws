@@ -125,16 +125,17 @@ qaws_surface_enclose(lo, hi, surface, u0, u1, v0, v1, /* order */ 1);
 ```
 
 For every parameter in the interval (box), the value lies in `[lo, hi]`, and
-with `order` 1 or more the derivatives too (curves up to the second, surfaces
-up to the third). The ranges come from the Bezier nets of the interval, every
+with `order` 1 or more the derivatives too (up to the third). The ranges come from the Bezier nets of the interval, every
 operation rounded outward: wider than the true ranges, never narrower, and
 shrinking with the interval.
 
 - Curves: Bezier, rational Bezier, B-spline, NURBS (positive weights),
-  Hermite, uniform Catmull-Rom and borrowed splines of degree at most 15.
+  Hermite, uniform Catmull-Rom and borrowed splines of degree at most 15; arcs.
 - Surfaces: Bezier, B-spline, NURBS (positive weights) and borrowed spline
-  surfaces of degree at most 15. Second and third derivatives are unbounded
-  across an interior knot line where the surface is less than C2.
+  surfaces of degree at most 15; bilinear patches, and extrusions, ruled
+  surfaces and surfaces of revolution made from the curves above. The third
+  derivatives are unbounded across an interior knot line (or a joint of the
+  curves) where the surface is less than C2.
 - `QAWS_STATUS_UNSUPPORTED_OPERATION` for other kinds,
   `QAWS_STATUS_NUMERICAL_FAILURE` where a weight's range reaches 0,
   `QAWS_STATUS_INVALID_ARGUMENT` for an empty, non-finite or out-of-range

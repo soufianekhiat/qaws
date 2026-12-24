@@ -35,7 +35,7 @@ typedef struct qaws_brep_ops_desc {
 
 typedef struct qaws_brep_ops_report {
 	qaws_scalar tolerance;                /* the one used */
-	qaws_scalar gap;                      /* the farthest an edge's two trims are from each other, as sampled */
+	qaws_scalar gap;                      /* the farthest an edge's two trims are from each other, their ends too, as sampled */
 	unsigned int cut_count;               /* edges made where faces cross */
 	unsigned int overlap_count;           /* pieces of one shell lying on the other */
 } qaws_brep_ops_report;

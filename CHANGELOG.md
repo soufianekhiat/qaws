@@ -81,7 +81,8 @@ a new order, and the binary interface changes. Release notes:
   `qaws_curve_match_arc_length`, `qaws_curve_merge_chain`.
 - Inspection: `qaws_curve_compute_parameter_at_arc_length`, Hausdorff distance
   (2D, 3D), rotation-minimizing frames, certified closest points, guaranteed
-  enclosures of C, C' and C'' over a parameter interval (`qaws_curve_enclose`),
+  enclosures of C and its first three derivatives over a parameter interval
+  (`qaws_curve_enclose`),
   `qaws_curve_get_control_points`, a surface's NURBS form
   (`qaws_surface_get_nurbs_form`: NURBS, B-spline, Bezier, bilinear and
   biquadratic patches, Coons and Gordon surfaces of polynomial curves, and
@@ -106,7 +107,8 @@ a new order, and the binary interface changes. Release notes:
   constructor makes one.
 - Inspection: area, bounds, Gaussian and mean curvature, tessellation,
   guaranteed enclosures of S, S_u, S_v and the second derivatives over a
-  parameter box (`qaws_surface_enclose`).
+  parameter box (`qaws_surface_enclose`), revolved, extruded, ruled and bilinear
+  surfaces included, and arcs among the curves.
 - Surface / surface intersection curves by marching with Newton refinement
   (`qaws_surface_intersect.h`).
 - Export to Wavefront OBJ (`qaws_surface_export_obj`).

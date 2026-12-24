@@ -401,7 +401,10 @@ qaws_status qaws_surface_find_closest_point_certified(
    windows for the derivatives) blossomed over the part of the box in the span - every operation rounded outward:
    Bernstein's hull bounds the homogeneous parts, the quotient rule in interval arithmetic the rational ones (S_u = (X_u -
    S W_u) / W ...). Wider than the true ranges, never narrower; shrinking with the box. Bezier, B-spline, NURBS (positive
-   weights) and borrowed spline surfaces of degree at most 15; QAWS_STATUS_UNSUPPORTED_OPERATION for other surfaces,
+   weights) and borrowed spline surfaces of degree at most 15. Bilinear patches, extrusions, ruled surfaces and surfaces of
+   revolution by their own formulas in the same arithmetic, over curves qaws_curve_enclose takes (sines and cosines by their
+   series; the third derivatives unbounded over a joint of the curve where it may be less than C2).
+   QAWS_STATUS_UNSUPPORTED_OPERATION for other surfaces,
    QAWS_STATUS_NUMERICAL_FAILURE where a weight's range reaches 0, QAWS_STATUS_INVALID_ARGUMENT for a box empty, not finite or
    past the domain, an order past 3. */
 qaws_status qaws_surface_enclose(
@@ -415,12 +418,14 @@ qaws_status qaws_surface_enclose(
 	unsigned int order);
 
 /* Guaranteed ranges over a parameter interval: for every t in [t0, t1], C(t) lies in [out_lo[0 .. dim - 1], out_hi[...]];
-   with order 1, C' in [dim .. 2 dim - 1]; with order 2, C'' in [2 dim .. 3 dim - 1]. As qaws_surface_enclose: each span's
+   with order 1, C' in [dim .. 2 dim - 1]; with order 2, C'' in [2 dim .. 3 dim - 1]; with order 3, C''' in
+   [3 dim .. 4 dim - 1] - unbounded where spans that may be less than C2 meet inside the interval. As qaws_surface_enclose: each span's
    window - a Hermite or uniform Catmull-Rom span its Bezier points, in intervals - blossomed over the interval's part in
    the span, every operation rounded outward, the quotient rule for rational curves. Bezier, rational Bezier, B-spline,
-   NURBS (positive weights), Hermite, uniform Catmull-Rom and borrowed spline curves of degree at most 15;
+   NURBS (positive weights), Hermite, uniform Catmull-Rom and borrowed spline curves of degree at most 15; arcs, their
+   sines and cosines by their series;
    QAWS_STATUS_UNSUPPORTED_OPERATION for other curves, QAWS_STATUS_NUMERICAL_FAILURE where a weight's range reaches 0,
-   QAWS_STATUS_INVALID_ARGUMENT for an interval empty, not finite or past the range, an order past 2. */
+   QAWS_STATUS_INVALID_ARGUMENT for an interval empty, not finite or past the range, an order past 3. */
 qaws_status qaws_curve_enclose(
 	double* out_lo,
 	double* out_hi,

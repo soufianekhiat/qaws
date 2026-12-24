@@ -9,14 +9,6 @@
 #include <math.h>
 #include "qaws_platform.h"
 
-typedef struct qaws_surface_bilinear_impl
-{
-	qaws_vec3 p00;
-	qaws_vec3 p10;
-	qaws_vec3 p01;
-	qaws_vec3 p11;
-} qaws_surface_bilinear_impl;
-
 /* Bilinear patch:
    S(u,v) = (1-u)(1-v)P00 + u(1-v)P10 + (1-u)vP01 + uvP11
    dS/du  = (1-v)(P10-P00) + v(P11-P01)

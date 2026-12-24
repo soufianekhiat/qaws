@@ -3386,24 +3386,29 @@ static qaws_status bo_edge_curve(bo* B, qaws_curve** out, bo_edge const* e)
 	return st;
 }
 
-/* the farthest its uses' trims are from an edge */
+/* the farthest its uses' trims are from an edge: once between every two samples of its path, off the middle (where the
+   curves of a crossing were made to meet they are nearest one another), and at its ends */
 static void bo_gap(bo* B, unsigned int e)
 {
 	bo_edge const* E = &B->e[e];
+	bo_path const* const P = &B->p[E->path];
+	double const ta = E->ta < E->tb ? E->ta : E->tb, tb = E->ta < E->tb ? E->tb : E->ta;
 	unsigned int i, j;
 	for (j = B->efirst[e]; j < B->efirst[e + 1]; j++)
 	{
 		bo_use const* u = &B->u[B->euse[j]];
-		for (i = 0; i <= 8; i++)
+		for (i = 0; i <= P->n && (u->path != E->path || u->slot); i++)
 		{
-			double const t = E->ta + (E->tb - E->ta) * i / 8;
+			double const t = i == 0 ? ta : i == P->n ? tb : P->t[i - 1] + 0.382 * (P->t[i] - P->t[i - 1]);
 			double x[3], y[3], s = t;
-			bo_point(B, &B->p[E->path], 0, t, x, NULL);
+			if (t < ta || t > tb)
+				continue;
+			bo_point(B, P, 0, t, x, NULL);
 			if (u->path != E->path)
 				B->gap = fmax(B->gap, bo_near(B, &B->p[u->path], u->ta, u->tb, x, &s));
-			else if (u->slot)
+			else
 			{
-				bo_point(B, &B->p[u->path], u->slot, t, y, NULL);
+				bo_point(B, P, u->slot, t, y, NULL);
 				B->gap = fmax(B->gap, bo_dist(x, y));
 			}
 		}
@@ -5708,7 +5713,7 @@ static qaws_status bo_fillet(qaws_brep_shell** out_shell, qaws_brep_ops_report* 
 		if (out_report && st == QAWS_STATUS_OK)
 		{
 			out_report->tolerance = rep.tolerance;
-			out_report->gap = rep.gap > out_report->gap ? rep.gap : out_report->gap;
+			out_report->gap = rep.gap;
 			out_report->cut_count += rep.cut_count, out_report->overlap_count += rep.overlap_count;
 		}
 	}
@@ -5737,7 +5742,10 @@ static qaws_status bo_fillet(qaws_brep_shell** out_shell, qaws_brep_ops_report* 
 	if (i < L.n && st == QAWS_STATUS_OK)
 	{
 		qaws_brep_shell* N = NULL;
-		st = qaws_brep_merge_faces(&N, NULL, S, &d);
+		qaws_brep_ops_report rep;
+		st = qaws_brep_merge_faces(&N, &rep, S, &d);
+		if (out_report && st == QAWS_STATUS_OK)
+			out_report->gap = rep.gap;
 		qaws_brep_destroy(S);
 		S = N;
 	}

@@ -563,16 +563,18 @@ Bernstein's hull bounds the polynomial parts, interval arithmetic and the quotie
 - `qaws_surface_enclose`, slots of `out_lo` / `out_hi` (3 doubles each): `[0..2]` S; order >= 1: `[3..5]` S_u,
   `[6..8]` S_v; order >= 2: `[9..11]` S_uu, `[12..14]` S_uv, `[15..17]` S_vv; order 3: `[18..20]` S_uuu,
   `[21..23]` S_uuv, `[24..26]` S_uvv, `[27..29]` S_vvv. Size the arrays for the order (up to 30).
-  Second and higher derivatives are unbounded (`-INFINITY`, `INFINITY`) when a knot line strictly inside the box
+  The third derivatives are unbounded (`-INFINITY`, `INFINITY`) when a knot line strictly inside the box
   has the surface less than C2 across it (a knot of multiplicity past the degree less 2).
-  Bezier, B-spline, NURBS (positive weights) and borrowed spline surfaces of degree at most 15.
-- `qaws_curve_enclose`, slots of `dim` doubles: `[0 .. dim-1]` C; order >= 1: `[dim .. 2dim-1]` C'; order 2:
-  `[2dim .. 3dim-1]` C''. Hermite and uniform Catmull-Rom spans use their Bezier points, in intervals.
+  Bezier, B-spline, NURBS (positive weights) and borrowed spline surfaces of degree at most 15; bilinear patches,
+  extrusions, ruled surfaces and surfaces of revolution by their own formulas in interval arithmetic, over curves
+  `qaws_curve_enclose` takes (their third derivatives unbounded over a joint of the curve).
+- `qaws_curve_enclose`, slots of `dim` doubles: `[0 .. dim-1]` C; order >= 1: `[dim .. 2dim-1]` C'; order >= 2:
+  `[2dim .. 3dim-1]` C''; order 3: `[3dim .. 4dim-1]` C''' (unbounded over a joint of spans that may be less than C2). Hermite and uniform Catmull-Rom spans use their Bezier points, in intervals.
   Bezier, rational Bezier, B-spline, NURBS (positive weights), Hermite, uniform Catmull-Rom and borrowed spline
-  curves of degree at most 15.
+  curves of degree at most 15; arcs, sines and cosines by their series.
 - Errors: `QAWS_STATUS_UNSUPPORTED_OPERATION` for other surfaces / curves; `QAWS_STATUS_NUMERICAL_FAILURE` where a
   weight's range reaches 0; `QAWS_STATUS_INVALID_ARGUMENT` for a box or interval that is empty, not finite or past
-  the domain, or an order past 3 (surfaces) or 2 (curves).
+  the domain, or an order past 3.
 
 ---
 

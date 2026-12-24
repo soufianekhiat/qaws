@@ -10,14 +10,6 @@
 #include <math.h>
 #include "qaws_platform.h"
 
-typedef struct qaws_surface_ruled_impl
-{
-	qaws_curve const* curve_a;
-	qaws_curve const* curve_b;
-	qaws_range range_a;
-	qaws_range range_b;
-} qaws_surface_ruled_impl;
-
 /* S(u,v) = (1-v) * A(u_a) + v * B(u_b)
    dS/du  = (1-v) * A'(u_a)*s_a + v * B'(u_b)*s_b
    dS/dv  = B(u_b) - A(u_a)

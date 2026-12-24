@@ -10,16 +10,6 @@
 #include <math.h>
 #include "qaws_platform.h"
 
-typedef struct qaws_surface_extrusion_impl
-{
-	qaws_curve const* profile;
-	qaws_range prof_range;
-	qaws_vec3 dir;          /* normalized direction */
-	qaws_scalar length;
-	int profile_is_2d;
-	qaws_vec3 extent;       /* dir * length: the differentiable extrusion vector */
-} qaws_surface_extrusion_impl;
-
 /* S(u,v) = profile_3d(u) + v * dir * length
    dS/du = profile'(u) * s_prof  (lifted to 3D if 2D)
    dS/dv = dir * length

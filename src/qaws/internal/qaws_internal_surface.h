@@ -87,6 +87,35 @@ typedef struct qaws_surface_revolution_impl
 	qaws_scalar angle;
 } qaws_surface_revolution_impl;
 
+/* Bilinear patch impl: S(u, v) = (1 - u)(1 - v) p00 + u (1 - v) p10 + (1 - u) v p01 + u v p11 */
+typedef struct qaws_surface_bilinear_impl
+{
+	qaws_vec3 p00;
+	qaws_vec3 p10;
+	qaws_vec3 p01;
+	qaws_vec3 p11;
+} qaws_surface_bilinear_impl;
+
+/* Extrusion impl: S(u, v) = the profile at prof_range.min + u its length + v length dir */
+typedef struct qaws_surface_extrusion_impl
+{
+	qaws_curve const* profile;
+	qaws_range prof_range;
+	qaws_vec3 dir;          /* normalized direction */
+	qaws_scalar length;
+	int profile_is_2d;
+	qaws_vec3 extent;       /* dir * length: the differentiable extrusion vector */
+} qaws_surface_extrusion_impl;
+
+/* Ruled surface impl: S(u, v) = (1 - v) A + v B, each at its range's min + u its length */
+typedef struct qaws_surface_ruled_impl
+{
+	qaws_curve const* curve_a;
+	qaws_curve const* curve_b;
+	qaws_range range_a;
+	qaws_range range_b;
+} qaws_surface_ruled_impl;
+
 qaws_surface* qaws_internal_surface_alloc(
 	qaws_surface_kind kind,
 	unsigned int u_degree,

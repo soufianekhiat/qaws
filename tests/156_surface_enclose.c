@@ -6,6 +6,8 @@
  *   - the ranges shrink with the box (a point box: the position to rounding);
  *   - order 3: the third derivatives (central differences of the second) inside their ranges on the torus beside a knot,
  *     the B-spline (its simple cubic knots C2) and the Bezier patch; unbounded over the torus's double knot (C1 there), bounded beside it;
+ *   - surfaces from curves and corners (a ball turned from an arc about a leaning axis, an extruded spline, a ruled strip, a
+ *     bilinear patch): the same checks, the third derivatives unbounded only over the ruled strip's bend;
  *   - the refusals: a box past the domain, an empty one, an order past 3, an unsupported surface.
  */
 
@@ -114,6 +116,109 @@ static int se_check(qaws_surface const* s, double u0, double u1, double v0, doub
 	return ok;
 }
 
+static qaws_curve* se_curve(unsigned int dim, unsigned int degree, qaws_scalar const* cp, unsigned int n)
+{
+	qaws_bspline_desc d;
+	qaws_curve* c = NULL;
+	qaws_scalar kn[16];
+	unsigned int i;
+	for (i = 0; i < n + degree + 1; i++)
+		kn[i] = i <= degree ? 0 : i >= n ? (qaws_scalar)(n - degree) : (qaws_scalar)(i - degree);
+	memset(&d, 0, sizeof d);
+	d.dimension = dim == 2 ? QAWS_DIMENSION_2D : QAWS_DIMENSION_3D, d.degree = degree;
+	d.control_points = cp, d.control_point_count = n;
+	d.knots = kn, d.knot_count = n + degree + 1;
+	qaws_curve_create_bspline(&c, &d);
+	return c;
+}
+
+/* the third derivatives inside their ranges, against differences of the second at the box's middle */
+static int se_third(qaws_surface const* s, double u, double v)
+{
+	double const h = 1e-4, slack = sizeof(qaws_scalar) == sizeof(double) ? 1e-5 : 0.5;
+	unsigned int const flags = QAWS_SURFACE_EVAL_DUU | QAWS_SURFACE_EVAL_DUV | QAWS_SURFACE_EVAL_DVV;
+	double lo[30], hi[30];
+	qaws_surface_eval_result r[4];
+	unsigned int k, t;
+	int ok = qaws_surface_enclose(lo, hi, s, u - 0.02, u + 0.02, v - 0.02, v + 0.02, 3) == QAWS_STATUS_OK;
+	qaws_surface_evaluate(&r[0], s, (qaws_scalar)(u - h), (qaws_scalar)v, flags);
+	qaws_surface_evaluate(&r[1], s, (qaws_scalar)(u + h), (qaws_scalar)v, flags);
+	qaws_surface_evaluate(&r[2], s, (qaws_scalar)u, (qaws_scalar)(v - h), flags);
+	qaws_surface_evaluate(&r[3], s, (qaws_scalar)u, (qaws_scalar)(v + h), flags);
+	for (k = 0; ok && k < 3; k++)
+	{
+		double d[4];
+		d[0] = ((double)(&r[1].duu.x)[k] - (double)(&r[0].duu.x)[k]) / (2 * h);
+		d[1] = ((double)(&r[3].duu.x)[k] - (double)(&r[2].duu.x)[k]) / (2 * h);
+		d[2] = ((double)(&r[3].duv.x)[k] - (double)(&r[2].duv.x)[k]) / (2 * h);
+		d[3] = ((double)(&r[3].dvv.x)[k] - (double)(&r[2].dvv.x)[k]) / (2 * h);
+		for (t = 0; t < 4; t++)
+			ok = ok && isfinite(lo[18 + 3 * t + k]) && d[t] >= lo[18 + 3 * t + k] - slack * (1 + fabs(d[t]))
+				&& d[t] <= hi[18 + 3 * t + k] + slack * (1 + fabs(d[t]));
+	}
+	return ok;
+}
+
+static void se_formulas(void)
+{
+	static qaws_scalar const wave[12] = { 0, 0, 1, 2, 2, -1, 3, 1, 4, 0, 5, 2 };
+	static qaws_scalar const low[12] = { 0, 0, 0, 1, 1, 0, 2, -1, 1, 3, 0, 0 };
+	static qaws_scalar const bend[9] = { 0, 0, 2, 1, 0.5f, 3, 3, 0, 2 };
+	char const* names[4] = { "a ball turned from an arc", "an extruded spline", "a ruled strip", "a bilinear patch" };
+	qaws_curve* c[4] = { NULL, NULL, NULL, NULL };
+	qaws_surface* s[4] = { NULL, NULL, NULL, NULL };
+	double lo[30], hi[30];
+	unsigned int k, z;
+	{
+		qaws_arc_segment g;
+		qaws_arc_desc d;
+		qaws_surface_revolution_desc r;
+		memset(&g, 0, sizeof g), memset(&d, 0, sizeof d), memset(&r, 0, sizeof r);
+		g.radius = 2, g.angle_start = (qaws_scalar)-1.5707963267948966, g.angle_end = (qaws_scalar)1.5707963267948966;
+		d.dimension = QAWS_DIMENSION_2D, d.segments = &g, d.segment_count = 1;
+		qaws_curve_create_arc(&c[0], &d);
+		r.profile = c[0], r.axis_origin.x = 1, r.axis_direction.x = 1, r.axis_direction.y = 2, r.axis_direction.z = 3;
+		qaws_surface_create_revolution(&s[0], &r);
+	}
+	{
+		qaws_surface_extrusion_desc e;
+		memset(&e, 0, sizeof e);
+		c[1] = se_curve(2, 3, wave, 6);
+		e.profile = c[1], e.direction.x = 1, e.direction.z = 2, e.length = 3;
+		qaws_surface_create_extrusion(&s[1], &e);
+	}
+	{
+		qaws_surface_ruled_desc r;
+		c[2] = se_curve(3, 3, low, 4), c[3] = se_curve(3, 1, bend, 3);
+		r.curve_a = c[2], r.curve_b = c[3];
+		qaws_surface_create_ruled(&s[2], &r);
+	}
+	{
+		qaws_surface_bilinear_desc b;
+		memset(&b, 0, sizeof b);
+		b.p10.x = 2, b.p01.y = 3, b.p11.x = 2.5f, b.p11.y = 3.5f, b.p11.z = 1.25f;
+		qaws_surface_create_bilinear(&s[3], &b);
+	}
+	for (k = 0; k < 4; k++)
+	{
+		static double const size[3] = { 0.5, 0.1, 0.01 };
+		double w[3] = { 0, 0, 0 };
+		char msg[200];
+		int ok = s[k] != NULL;
+		for (z = 0; ok && z < 3; z++)
+			ok = se_check(s[k], 0.37 - size[z] / 2, 0.37 + size[z] / 2, 0.61 - size[z] / 2, 0.61 + size[z] / 2, &w[z]);
+		ok = ok && se_check(s[k], 0, 1, 0, 1, &w[0]) && w[2] < w[1] && w[1] < w[0] && se_third(s[k], 0.31, 0.43);
+		sprintf(msg, "%s: every sample and third derivative inside; widest range %.3g whole, %.3g, %.3g over boxes of 0.1, 0.01", names[k], w[0], w[1], w[2]);
+		TEST_ASSERT(ok, msg);
+	}
+	TEST_ASSERT(qaws_surface_enclose(lo, hi, s[2], 0.4, 0.6, 0, 1, 3) == QAWS_STATUS_OK && lo[18] == -INFINITY && isfinite(lo[9])
+		&& qaws_surface_enclose(lo, hi, s[2], 0.5, 0.6, 0, 1, 3) == QAWS_STATUS_OK && isfinite(lo[18]), "third derivatives unbounded only over the bend");
+	for (k = 0; k < 4; k++)
+		qaws_surface_destroy(s[k]);
+	for (k = 0; k < 4; k++)
+		qaws_curve_destroy(c[k]);
+}
+
 int test_156_surface_enclose_main(void)
 {
 	qaws_surface* surfaces[3];
@@ -192,11 +297,12 @@ int test_156_surface_enclose_main(void)
 		printf("    %s\n", msg);
 		TEST_ASSERT(inside && bounded, msg);
 	}
+	se_formulas();
 	/* refusals */
 	{
 		double lo[18], hi[18];
 		qaws_surface* ex = NULL;
-		qaws_surface_extrusion_desc ed;
+		qaws_surface_pipe_desc ed;
 		qaws_curve* line = NULL;
 		qaws_vec3 pts[2];
 		pts[0].x = 0, pts[0].y = 0, pts[0].z = 0, pts[1].x = 1, pts[1].y = 0, pts[1].z = 0;
@@ -210,11 +316,10 @@ int test_156_surface_enclose_main(void)
 			qaws_curve_create_bezier(&line, &bd);
 		}
 		memset(&ed, 0, sizeof ed);
-		ed.profile = line;
-		ed.direction.z = 1;
-		ed.length = 1;
-		qaws_surface_create_extrusion(&ex, &ed);
-		TEST_ASSERT(!ex || qaws_surface_enclose(lo, hi, ex, 0, 0.5, 0, 0.5, 0) == QAWS_STATUS_UNSUPPORTED_OPERATION, "an extrusion unsupported");
+		ed.path = line;
+		ed.radius_x = 1;
+		qaws_surface_create_pipe(&ex, &ed);
+		TEST_ASSERT(ex && qaws_surface_enclose(lo, hi, ex, 0, 0.5, 0, 0.5, 0) == QAWS_STATUS_UNSUPPORTED_OPERATION, "a pipe unsupported");
 		qaws_surface_destroy(ex);
 		qaws_curve_destroy(line);
 	}

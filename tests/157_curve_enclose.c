@@ -183,23 +183,76 @@ int test_157_curve_enclose_main(void)
 	}
 	/* refusals */
 	{
-		double lo[9], hi[9];
+		double lo[12], hi[12];
 		qaws_curve* arc = NULL;
 		qaws_arc_segment seg;
 		qaws_arc_desc ad;
 		TEST_ASSERT(qaws_curve_enclose(lo, hi, curves[0], -0.1, 0.2, 0) == QAWS_STATUS_INVALID_ARGUMENT, "an interval past the range refused");
 		TEST_ASSERT(qaws_curve_enclose(lo, hi, curves[0], 0.3, 0.2, 0) == QAWS_STATUS_INVALID_ARGUMENT, "an empty interval refused");
-		TEST_ASSERT(qaws_curve_enclose(lo, hi, curves[0], 0, 1, 3) == QAWS_STATUS_INVALID_ARGUMENT, "an order past 2 refused");
+		TEST_ASSERT(qaws_curve_enclose(lo, hi, curves[0], 0, 1, 4) == QAWS_STATUS_INVALID_ARGUMENT, "an order past 3 refused");
 		memset(&seg, 0, sizeof seg);
-		seg.radius = 1, seg.angle_end = 1;
+		seg.center[0] = 1, seg.center[1] = -1, seg.radius = 2, seg.angle_start = 1, seg.angle_end = 8;
 		memset(&ad, 0, sizeof ad);
 		ad.dimension = QAWS_DIMENSION_2D, ad.segments = &seg, ad.segment_count = 1;
 		qaws_curve_create_arc(&arc, &ad);
+		TEST_ASSERT(arc != NULL, "an arc");
+		if (arc)
 		{
-			qaws_range const ar = arc ? qaws_curve_get_parameter_range(arc) : qaws_curve_get_parameter_range(curves[0]);
-			TEST_ASSERT(!arc || qaws_curve_enclose(lo, hi, arc, ar.min_value, ar.max_value, 0) == QAWS_STATUS_UNSUPPORTED_OPERATION, "an arc unsupported");
+			qaws_range const ar = qaws_curve_get_parameter_range(arc);
+			double const eps = sizeof(qaws_scalar) == sizeof(double) ? 1e-14 : 1e-6;
+			double worst = 0, wide = 0;
+			for (k = 0; k < 40; k++)
+			{
+				/* the arc of radius 2 from 1 to 8 radians about (1, -1), by length: its ranges hold the turning point and its
+				   first three derivatives, and are as wide as they must be */
+				double const a = 7.0 * k / 40, b = 7.0 * (k + 1) / 40, t = 2 * (a + 0.37 * (b - a)), w = 1 + t / 2;
+				double const v[8] = { 1 + 2 * cos(w), -1 + 2 * sin(w), -sin(w), cos(w), -cos(w) / 2, -sin(w) / 2, sin(w) / 4, -cos(w) / 4 };
+				unsigned int q;
+				if (qaws_curve_enclose(lo, hi, arc, fmin(2 * a, ar.max_value), fmin(2 * b, ar.max_value), 3) != QAWS_STATUS_OK)
+					worst = INFINITY;
+				for (q = 0; q < 8; q++)
+				{
+					worst = fmax(worst, fmax(lo[q] - v[q], v[q] - hi[q]));
+					wide = fmax(wide, hi[q] - lo[q]);
+				}
+			}
+			TEST_ASSERT(worst <= 20 * eps && wide < 0.36, "an arc's place and derivatives inside ranges no wider than its turn");
+			TEST_ASSERT(qaws_curve_enclose(lo, hi, arc, 0, ar.max_value, 0) == QAWS_STATUS_OK && fabs(lo[0] + 1) < 20 * eps && fabs(hi[0] - 3) < 20 * eps
+				&& fabs(lo[1] + 3) < 20 * eps && fabs(hi[1] - 1) < 20 * eps, "a whole turn's ranges are the circle's box");
+			TEST_ASSERT(qaws_curve_enclose(lo, hi, arc, 0.3, 0.3, 2) == QAWS_STATUS_OK && hi[0] - lo[0] < 1e-14, "a point's range is rounding wide");
 		}
 		qaws_curve_destroy(arc);
+	}
+	/* order 3: C''' against differences of C'', on every curve; unbounded over the circle's double knot */
+	for (k = 0; k < 5; k++)
+	{
+		double lo[12], hi[12];
+		qaws_range const r = qaws_curve_get_parameter_range(curves[k]);
+		unsigned int const dim = (unsigned int)qaws_curve_get_dimension(curves[k]);
+		double const w = (double)r.max_value - (double)r.min_value, a = (double)r.min_value + 0.27 * w, h = 0.01 * w;
+		double const slack = sizeof(qaws_scalar) == sizeof(double) ? 1e-6 : 0.02;
+		unsigned int q;
+		int ok = qaws_curve_enclose(lo, hi, curves[k], a, a + h, 3) == QAWS_STATUS_OK;
+		for (q = 0; ok && q < dim; q++)
+		{
+			double d2[2] = { 0, 0 };
+			unsigned int z;
+			for (z = 0; z < 2; z++)
+			{
+				double l1[9], h1[9];
+				ok = ok && qaws_curve_enclose(l1, h1, curves[k], a + h * z, a + h * z, 2) == QAWS_STATUS_OK;
+				d2[z] = 0.5 * l1[2 * dim + q] + 0.5 * h1[2 * dim + q];
+			}
+			/* (the mean of C''' over the interval) */
+			d2[0] = (d2[1] - d2[0]) / h;
+			ok = ok && isfinite(lo[3 * dim + q]) && d2[0] >= lo[3 * dim + q] - slack * (1 + fabs(d2[0])) && d2[0] <= hi[3 * dim + q] + slack * (1 + fabs(d2[0]));
+		}
+		TEST_ASSERT(ok, "the third derivative inside its range");
+	}
+	{
+		double lo[12], hi[12];
+		TEST_ASSERT(qaws_curve_enclose(lo, hi, curves[0], 0.2, 0.3, 3) == QAWS_STATUS_OK && lo[6] == -INFINITY && isfinite(lo[4])
+			&& qaws_curve_enclose(lo, hi, curves[0], 0.25, 0.3, 3) == QAWS_STATUS_OK && isfinite(lo[6]), "unbounded only over a double knot");
 	}
 	for (k = 0; k < 5; k++)
 		qaws_curve_destroy(curves[k]);
