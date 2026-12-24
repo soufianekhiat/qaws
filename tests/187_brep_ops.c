@@ -17,12 +17,21 @@
  *   - a solid cut by an open sheet;
  *   - faces merged: boxes joined, a solid cut in two and put together again
  *     back to the faces, edges and vertices it had;
+ *   - edges rounded: boxes, a step, an L, a boss, a hole and a tube's rims,
+ *     whose volumes are known, one edge at a time and round corners, inner
+ *     and outer, overlapping rounds, a ball too large refused;
+ *   - faces trimmed again by their edges: a box of planes larger than it, and
+ *     shells stripped of their trims, back to what they were; an edge off its
+ *     face refused; an atlas of trimmed faces;
  *   - refusals.
  */
 
 #include "test_common.h"
 #include "qaws_arc.h"
 #include "qaws_brep_ops.h"
+#include "qaws_shell_region.h"
+#include "internal/qaws_internal_brep.h"
+#include "internal/qaws_internal_surface.h"
 #include <math.h>
 #include <string.h>
 
@@ -581,6 +590,211 @@ static void test_aligned(void)
 	}
 }
 
+/* the edges between two faces with both ends in the box from p to q */
+static unsigned int bt_pick(unsigned int* out, qaws_brep_shell const* s, double const* p, double const* q)
+{
+	unsigned int i, k, n = 0;
+	for (i = 0; i < qaws_brep_get_edge_count(s); i++)
+	{
+		unsigned int v[2], f[2];
+		int in = 1;
+		qaws_brep_get_edge_vertices(&v[0], &v[1], s, i);
+		qaws_brep_get_edge_faces(&f[0], &f[1], s, i);
+		for (k = 0; k < 2; k++)
+		{
+			qaws_vec3 x;
+			double const e = 1e-4;
+			qaws_brep_get_vertex_position(&x, s, v[k]);
+			in = in && x.x > p[0] - e && x.x < q[0] + e && x.y > p[1] - e && x.y < q[1] + e && x.z > p[2] - e && x.z < q[2] + e;
+		}
+		if (in && f[0] != f[1])
+			out[n++] = i;
+	}
+	return n;
+}
+
+/* the shell with its trims dropped: whole surfaces, and its edges in space */
+static qaws_brep_shell* bt_stripped(qaws_brep_shell const* s)
+{
+	qaws_brep_shell* o = NULL;
+	unsigned int i, k, n, id;
+	TEST_ASSERT_STATUS(qaws_brep_create(&o));
+	for (i = 0; i < qaws_brep_get_vertex_count(s); i++)
+	{
+		qaws_vec3 x;
+		qaws_brep_get_vertex_position(&x, s, i);
+		qaws_brep_add_vertex(&id, o, x);
+	}
+	for (i = 0; i < qaws_brep_get_edge_count(s); i++)
+	{
+		qaws_brep_edge_desc d;
+		qaws_brep_get_edge_vertices(&d.v_start, &d.v_end, s, i);
+		d.curve_3d = qaws_internal_brep_edge_curve(s, i);
+		qaws_brep_add_edge(&id, o, &d);
+	}
+	for (i = 0; i < qaws_brep_get_face_count(s); i++)
+	{
+		unsigned int e[64];
+		int turn[64];
+		qaws_brep_face_desc d;
+		qaws_surface const* base;
+		qaws_brep_get_face_surface(&d.surface, s, i);
+		base = qaws_internal_trim_base(d.surface);
+		d.surface = base ? base : d.surface;
+		d.is_reversed = qaws_internal_brep_face_reversed(s, i);
+		qaws_brep_get_face_edges(e, &n, s, 64, i);
+		for (k = 0; k < n; k++)
+		{
+			unsigned int f[2], j;
+			qaws_brep_get_edge_faces(&f[0], &f[1], s, e[k]);
+			turn[k] = f[0] == i ? 1 : -1;
+			for (j = 0; j < k; j++)
+				turn[k] = e[j] == e[k] ? -turn[j] : turn[k];
+		}
+		TEST_ASSERT_STATUS(qaws_brep_add_face(&id, o, e, turn, n, &d));
+	}
+	return o;
+}
+
+/* its trims made again from its edges alone: the same shell */
+static void bt_rebuilt(char const* name, qaws_brep_shell const* s)
+{
+	qaws_brep_shell *bare = bt_stripped(s), *o = NULL;
+	qaws_status const st = qaws_brep_rebuild_trims(&o, NULL, bare, NULL);
+	double const off = o ? bt_volume(o) - bt_volume(s) : HUGE_VAL;
+	printf("  %s, trims rebuilt: status %d, %u of %u faces, %u of %u edges, volume %.3g off\n", name, (int)st, o ? qaws_brep_get_face_count(o) : 0,
+		qaws_brep_get_face_count(s), o ? qaws_brep_get_edge_count(o) : 0, qaws_brep_get_edge_count(s), off);
+	TEST_ASSERT(o && bt_is_closed(o) && qaws_brep_get_face_count(o) == qaws_brep_get_face_count(s)
+		&& (QAWS_SCALAR_IS_FLOAT || qaws_brep_get_edge_count(o) == qaws_brep_get_edge_count(s)) && fabs(off) <= BT(1e-7, 1e-3), "trims rebuilt");
+	qaws_brep_destroy(o);
+	qaws_brep_destroy(bare);
+}
+
+static qaws_brep_shell* bt_round(char const* name, qaws_brep_shell const* s, double const* p, double const* q, double radius, unsigned int faces, double volume)
+{
+	unsigned int e[64];
+	unsigned int const n = bt_pick(e, s, p, q);
+	qaws_brep_shell* o = NULL;
+	qaws_status const st = qaws_brep_fillet(&o, NULL, s, e, n, (qaws_scalar)radius, NULL);
+	double const off = o ? bt_volume(o) - volume : HUGE_VAL;
+	printf("  %s: %u edges, status %d, %u faces, volume %.3g off\n", name, n, (int)st, o ? qaws_brep_get_face_count(o) : 0, off);
+	TEST_ASSERT(o && bt_is_closed(o) && qaws_brep_get_face_count(o) == faces && fabs(off) <= BT(1e-7, 1e-4), "edges rounded");
+	return o;
+}
+
+static void test_fillet(void)
+{
+	bt_frame const id = bt_turn(0, 0, 0, 0, 0);
+	double const r = 0.1, a = (1 - BT_PI / 4) * r * r;                 /* what a round takes off a right angle's section */
+	double const g = r * r * r * (5.0 / 3 - BT_PI / 2);                /* what two rounds share at a corner */
+	double const out = (r * r * (0.3 - r / 2) - BT_PI / 4 * r * r * (0.3 - r + 4 * r / (3 * BT_PI))) / a;    /* that section's middle from the */
+	double const in = (r * r * (0.3 + r / 2) - BT_PI / 4 * r * r * (0.3 + r - 4 * r / (3 * BT_PI))) / a;     /* axis of a tube of radius 0.3 */
+	double const c = 1 - 2 * r;
+	double const top[2][3] = { { 0, 0, 1 }, { 1, 1, 1 } }, all[2][3] = { { 0, 0, 0 }, { 1, 1, 1 } }, foot[2][3] = { { 0.1, 0.1, 1 }, { 0.9, 0.9, 1 } },
+		rim[2][3] = { { 0.1, 0.1, 1.5 }, { 0.9, 0.9, 1.5 } }, bend[2][3] = { { 0.5, 0, 0.5 }, { 0.5, 1, 0.5 } };
+	qaws_brep_shell *b = bt_box(id, 1, 1, 1), *s, *o;
+	unsigned int e[64], n;
+	o = bt_round("a box's top", b, top[0], top[1], r, 10, 1 - 4 * a + 4 * g);
+	bt_rebuilt("a box's rounded top", o);
+	qaws_brep_destroy(o);
+	o = bt_round("a box's top, rounds overlapping", b, top[0], top[1], 0.6, 9, 0.7737496179);
+	qaws_brep_destroy(o);
+	o = bt_round("all of a box", b, all[0], all[1], r, 26, c * c * c + 6 * c * c * r + 3 * BT_PI * r * r * c + 4 * BT_PI / 3 * r * r * r);
+	bt_rebuilt("a rounded box", o);
+	qaws_brep_destroy(o);
+	n = bt_pick(e, b, top[0], top[1]);
+	TEST_ASSERT(qaws_brep_fillet(&o, NULL, b, e, n, (qaws_scalar)1.1, NULL) == QAWS_STATUS_OUT_OF_RANGE && !o, "a ball too large");
+	TEST_ASSERT(qaws_brep_fillet(&o, NULL, b, e, n, 0, NULL) == QAWS_STATUS_INVALID_ARGUMENT && !o, "no radius");
+	s = bt_box(bt_turn(0.5, -1, 0.5, 0, 0), 2, 3, 2);
+	s = bt_bool(bt_box(id, 1, 1, 1), s, QAWS_BREP_DIFFERENCE);
+	o = bt_round("an L's inner edge", s, bend[0], bend[1], r, 9, 0.75 + a);
+	bt_rebuilt("an L", o);
+	qaws_brep_destroy(o);
+	qaws_brep_destroy(s);
+#if !QAWS_SCALAR_IS_FLOAT
+	s = bt_bool(bt_box(id, 1, 1, 1), bt_box(bt_turn(0.25, 0.25, 0.5, 0, 0), 0.5, 0.5, 1), QAWS_BREP_UNION);
+	o = bt_round("a step's foot", s, foot[0], foot[1], r, 15, 1.125 + 2 * a + 4 * g);
+	qaws_brep_destroy(o);
+	qaws_brep_destroy(s);
+#endif
+	s = bt_bool(bt_box(id, 1, 1, 1), bt_tube(bt_turn(0.5, 0.5, 0.5, 0, 0), 0.3, 1), QAWS_BREP_UNION);
+	o = bt_round("a boss's foot", s, foot[0], foot[1], r, 9, 1 + BT_PI * 0.045 + 2 * BT_PI * in * a);
+	bt_rebuilt("a boss", o);
+	qaws_brep_destroy(o);
+	o = bt_round("a boss's rim", s, rim[0], rim[1], r, 9, 1 + BT_PI * 0.045 - 2 * BT_PI * out * a);
+	qaws_brep_destroy(o);
+	qaws_brep_destroy(s);
+	s = bt_bool(bt_box(id, 1, 1, 1), bt_tube(bt_turn(0.5, 0.5, -1, 0, 0), 0.3, 3), QAWS_BREP_DIFFERENCE);
+	o = bt_round("a hole's rim", s, foot[0], foot[1], r, 8, 1 - BT_PI * 0.09 - 2 * BT_PI * in * a);
+	bt_rebuilt("a hole", o);
+	qaws_brep_destroy(o);
+	qaws_brep_destroy(s);
+	qaws_brep_destroy(b);
+	bt_done();
+}
+
+static void test_rebuild(void)
+{
+	static double const at[8][3] = { { 0, 0, 0 }, { 1, 0, 0 }, { 1, 1, 0 }, { 0, 1, 0 }, { 0, 0, 1 }, { 1, 0, 1 }, { 1, 1, 1 }, { 0, 1, 1 } };
+	static unsigned int const ends[12][2] = { { 0, 1 }, { 1, 2 }, { 2, 3 }, { 3, 0 }, { 4, 5 }, { 5, 6 }, { 6, 7 }, { 7, 4 }, { 0, 4 }, { 1, 5 }, { 2, 6 }, { 3, 7 } };
+	static unsigned int const face[6][4] = { { 3, 2, 1, 0 }, { 4, 5, 6, 7 }, { 0, 9, 4, 8 }, { 1, 10, 5, 9 }, { 2, 11, 6, 10 }, { 3, 8, 7, 11 } };
+	static int const turn[6][4] = { { -1, -1, -1, -1 }, { 1, 1, 1, 1 }, { 1, 1, -1, -1 }, { 1, 1, -1, -1 }, { 1, 1, -1, -1 }, { 1, 1, -1, -1 } };
+	static double const quad[6][3][3] = { { { -1, -1, 0 }, { -1, 2, 0 }, { 2, -1, 0 } }, { { -1, -1, 1 }, { 2, -1, 1 }, { -1, 2, 1 } },
+		{ { -1, 0, -1 }, { 2, 0, -1 }, { -1, 0, 2 } }, { { 1, -1, -1 }, { 1, 2, -1 }, { 1, -1, 2 } }, { { -1, 1, -1 }, { -1, 1, 2 }, { 2, 1, -1 } },
+		{ { 0, -1, -1 }, { 0, -1, 2 }, { 0, 2, -1 } } };
+	bt_frame const id = bt_turn(0, 0, 0, 0, 0);
+	unsigned int i, id_out, bad;
+	/* a box of its corners, straight edges and planes three times as wide; then with a corner off its planes */
+	for (bad = 0; bad < 2; bad++)
+	{
+		qaws_brep_shell *s = NULL, *o = NULL;
+		TEST_ASSERT_STATUS(qaws_brep_create(&s));
+		for (i = 0; i < 8; i++)
+			qaws_brep_add_vertex(&id_out, s, bt_v(&id, at[i][0] - (bad && i == 6 ? 0.01 : 0), at[i][1], at[i][2]));
+		for (i = 0; i < 12; i++)
+		{
+			qaws_brep_edge_desc d;
+			d.v_start = ends[i][0], d.v_end = ends[i][1], d.curve_3d = NULL;
+			qaws_brep_add_edge(&id_out, s, &d);
+		}
+		for (i = 0; i < 6; i++)
+		{
+			qaws_brep_face_desc d;
+			d.surface = bt_quad(&id, quad[i][0], quad[i][1], quad[i][2]), d.is_reversed = 0;
+			TEST_ASSERT_STATUS(qaws_brep_add_face(&id_out, s, face[i], turn[i], 4, &d));
+		}
+		if (bad)
+			TEST_ASSERT(qaws_brep_rebuild_trims(&o, NULL, s, NULL) == QAWS_STATUS_INVALID_ARGUMENT && !o, "an edge off its face");
+		else
+		{
+			TEST_ASSERT_STATUS(qaws_brep_rebuild_trims(&o, NULL, s, NULL));
+			bt_shell("a box of wide planes", o, 6, 12, 8, 1);
+		}
+		qaws_brep_destroy(s);
+		bt_done();
+	}
+	{
+		/* two boxes made one: an atlas of its trimmed faces shares every edge of it */
+		qaws_brep_shell* s = bt_bool(bt_box(id, 1, 1, 1), bt_box(bt_turn(0.5, 0, 0.5, 0, 0), 0.5, 1, 1), QAWS_BREP_UNION);
+		qaws_shell_atlas* a = NULL;
+		TEST_ASSERT_STATUS(qaws_shell_atlas_create_from_brep(&a, s, 0));
+		TEST_ASSERT(a && qaws_shell_atlas_get_face_count(a) == qaws_brep_get_face_count(s)
+			&& qaws_shell_atlas_get_edge_count(a) == qaws_brep_get_edge_count(s), "an atlas of trimmed faces shares the shell's edges");
+		qaws_shell_atlas_destroy(a);
+		qaws_brep_destroy(s);
+		bt_done();
+	}
+	{
+		/* a cube cut by a ball and bored: faces on balls and tubes, with holes */
+		bt_frame const c = bt_turn(-1, -1, -1, 0, 0), t = bt_turn(0, 0, -2, 0.5, 0);
+		qaws_brep_shell* s = bt_bool(bt_box(c, 2, 2, 2), bt_ball(bt_turn(0, 0, 0, 0.3, 0.2), 1.32), QAWS_BREP_INTERSECTION);
+		s = bt_bool(s, bt_tube(t, 0.55, 4), QAWS_BREP_DIFFERENCE);
+		bt_rebuilt("a bored ball and cube", s);
+		qaws_brep_destroy(s);
+		bt_done();
+	}
+}
+
 int test_187_brep_ops_main(void)
 {
 	g_pass = 0;
@@ -594,6 +808,8 @@ int test_187_brep_ops_main(void)
 	test_bored();
 	test_aligned();
 	test_merge();
+	test_fillet();
+	test_rebuild();
 	printf("  Results: %d passed, %d failed\n", g_pass, g_fail);
 	return g_fail;
 }

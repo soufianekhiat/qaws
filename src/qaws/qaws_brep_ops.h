@@ -22,7 +22,7 @@
 
 /*
  * Operations on B-rep shells: sewing, Booleans, cutting by a sheet, merging
- * faces.
+ * faces, trimming faces by their edges, rounding edges.
  *
  * All of them go through one arrangement of the faces. The faces' sides are
  * matched in space (the shells' own edge lists are not read, so shells built
@@ -92,5 +92,28 @@ qaws_status qaws_brep_boolean(qaws_brep_shell** out_shell, qaws_brep_ops_report*
    nothing else meets become one too. Faces meeting where a surface closes on itself stay apart. */
 qaws_status qaws_brep_merge_faces(qaws_brep_shell** out_shell, qaws_brep_ops_report* out_report, qaws_brep_shell const* shell,
 	qaws_brep_ops_desc const* desc);
+
+/* The shell with its faces trimmed by its edges: for a shell put together from whole surfaces and edges with curves in space
+   (an edge without one runs straight). Each edge is laid on its faces' surfaces as (u, v) curves; a face is what its edges
+   go round, on their left seen from outside where listed with orientation +1. Trims the faces have are not read. A face
+   lying across where its surface closes on itself comes out as the parts on either side.
+   INVALID_ARGUMENT for an edge farther than the tolerance from a face it is listed on, or running through a pole of it (it
+   may end there). INVALID_TOPOLOGY when a face's edges do not go round one side of it. */
+qaws_status qaws_brep_rebuild_trims(qaws_brep_shell** out_shell, qaws_brep_ops_report* out_report, qaws_brep_shell const* shell,
+	qaws_brep_ops_desc const* desc);
+
+/* The closed shell with edges rounded by a ball of the radius rolling along them, touching both faces: material taken
+   away along convex edges, added along concave ones. Edges running straight on from one asked for (their faces too, without
+   an angle) are rounded with it. Two rounded edges meeting at a corner meet in a crease; where a corner's three edges are
+   all rounded, all convex or all concave, the ball's own surface closes it. Rounds overlapping one another cross in a
+   ridge. Where material was added, or a round cut off at its end, faces going on from one another are made one as by
+   qaws_brep_merge_faces.
+   OUT_OF_RANGE when the ball does not fit: it touches a face outside its sides, or finds no place. INVALID_ARGUMENT for an
+   edge without two faces meeting at an angle. UNSUPPORTED_OPERATION for an end the ball cannot stop at (a face there
+   nearly along the edge, or none), and where a convex and a concave edge asked for meet: round them in two calls.
+   shortcut: in single precision rounds touching several faces at one point can be refused (INVALID_TOPOLOGY), use double
+   precision there. */
+qaws_status qaws_brep_fillet(qaws_brep_shell** out_shell, qaws_brep_ops_report* out_report, qaws_brep_shell const* shell,
+	qaws_brep_edge_id const* edges, unsigned int count, qaws_scalar radius, qaws_brep_ops_desc const* desc);
 
 #endif

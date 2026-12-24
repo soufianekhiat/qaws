@@ -214,6 +214,9 @@ a new order, and the binary interface changes. Release notes:
 
 - B-rep shells (`qaws_brep.h`): faces bounded by oriented edges between
   vertices, surface area, volume, Euler characteristic.
+- Operations on them (`qaws_brep_ops.h`): sewing, Booleans, cutting by a
+  sheet, merging faces, trimming faces by their edges, rounding edges by a
+  rolling ball.
 - Motions over t in [0, 1] (`qaws_motion.h`): rigid from two poses, along a 3D
   curve (with rotation-minimizing frames), per vertex, or per vertex read from
   host memory at each evaluation.

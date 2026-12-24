@@ -27,6 +27,7 @@
 #include "qaws_curve.h"
 #include "qaws_eval.h"
 #include "qaws_hermite.h"
+#include "qaws_inspect.h"
 #include "qaws_operations.h"
 #include "qaws_path.h"
 #include "qaws_shatter.h"
@@ -34,6 +35,7 @@
 #include "qaws_surface_batch.h"
 #include "qaws_surface_batch_intersect.h"
 #include "qaws_surface_bilinear.h"
+#include "qaws_surface_nurbs.h"
 #include "qaws_surface_trim.h"
 #include <math.h>
 #include <stdlib.h>
@@ -72,6 +74,7 @@ typedef struct bo_path
 {
 	unsigned int face[2], nf;
 	qaws_curve const* c[2];            /* its (u, v) on each face, the same parameter */
+	qaws_curve const* guide;           /* a shell's edge as it is given, in space and on no face (nf 0) */
 	double t0, t1;
 	int side;                          /* a side of face[0] */
 	int sense;                         /* side: 1 when the face is on its left along t */
@@ -149,6 +152,8 @@ typedef struct bo
 	double gap;
 	unsigned int ncut, nover;
 	double pin[2];                     /* a loop's first point, while its area is summed */
+	qaws_surface const* const* skip;   /* pairs of bases known to touch without crossing */
+	unsigned int nskip;
 } bo;
 
 /* room for one more in a growing list */
@@ -278,6 +283,16 @@ static void bo_point(bo const* B, bo_path const* P, unsigned int slot, double t,
 {
 	double uv[2], d[2], a[3], b[3];
 	unsigned int k;
+	if (P->guide)
+	{
+		qaws_eval_result_3d r;
+		memset(&r, 0, sizeof r);
+		qaws_curve_evaluate_3d(&r, P->guide, (qaws_scalar)t, QAWS_EVAL_FLAG_POSITION | QAWS_EVAL_FLAG_D1);
+		bo_v3(x, r.position);
+		if (dx)
+			bo_v3(dx, r.d1);
+		return;
+	}
 	bo_uv(P->c[slot], t, uv, d);
 	bo_at(&B->f[P->face[slot]], uv[0], uv[1], x, a, b);
 	if (dx)
@@ -570,8 +585,8 @@ static void bo_scale(bo* B)
 /* the path's samples: every span of its first curve in even steps, the spans' ends among them */
 static qaws_status bo_sample(bo* B, bo_path* P)
 {
-	qaws_curve const* c = P->c[0];
-	unsigned int const spans = qaws_internal_curve_spans(NULL, c), least = c->degree == 1 && B->f[P->face[0]].flat ? 1u : 2u;
+	qaws_curve const* c = P->guide ? P->guide : P->c[0];
+	unsigned int const spans = qaws_internal_curve_spans(NULL, c), least = c->degree == 1 && (P->guide || B->f[P->face[0]].flat) ? 1u : 2u;
 	unsigned int per = 64 / (spans ? spans : 1), i, k;
 	double* m;
 	per = per < least ? least : per;
@@ -593,7 +608,10 @@ static qaws_status bo_sample(bo* B, bo_path* P)
 	{
 		for (k = 0; k < P->nf; k++)
 			bo_uv(P->c[k], P->t[i], P->uv[k] + 2 * (size_t)i, NULL);
-		bo_at(&B->f[P->face[0]], P->uv[0][2 * (size_t)i], P->uv[0][2 * (size_t)i + 1], P->x + 3 * (size_t)i, NULL, NULL);
+		if (P->guide)
+			bo_point(B, P, 0, P->t[i], P->x + 3 * (size_t)i, NULL);
+		else
+			bo_at(&B->f[P->face[0]], P->uv[0][2 * (size_t)i], P->uv[0][2 * (size_t)i + 1], P->x + 3 * (size_t)i, NULL, NULL);
 		for (k = 0; k < 3; k++)
 			P->lo[k] = fmin(P->lo[k], P->x[3 * (size_t)i + k]), P->hi[k] = fmax(P->hi[k], P->x[3 * (size_t)i + k]);
 	}
@@ -622,6 +640,8 @@ static qaws_status bo_add_path(bo* B, unsigned int nf, unsigned int f0, qaws_cur
 	P->nf = nf;
 	P->face[0] = f0, P->face[1] = f1;
 	P->c[0] = c0, P->c[1] = c1;
+	if (!nf)
+		P->guide = c0;
 	P->t0 = (double)c0->parameter_range.min_value, P->t1 = (double)c0->parameter_range.max_value;
 	P->side = side, P->sense = sense;
 	st = bo_sample(B, P);
@@ -846,13 +866,16 @@ static qaws_status bo_hermite(bo* B, qaws_curve** out, bo_face const* f, bo_stat
 }
 
 /* the run s[0 .. n) of points on both faces fitted by a curve on each: even steps along it, more until the two agree
-   between them to the fit */
+   between them to the fit. Once close they are halved at the fitted curves' own middles: the run's chords would leave a
+   bend in the parameter at each of its points */
 static qaws_status bo_fit_seam(bo* B, qaws_curve** ca, qaws_curve** cb, unsigned int a, unsigned int b, bo_station const* s, unsigned int n, int closed)
 {
 	bo_face const *fa = &B->f[a], *fb = &B->f[b];
 	double* len = (double*)qaws_internal_malloc(qaws_internal_mul2(sizeof(double), n));
-	bo_station* w = (bo_station*)qaws_internal_malloc(sizeof(bo_station) * (BO_FIT_MAX + 1));
+	bo_station* w = (bo_station*)qaws_internal_malloc(sizeof(bo_station) * 2 * (BO_FIT_MAX + 1));
+	bo_station* mid = w + BO_FIT_MAX + 1;
 	unsigned int i, j, k, m;
+	int near = 0;
 	double const meet = (QAWS_SCALAR_IS_FLOAT ? 2e-6 : 1e-12) * B->ext;
 	qaws_status st = QAWS_STATUS_OK;
 	if (!len || !w)
@@ -867,7 +890,13 @@ static qaws_status bo_fit_seam(bo* B, qaws_curve** ca, qaws_curve** cb, unsigned
 	for (;; m *= 2)
 	{
 		double worst = 0;
-		for (i = 0, j = 0; i <= m; i++)
+		for (i = m + 1; i-- > 0 && near;)
+		{
+			w[i] = i % 2 ? mid[i / 2] : w[i / 2];
+			if (i % 2)
+				bo_meet(fa, fb, w[i].q, -1, w[i].x, meet);
+		}
+		for (i = 0, j = 0; i <= m && !near; i++)
 		{
 			double const at = len[n - 1] * i / m;
 			double t;
@@ -909,11 +938,14 @@ static qaws_status bo_fit_seam(bo* B, qaws_curve** ca, qaws_curve** cb, unsigned
 				q[k][0] = 0.5 * (w[i].q[2 * k] + w[i + 1].q[2 * k]) + 0.125 * (d0[0] - d1[0]);
 				q[k][1] = 0.5 * (w[i].q[2 * k + 1] + w[i + 1].q[2 * k + 1]) + 0.125 * (d0[1] - d1[1]);
 				bo_at(f, q[k][0], q[k][1], x[k], NULL, NULL);
+				mid[i].q[2 * k] = q[k][0], mid[i].q[2 * k + 1] = q[k][1];
 			}
+			memcpy(mid[i].x, x[0], sizeof x[0]);
 			worst = fmax(worst, bo_dist(x[0], x[1]));
 		}
 		if (worst <= B->fit || 2 * m > BO_FIT_MAX)
 			break;
+		near = worst <= 1e-5 * B->ext;
 	}
 	st = bo_hermite(B, ca, fa, w, m, 0);
 	if (st == QAWS_STATUS_OK)
@@ -1117,10 +1149,31 @@ static qaws_status bo_follow(bo const* B, bo_face const* fa, bo_face const* fb, 
 		{
 			bo_face const* f = held < 2 ? fa : fb;
 			bo_station e = to;
+			double const c = to.q[held] < f->lo[held % 2] ? f->lo[held % 2] : f->hi[held % 2];
+			int near;
 			for (k = 0; k < 4; k++)
 				e.q[k] = at->q[k] + best * (to.q[k] - at->q[k]);
-			e.q[held] = to.q[held] < f->lo[held % 2] ? f->lo[held % 2] : f->hi[held % 2];
-			if (best > 1e-9 && bo_meet(fa, fb, e.q, held, e.x, meet))
+			e.q[held] = c;
+			near = best > 1e-9 && bo_meet(fa, fb, e.q, held, e.x, meet);
+			for (k = 0; k < 4; k++)
+				near = near && fabs(e.q[k] - at->q[k]) <= 1.5 * fabs(to.q[k] - at->q[k]) + 1e-6 * ((k < 2 ? fa : fb)->hi[k % 2] - (k < 2 ? fa : fb)->lo[k % 2]);
+			/* (where the border itself touches the other face that place is told badly: there by the step's length) */
+			if (!near && best > 1e-9)
+			{
+				double a = 0, b = h;
+				near = 1;
+				for (k = 0; k < 60 && near && b - a > 1e-15 * h; k++)
+				{
+					double const g = 0.5 * (a + b);
+					near = bo_step(B, fa, fb, at->q, t, g, &e);
+					if ((e.q[held] - c) * (to.q[held] - c) > 0)
+						b = g;
+					else
+						a = g;
+				}
+				e.q[held] = c;
+			}
+			if (near)
 				(*w)[(*n)++] = e;
 			return QAWS_STATUS_OK;
 		}
@@ -1262,6 +1315,51 @@ static qaws_status bo_emit_curve(bo* B, unsigned int a, unsigned int b, bo_stati
 	return st;
 }
 
+static double bo_near(bo const* B, bo_path const* P, double ta, double tb, double const* x, double* t);
+
+/* where two faces touch at the end of their crossing its place is told by the square root of the rounding: the crossing of
+   a side of one with a side of the other close by is meant */
+static void bo_end_at_corner(bo const* B, unsigned int a, unsigned int b, bo_station* s)
+{
+	bo_face const *fa = &B->f[a], *fb = &B->f[b];
+	bo_station to = *s;
+	double best = 30 * B->tol, t[3];
+	unsigned int i, j, k, c;
+	if (bo_heading(fa, fb, s->q, t) > 0.05)
+		return;
+	for (i = fa->ps; i < fa->ps + fa->npth; i++)
+		for (j = fb->ps; j < fb->ps + fb->npth; j++)
+		{
+			bo_path const *P = &B->p[i], *Q = &B->p[j];
+			double x[3], y[3], ta = 0, tb = 0, d = HUGE_VAL;
+			if (P->point || Q->point || bo_near(B, P, P->t0, P->t1, s->x, &ta) >= best
+				|| bo_near(B, Q, Q->t0, Q->t1, s->x, &tb) >= best)
+				continue;
+			memcpy(x, s->x, sizeof x);
+			for (k = 0; k < 20 && d > 1e-3 * B->tol; k++)
+			{
+				bo_near(B, P, P->t0, P->t1, x, &ta);
+				bo_point(B, P, 0, ta, x, NULL);
+				d = bo_near(B, Q, Q->t0, Q->t1, x, &tb);
+				bo_point(B, Q, 0, tb, y, NULL);
+				if (d > 1e-3 * B->tol)
+					memcpy(x, y, sizeof x);
+			}
+			if (d > B->tol || bo_dist(x, s->x) >= best)
+				continue;
+			best = bo_dist(x, s->x);
+			memcpy(to.x, x, sizeof x);
+			bo_uv(P->c[0], ta, to.q, NULL), bo_uv(Q->c[0], tb, to.q + 2, NULL);
+		}
+	for (c = 0; c < 4; c++)
+	{
+		double const p = (c < 2 ? fa : fb)->per[c % 2];
+		if (p > 0)
+			to.q[c] += p * floor((s->q[c] - to.q[c]) / p + 0.5);
+	}
+	*s = to;
+}
+
 /* the crossing curves of two bases through the seeds s[0 .. n): each followed both ways from a seed, the seeds on it
    done with */
 static qaws_status bo_trace(bo* B, unsigned int a, unsigned int b, bo_station* s, unsigned int n)
@@ -1334,17 +1432,23 @@ static qaws_status bo_trace(bo* B, unsigned int a, unsigned int b, bo_station* s
 		for (k = 0; k + 1 < total; k++)
 		{
 			double const *p = all[k].x, *q = all[k + 1].x, h = bo_dist(p, q);
-			double d[3], t0[3], t1[3];
+			double d[3], t0[3], t1[3], s0, s1;
 			unsigned int c, it;
 			for (c = 0; c < 3; c++)
 				d[c] = q[c] - p[c];
-			bo_heading(fa, fb, all[k].q, t0), bo_heading(fa, fb, all[k + 1].q, t1);
+			s0 = bo_heading(fa, fb, all[k].q, t0), s1 = bo_heading(fa, fb, all[k + 1].q, t1);
 			for (c = 0; c < 3; c++)
 				t0[c] *= h, t1[c] *= h;
 			if (bo_dot(t0, d) < 0)
 				t0[0] = -t0[0], t0[1] = -t0[1], t0[2] = -t0[2];
 			if (bo_dot(t1, d) < 0)
 				t1[0] = -t1[0], t1[1] = -t1[1], t1[2] = -t1[2];
+			/* (where the two touch neither tells a direction: the one a parabola from the other end has) */
+			for (c = 0; c < 3; c++)
+				if (s0 < 1e-3 && s1 >= 1e-3)
+					t0[c] = 2 * d[c] - t1[c];
+				else if (s1 < 1e-3 && s0 >= 1e-3)
+					t1[c] = 2 * d[c] - t0[c];
 			for (j = i + 1; j < n; j++)
 			{
 				double y[3], z[3], t;
@@ -1364,6 +1468,8 @@ static qaws_status bo_trace(bo* B, unsigned int a, unsigned int b, bo_station* s
 				done[j] = bo_dist(y, s[j].x) <= 2e-3 * h + 10 * B->tol;
 			}
 		}
+		if (!closed)
+			bo_end_at_corner(B, a, b, &all[0]), bo_end_at_corner(B, a, b, &all[total - 1]);
 		st = bo_emit_curve(B, a, b, all, total, closed);
 	}
 	qaws_internal_free(done);
@@ -1547,7 +1653,13 @@ static qaws_status bo_seams(bo* B)
 	}
 	for (i = 0; i < n0; i++)
 		for (j = 0; j < n1; j++)
-			same[(size_t)i * n1 + j] = (unsigned char)bo_coincide(B, &B->f[first[i]], &B->f[first[n0 + j]]);
+		{
+			unsigned char* o = &same[(size_t)i * n1 + j];
+			for (k = 0; k + 1 < B->nskip; k += 2)
+				*o |= (B->skip[k] == s[i] && B->skip[k + 1] == s[n0 + j]) || (B->skip[k] == s[n0 + j] && B->skip[k + 1] == s[i]);
+			if (!*o)
+				*o = (unsigned char)bo_coincide(B, &B->f[first[i]], &B->f[first[n0 + j]]);
+		}
 	memset(&d, 0, sizeof d);
 	d.kinds = QAWS_SEAM_A_B;
 	d.resolution = B->desc.resolution;
@@ -1604,8 +1716,8 @@ static qaws_status bo_seams(bo* B)
 		unsigned int const a = B->p[i].face[0], z = B->f[a].solid;
 		for (j = 0; j < B->nbase[1 - z] && !B->p[i].point && st == QAWS_STATUS_OK; j++)
 		{
-			unsigned int const y = first[j + (z ? 0 : n0)];
-			if (bo_boxes(B->p[i].lo, B->p[i].hi, B->f[y].blo, B->f[y].bhi, B->p[i].sag + B->tol))
+			unsigned int const y = first[j + (z ? 0 : n0)], own = B->f[a].base_id;
+			if (!same[z ? (size_t)j * n1 + own : (size_t)own * n1 + j] && bo_boxes(B->p[i].lo, B->p[i].hi, B->f[y].blo, B->f[y].bhi, B->p[i].sag + B->tol))
 				st = bo_pierce(B, i, first[B->f[a].base_id + (z ? n0 : 0)], y, &seeds, &n, &cap);
 		}
 	}
@@ -1702,6 +1814,7 @@ static double bo_near(bo const* B, bo_path const* P, double ta, double tb, doubl
 typedef struct bo_lie
 {
 	double t, q[2], d[2];              /* the side's parameter; (u, v) there; its derivative by t */
+	double off;                        /* how far the side is from the face there */
 	int ok;                            /* the span from here to the next is good */
 } bo_lie;
 
@@ -1727,7 +1840,7 @@ static void bo_lie_at(bo const* B, unsigned int side, bo_face const* f, double t
 	double x[3], dx[3], y[3], a[2][3];
 	unsigned int const p = (bo_point(B, &B->p[side], 0, t, x, dx), end ? bo_at_pole(B, f, x) : 4);
 	unsigned int k;
-	o->t = t, o->ok = 0;
+	o->t = t, o->off = 0, o->ok = 0;
 	if (p < 4)
 	{
 		double u[3];
@@ -1745,6 +1858,7 @@ static void bo_lie_at(bo const* B, unsigned int side, bo_face const* f, double t
 		memcpy(o->q, near->q, sizeof o->q);
 	bo_onto(B, f, x, near != NULL, o->q);
 	bo_at(f, o->q[0], o->q[1], y, a[0], a[1]);
+	o->off = bo_dist(x, y);
 	bo_solve2(a[0], a[1], dx, o->d);
 }
 
@@ -1831,7 +1945,7 @@ static qaws_status bo_fit_lying(bo* B, unsigned int side, unsigned int y, double
 				if (ok)
 				{
 					bo_at(f, q[0], q[1], x, NULL, NULL);
-					ok = bo_slide(B, &B->p[side], a->t, b->t, x, &t) <= B->fit;
+					ok = bo_slide(B, &B->p[side], a->t, b->t, x, &t) <= B->fit + fmax(a->off, b->off);
 				}
 			}
 			z[n] = *a, z[n].ok = 1, n++;
@@ -2009,6 +2123,7 @@ static int bo_touches(bo const* B, unsigned int side, bo_face const* f, double t
 static qaws_status bo_lying_on(bo* B, unsigned int side, unsigned int y)
 {
 	bo_face const* f = &B->f[y];
+	double const* X = B->p[side].x;
 	unsigned int const n = B->p[side].n;
 	double* uv = (double*)qaws_internal_malloc(qaws_internal_mul2(sizeof(double) * 3, n));
 	double* off = uv ? uv + 2 * (size_t)n : NULL;
@@ -2017,15 +2132,16 @@ static qaws_status bo_lying_on(bo* B, unsigned int side, unsigned int y)
 	if (!uv)
 		return QAWS_STATUS_ALLOCATION_FAILURE;
 	for (i = 0; i < n && !any; i += n > 9 ? n / 9 : 1)
-		any = bo_closest(f, B->p[side].x + 3 * (size_t)i, uv) <= B->tol;
+		any = bo_boxes(X + 3 * (size_t)i, X + 3 * (size_t)i, f->blo, f->bhi, B->tol) && bo_closest(f, X + 3 * (size_t)i, uv) <= B->tol;
 	if (!any)
 		goto done;
 	for (i = 0; i < n; i++)
 	{
 		double* w = uv + 2 * (size_t)i;
+		double const *x = X + 3 * (size_t)i, near = B->tol + fmax(i ? bo_dist(x, x - 3) : 0, i + 1 < n ? bo_dist(x, x + 3) : 0);
 		if (i)
 			w[0] = w[-2], w[1] = w[-1];
-		off[i] = bo_onto(B, f, B->p[side].x + 3 * (size_t)i, i && off[i - 1] <= B->tol, w);
+		off[i] = bo_boxes(x, x, f->blo, f->bhi, near) ? bo_onto(B, f, x, i && off[i - 1] <= B->tol, w) : HUGE_VAL;
 	}
 	for (i = 0; i < n && st == QAWS_STATUS_OK; i = j)
 	{
@@ -2035,7 +2151,7 @@ static qaws_status bo_lying_on(bo* B, unsigned int side, unsigned int y)
 		{
 			/* a corner of y crossed between two samples */
 			j = i + 1;
-			if (j < n && off[j] > B->tol)
+			if (j < n && off[j] > B->tol && off[i] < HUGE_VAL && off[j] < HUGE_VAL)
 			{
 				double x[3], q[2], d, t, s0 = 0, s1 = 1, a[2], c[2];
 				a[0] = uv[2 * (size_t)i], a[1] = uv[2 * (size_t)i + 1], c[0] = uv[2 * (size_t)j], c[1] = uv[2 * (size_t)j + 1];
@@ -2134,8 +2250,22 @@ static qaws_status bo_crossings(bo* B, bo_path const* P, unsigned int slot, bo_p
 {
 	bo_face const* f = &B->f[P->face[slot]];
 	double const w = f->hi[0] - f->lo[0], h = f->hi[1] - f->lo[1];
-	unsigned int i, j;
+	unsigned int const run = 32;
+	double* box = (double*)qaws_internal_malloc(qaws_internal_mul2(sizeof(double) * 4, S->n / run + 1));      /* of each run of chords of S */
+	unsigned int i, j, k;
 	qaws_status st = QAWS_STATUS_OK;
+	if (!box)
+		return QAWS_STATUS_ALLOCATION_FAILURE;
+	for (j = 0; j + 1 < S->n; j += run)
+	{
+		double* o = box + 4 * (size_t)(j / run);
+		o[0] = o[2] = HUGE_VAL, o[1] = o[3] = -HUGE_VAL;
+		for (k = j; k <= j + run && k < S->n; k++)
+		{
+			double const* c = S->uv[other] + 2 * (size_t)k;
+			o[0] = fmin(o[0], c[0]), o[1] = fmax(o[1], c[0]), o[2] = fmin(o[2], c[1]), o[3] = fmax(o[3], c[1]);
+		}
+	}
 	for (i = 0; i + 1 < P->n && st == QAWS_STATUS_OK; i++)
 	{
 		double const *a = P->uv[slot] + 2 * (size_t)i, *b = a + 2;
@@ -2144,8 +2274,14 @@ static qaws_status bo_crossings(bo* B, bo_path const* P, unsigned int slot, bo_p
 		{
 			double const *c = S->uv[other] + 2 * (size_t)j, *d = c + 2;
 			double e[2], g[2], det, s, r, tp, ts, x[3];
+			double const* o = box + 4 * (size_t)(j / run);
 			unsigned int it;
 			int ok = 0;
+			if (o[1] < lu || o[0] > hu || o[3] < lv || o[2] > hv)
+			{
+				j += run - 1 - j % run;
+				continue;
+			}
 			if (fmax(c[0], d[0]) < lu || fmin(c[0], d[0]) > hu || fmax(c[1], d[1]) < lv || fmin(c[1], d[1]) > hv)
 				continue;
 			e[0] = (b[0] - a[0]) / w, e[1] = (b[1] - a[1]) / h, g[0] = (d[0] - c[0]) / w, g[1] = (d[1] - c[1]) / h;
@@ -2194,6 +2330,7 @@ static qaws_status bo_crossings(bo* B, bo_path const* P, unsigned int slot, bo_p
 			st = bo_vertex(B, x, NULL);
 		}
 	}
+	qaws_internal_free(box);
 	return st;
 }
 
@@ -2664,7 +2801,7 @@ static qaws_status bo_walk_make(bo* B, unsigned int face, bo_walk* W)
 /* cuts ending inside the face, where nothing else does, do not split it */
 static int bo_prune(bo* B, bo_walk const* W)
 {
-	unsigned int i, any = 0;
+	unsigned int i, j, any = 0;
 	for (i = 0; i < 2 * W->m; i++)
 	{
 		bo_tip const* t = &W->tip[i];
@@ -2672,6 +2809,16 @@ static int bo_prune(bo* B, bo_walk const* W)
 		if (alone && !B->u[W->list[t->use]].side)
 			B->u[W->list[t->use]].gone = 1, any = 1;
 	}
+	/* two sides leaving a corner in one direction are one edge for a while: nothing is between them */
+	for (i = 0; i < W->m; i++)
+		for (j = 0; j < i; j++)
+		{
+			bo_use *a = &B->u[W->list[i]], *b = &B->u[W->list[j]];
+			if (a->side && b->side && !a->gone && !b->gone && a->edge != BO_NONE && a->edge == b->edge && (a->along == a->sense) != (b->along == b->sense)
+				&& W->tip[W->at[2 * i]].node == W->tip[W->at[2 * j + (a->along == b->along ? 0 : 1)]].node
+				&& W->tip[W->at[2 * i + 1]].node == W->tip[W->at[2 * j + (a->along == b->along ? 1 : 0)]].node)
+				a->gone = b->gone = 1, any = 1;
+		}
 	return (int)any;
 }
 
@@ -3678,7 +3825,6 @@ static qaws_status bo_join_edges(bo* B)
 					more = 1;
 				at[n] = i, inl[n++] = l;
 			}
-		if (n)
 		if (more || n != 2)
 			continue;
 		for (k = 0; k < 2 && ok; k++)
@@ -3722,17 +3868,31 @@ static qaws_status bo_join_edges(bo* B)
 			}
 			if (ok && B->f[w[0].face].base != B->f[w[1].face].base)
 			{
-				/* (faces touching along it may do so in two different curves) */
+				/* (faces touching along it may do so in two different curves, unless it is one border of either) */
 				double m[2][3], q[2], c[3];
+				int border = 0;
 				for (k = 0; k < 2; k++)
 				{
 					bo_half const* h = &B->h[B->l[inl[k]].first + at[k]];
 					bo_use const* a = &B->u[h->use];
 					bo_uv(B->p[a->path].c[a->slot], h->fwd ? a->tb : a->ta, q, NULL);
 					bo_normal(&B->f[w[k].face], q, m[k]);
+					for (i = 0; i < 4; i++)
+					{
+						bo_face const* f = &B->f[w[k].face];
+						double const side = i % 2 ? f->hi[i / 2] : f->lo[i / 2];
+						unsigned int j, on = 0;
+						for (j = 0; j < 6; j++)
+						{
+							bo_use const* u = &B->u[B->h[B->l[inl[k]].first + (at[k] + j / 3) % B->l[inl[k]].count].use];
+							bo_uv(B->p[u->path].c[u->slot], u->ta + (u->tb - u->ta) * (j % 3) / 2, q, NULL);
+							on += fabs(q[i / 2] - side) <= (QAWS_SCALAR_IS_FLOAT ? 1e-5 : 1e-7) * (f->hi[i / 2] - f->lo[i / 2]);
+						}
+						border |= on == 6;
+					}
 				}
 				bo_cross(c, m[0], m[1]);
-				ok = sqrt(bo_dot(c, c)) > 0.01;
+				ok = border || sqrt(bo_dot(c, c)) > 0.01;
 			}
 			if (!ok || (flat && va == vb))
 			{
@@ -3949,13 +4109,126 @@ static qaws_status bo_add_shell(bo* B, qaws_brep_shell const* s, unsigned int so
 	return st;
 }
 
-/* the faces cut into pieces, from the sides and, of two operands, their crossings */
-static qaws_status bo_arrange(bo* B, int two)
+/* the shell's edges as cuts of their faces: paths B->np .. the first guide, one an edge in the shell's order, and what lies
+   of each on its faces after it */
+static qaws_status bo_guides(bo* B, qaws_brep_shell const* shell)
+{
+	unsigned int const n = qaws_brep_get_edge_count(shell);
+	unsigned int e, k, i, g, j;
+	qaws_status st = QAWS_STATUS_OK;
+	for (e = 0; e < n && st == QAWS_STATUS_OK; e++)
+	{
+		qaws_curve const* c = qaws_internal_brep_edge_curve(shell, e);
+		qaws_brep_face_id f[2] = { BO_NONE, BO_NONE };
+		if (!c)
+		{
+			qaws_brep_vertex_id v[2];
+			qaws_vec3 x[2];
+			qaws_scalar p[12];
+			qaws_hermite_desc hd;
+			qaws_curve* line = NULL;
+			qaws_brep_get_edge_vertices(&v[0], &v[1], shell, e);
+			for (k = 0; k < 2; k++)
+			{
+				qaws_brep_get_vertex_position(&x[k], shell, v[k]);
+				p[3 * k] = x[k].x, p[3 * k + 1] = x[k].y, p[3 * k + 2] = x[k].z;
+			}
+			for (k = 0; k < 6; k++)
+				p[6 + k] = p[3 + k % 3] - p[k % 3];
+			memset(&hd, 0, sizeof hd);
+			hd.dimension = QAWS_DIMENSION_3D, hd.degree = 3;
+			hd.points = p, hd.derivatives = p + 6;
+			hd.point_count = hd.derivative_count = 2;
+			st = v[0] == v[1] ? QAWS_STATUS_INVALID_ARGUMENT : qaws_curve_create_hermite(&line, &hd);
+			if (st == QAWS_STATUS_OK)
+				st = bo_own(B, line);
+			c = line;
+		}
+		if (st == QAWS_STATUS_OK)
+			st = bo_add_path(B, 0, BO_NONE, c, BO_NONE, NULL, 0, 0);
+		g = B->np - 1;
+		qaws_brep_get_edge_faces(&f[0], &f[1], shell, e);
+		for (k = 0; k < 2 && st == QAWS_STATUS_OK; k++)
+		{
+			if (f[k] == BO_NONE || (k && f[1] == f[0]))
+				continue;
+			i = B->np;
+			st = bo_fit_lying(B, g, f[k], B->p[g].t0, B->p[g].t1);
+			for (; i < B->np && st == QAWS_STATUS_OK; i++)
+				for (j = 0; j < B->p[i].n && st == QAWS_STATUS_OK; j++)
+				{
+					double t;
+					if (bo_near(B, &B->p[g], B->p[g].t0, B->p[g].t1, B->p[i].x + 3 * (size_t)j, &t) > B->tol)
+						st = QAWS_STATUS_INVALID_ARGUMENT;
+				}
+		}
+	}
+	return st;
+}
+
+/* the pieces of each face its shell's edges go round: on their left, where they are listed so, seen from outside */
+static qaws_status bo_keep_listed(bo* B, qaws_brep_shell const* shell)
+{
+	unsigned int* first = (unsigned int*)qaws_internal_malloc(qaws_internal_mul2(sizeof(unsigned int), (size_t)B->ne + 1));   /* an edge's shell edge */
+	int* same = (int*)qaws_internal_malloc(qaws_internal_mul2(sizeof(int), (size_t)B->ne + 1));                              /* it runs as that does */
+	unsigned char* told = (unsigned char*)qaws_internal_zalloc((size_t)B->nf + 1, 1);                                        /* a face with such edges */
+	unsigned char* vote = (unsigned char*)qaws_internal_zalloc((size_t)B->nq + 1, 1);
+	unsigned int i, j, l, e = 0;
+	qaws_status st = first && same && told && vote ? QAWS_STATUS_OK : QAWS_STATUS_ALLOCATION_FAILURE;
+	if (st == QAWS_STATUS_OK)
+		memset(first, 0xFF, sizeof(unsigned int) * ((size_t)B->ne + 1));
+	for (i = 0; i < B->np && st == QAWS_STATUS_OK; i++)
+	{
+		bo_path const* P = &B->p[i];
+		if (!P->guide)
+			continue;
+		for (j = 0; j + 1 < P->nsp && st == QAWS_STATUS_OK; j++)
+		{
+			unsigned int o = 0;
+			int along = 1;
+			st = bo_edge_of(B, i, P->sp[j].t, P->sp[j + 1].t, P->sp[j].v, P->sp[j + 1].v, &o, &along);
+			P = &B->p[i];
+			if (st == QAWS_STATUS_OK && first[o] == BO_NONE)
+				first[o] = e, same[o] = along;
+		}
+		e++;
+	}
+	for (l = 0; l < B->nl && st == QAWS_STATUS_OK; l++)
+		for (j = 0; j < B->l[l].count; j++)
+		{
+			bo_half const* h = &B->h[B->l[l].first + j];
+			bo_use const* u = &B->u[h->use];
+			qaws_brep_face_id f[2] = { BO_NONE, BO_NONE };
+			int on;
+			if (u->edge == BO_NONE || first[u->edge] == BO_NONE)
+				continue;
+			on = ((h->fwd == u->along) == same[u->edge]) != B->f[u->face].rev;
+			qaws_brep_get_edge_faces(&f[0], &f[1], shell, first[u->edge]);
+			if (f[0] == u->face || f[1] == u->face)
+				told[u->face] = 1, vote[B->l[l].piece] |= f[on ? 0 : 1] == u->face ? 1 : 2;
+		}
+	for (i = 0; i < B->nq && st == QAWS_STATUS_OK; i++)
+	{
+		B->q[i].keep = told[B->q[i].face] ? vote[i] == 1 : 1;
+		if (vote[i] == 3)
+			st = QAWS_STATUS_INVALID_TOPOLOGY;
+	}
+	qaws_internal_free(first);
+	qaws_internal_free(same);
+	qaws_internal_free(told);
+	qaws_internal_free(vote);
+	return st;
+}
+
+/* the faces cut into pieces, from the sides and, of two operands, their crossings; or from a shell's edges */
+static qaws_status bo_arrange(bo* B, int two, qaws_brep_shell const* edges)
 {
 	unsigned int i;
 	qaws_status st;
 	bo_scale(B);
 	st = bo_sides(B);
+	if (st == QAWS_STATUS_OK && edges)
+		st = bo_guides(B, edges);
 	if (st == QAWS_STATUS_OK && two)
 		st = bo_lying(B);
 	if (st == QAWS_STATUS_OK && two)
@@ -4015,7 +4288,7 @@ qaws_status qaws_brep_sew(qaws_brep_shell** out_shell, qaws_brep_ops_report* out
 	for (i = 0; i < count && st == QAWS_STATUS_OK; i++)
 		st = bo_add_face(&B, surfaces[i], 0, reversed && reversed[i]);
 	if (st == QAWS_STATUS_OK)
-		st = bo_arrange(&B, 0);
+		st = bo_arrange(&B, 0, NULL);
 	for (i = 0; i < B.nq; i++)
 		B.q[i].keep = 1;
 	if (st == QAWS_STATUS_OK)
@@ -4023,8 +4296,46 @@ qaws_status qaws_brep_sew(qaws_brep_shell** out_shell, qaws_brep_ops_report* out
 	return bo_finish(&B, out_shell, out_report, R, st);
 }
 
-qaws_status qaws_brep_boolean(qaws_brep_shell** out_shell, qaws_brep_ops_report* out_report, qaws_brep_shell const* a,
-	qaws_brep_shell const* b, qaws_brep_boolean_type type, qaws_brep_ops_desc const* desc)
+/* skip: pairs of surfaces known to touch without crossing */
+qaws_status qaws_brep_rebuild_trims(qaws_brep_shell** out_shell, qaws_brep_ops_report* out_report, qaws_brep_shell const* shell,
+	qaws_brep_ops_desc const* desc)
+{
+	bo B;
+	qaws_brep_shell* R = NULL;
+	unsigned int i;
+	int closed = 1;
+	qaws_status st;
+	bo_clear(out_shell, out_report);
+	if (!out_shell || !shell || !qaws_brep_get_face_count(shell))
+		return QAWS_STATUS_INVALID_ARGUMENT;
+	bo_start(&B, desc);
+	st = qaws_brep_create(&R);
+	if (st == QAWS_STATUS_OK)
+		st = qaws_internal_brep_share(R, shell);
+	for (i = 0; i < qaws_brep_get_face_count(shell) && st == QAWS_STATUS_OK; i++)
+	{
+		qaws_surface const *s = NULL, *base;
+		qaws_brep_get_face_surface(&s, shell, i);
+		base = s ? qaws_internal_trim_base(s) : NULL;
+		st = bo_add_face(&B, base ? base : s, 0, qaws_internal_brep_face_reversed(shell, i));
+	}
+	if (st == QAWS_STATUS_OK)
+		st = bo_arrange(&B, 0, shell);
+	if (st == QAWS_STATUS_OK)
+		st = bo_keep_listed(&B, shell);
+	for (i = 0; i < qaws_brep_get_edge_count(shell); i++)
+	{
+		qaws_brep_face_id a = BO_NONE, b = BO_NONE;
+		qaws_brep_get_edge_faces(&a, &b, shell, i);
+		closed = closed && a != BO_NONE && b != BO_NONE;
+	}
+	if (st == QAWS_STATUS_OK)
+		st = bo_build(&B, R, closed);
+	return bo_finish(&B, out_shell, out_report, R, st);
+}
+
+static qaws_status bo_boolean(qaws_brep_shell** out_shell, qaws_brep_ops_report* out_report, qaws_brep_shell const* a,
+	qaws_brep_shell const* b, qaws_brep_boolean_type type, qaws_brep_ops_desc const* desc, qaws_surface const* const* skip, unsigned int nskip)
 {
 	bo B;
 	qaws_brep_shell* R = NULL;
@@ -4035,6 +4346,7 @@ qaws_status qaws_brep_boolean(qaws_brep_shell** out_shell, qaws_brep_ops_report*
 	if (!out_shell || !a || !b || (unsigned int)type > QAWS_BREP_DIFFERENCE || !qaws_brep_get_face_count(a) || !qaws_brep_get_face_count(b))
 		return QAWS_STATUS_INVALID_ARGUMENT;
 	bo_start(&B, desc);
+	B.skip = skip, B.nskip = nskip;
 	st = qaws_brep_create(&R);
 	if (st == QAWS_STATUS_OK)
 		st = qaws_internal_brep_share(R, a);
@@ -4045,7 +4357,7 @@ qaws_status qaws_brep_boolean(qaws_brep_shell** out_shell, qaws_brep_ops_report*
 	if (st == QAWS_STATUS_OK)
 		st = bo_add_shell(&B, b, 1);
 	if (st == QAWS_STATUS_OK)
-		st = bo_arrange(&B, 1);
+		st = bo_arrange(&B, 1, NULL);
 	if (st == QAWS_STATUS_OK && !bo_closed(&B, 0))
 		st = QAWS_STATUS_INVALID_TOPOLOGY;
 	if (st == QAWS_STATUS_OK)
@@ -4070,6 +4382,12 @@ qaws_status qaws_brep_boolean(qaws_brep_shell** out_shell, qaws_brep_ops_report*
 	return bo_finish(&B, out_shell, out_report, R, st);
 }
 
+qaws_status qaws_brep_boolean(qaws_brep_shell** out_shell, qaws_brep_ops_report* out_report, qaws_brep_shell const* a,
+	qaws_brep_shell const* b, qaws_brep_boolean_type type, qaws_brep_ops_desc const* desc)
+{
+	return bo_boolean(out_shell, out_report, a, b, type, desc, NULL, 0);
+}
+
 qaws_status qaws_brep_merge_faces(qaws_brep_shell** out_shell, qaws_brep_ops_report* out_report, qaws_brep_shell const* shell,
 	qaws_brep_ops_desc const* desc)
 {
@@ -4088,7 +4406,7 @@ qaws_status qaws_brep_merge_faces(qaws_brep_shell** out_shell, qaws_brep_ops_rep
 	if (st == QAWS_STATUS_OK)
 		st = bo_add_shell(&B, shell, 0);
 	if (st == QAWS_STATUS_OK)
-		st = bo_arrange(&B, 0);
+		st = bo_arrange(&B, 0, NULL);
 	if (st == QAWS_STATUS_OK)
 		closed = bo_closed(&B, 0);
 	for (i = 0; i < B.nq; i++)
@@ -4098,4 +4416,1183 @@ qaws_status qaws_brep_merge_faces(qaws_brep_shell** out_shell, qaws_brep_ops_rep
 	if (st == QAWS_STATUS_OK)
 		st = bo_build(&B, R, closed);
 	return bo_finish(&B, out_shell, out_report, R, st);
+}
+
+/* ---- fillets ---- */
+
+/* A filleted edge becomes a solid of its own: the ball's surface between its two contacts, a wall from each contact to a
+   ridge past the edge, a flat end at both ends. It is taken away from the shell along a convex edge and added to it along
+   a concave one. Where three such edges meet, a solid between the ball at rest there and the corner does the same. */
+
+#define BO_ENDS 16                     /* faces an edge ends on, at most */
+#define BO_RIDGE 1.25                  /* how far the ridge is from the ball's centre, over the tangent planes' meeting line */
+
+/* the ball at one place of its way */
+typedef struct bo_ball
+{
+	double t;                          /* on the edge */
+	double c[3];
+	double x[2][3], q[2][2], m[2][3];  /* its contacts, their (u, v), the outward normals there */
+} bo_ball;
+
+typedef struct bo_round
+{
+	unsigned int f[2], v[2];           /* the faces; the vertices at its ends */
+	double sign;                       /* 1: a convex edge, the ball inside; -1 a concave one */
+	double r;
+	qaws_curve const* curve;           /* the edge, or the line x[0] x[1] */
+	double x[2][3];
+	double t[2];                       /* the edge's range */
+	double to[2];                      /* how far the ball goes */
+	int closed;
+	int flush[2];                      /* another solid goes on from that end */
+	unsigned int mate[2];              /* the round it meets past the corner there, else BO_NONE */
+	unsigned int cut[2][BO_ENDS], ncut[2]; /* the end faces it stops at */
+	double m[2][BO_ENDS][3];           /* their outward normals */
+	double size;                       /* wider than its ends */
+	qaws_surface const* s[3];          /* the ball's surface, the walls of f[0] and f[1] */
+	qaws_brep_shell* solid;
+} bo_round;
+
+/* a solid of a corner: under the ball resting there, or what two rounds have in common past it */
+typedef struct bo_corner_part
+{
+	qaws_brep_shell* solid;
+	double sign;
+	int ball;
+} bo_corner_part;
+
+typedef struct bo_rounds
+{
+	bo_round* a; unsigned int n, cap;
+	bo_corner_part* more; unsigned int nmore, capmore;
+	qaws_surface const** skip; unsigned int nskip, capskip;   /* pairs */
+} bo_rounds;
+
+/* the edge at t: its place and derivative; past its ends as it bends there */
+static void bo_rail(bo_round const* R, double t, double* x, double* d)
+{
+	qaws_eval_result_3d r;
+	double c = t, e, dd[3];
+	unsigned int k;
+	if (!R->curve)
+	{
+		for (k = 0; k < 3; k++)
+			d[k] = R->x[1][k] - R->x[0][k], x[k] = R->x[0][k] + t * d[k];
+		return;
+	}
+	if (R->closed)
+		c -= (R->t[1] - R->t[0]) * floor((c - R->t[0]) / (R->t[1] - R->t[0]));
+	c = bo_clamp(c, R->t[0], R->t[1]);
+	e = R->closed ? 0 : t - c;
+	memset(&r, 0, sizeof r);
+	qaws_curve_evaluate_3d(&r, R->curve, (qaws_scalar)c, QAWS_EVAL_FLAG_POSITION | QAWS_EVAL_FLAG_D1 | QAWS_EVAL_FLAG_D2);
+	bo_v3(x, r.position), bo_v3(d, r.d1), bo_v3(dd, r.d2);
+	for (k = 0; k < 3; k++)
+		x[k] += e * d[k] + 0.5 * e * e * dd[k], d[k] += e * dd[k];
+}
+
+/* the foot on f of the point c, from *uv on; 0 when it does not settle */
+static int bo_foot(bo_face const* f, double const* c, double* uv)
+{
+	double const rel = QAWS_SCALAR_IS_FLOAT ? 1e-2 : 1e-4, end = QAWS_SCALAR_IS_FLOAT ? 1e-7 : 1e-14;
+	unsigned int it, k;
+	for (it = 0; it < 40; it++)
+	{
+		double x[3], a[2][3], b[2][2][3], r[3], g[2], H[3], s[2], det, h[2];
+		bo_at(f, uv[0], uv[1], x, a[0], a[1]);
+		for (k = 0; k < 2; k++)
+		{
+			double w[2], y[3];
+			h[k] = rel * (f->hi[k] - f->lo[k]);
+			w[0] = uv[0], w[1] = uv[1], w[k] += h[k];
+			bo_at(f, w[0], w[1], y, b[k][0], b[k][1]);
+		}
+		for (k = 0; k < 3; k++)
+		{
+			r[k] = x[k] - c[k];
+			b[0][0][k] = (b[0][0][k] - a[0][k]) / h[0];
+			b[1][0][k] = (b[1][0][k] - a[0][k]) / h[1];
+			b[1][1][k] = (b[1][1][k] - a[1][k]) / h[1];
+		}
+		g[0] = bo_dot(r, a[0]), g[1] = bo_dot(r, a[1]);
+		H[0] = bo_dot(a[0], a[0]) + bo_dot(r, b[0][0]), H[1] = bo_dot(a[0], a[1]) + bo_dot(r, b[1][0]);
+		H[2] = bo_dot(a[1], a[1]) + bo_dot(r, b[1][1]);
+		det = H[0] * H[2] - H[1] * H[1];
+		if (H[0] > 0 && det > 1e-10 * bo_dot(a[0], a[0]) * bo_dot(a[1], a[1]))
+			s[0] = -(g[0] * H[2] - g[1] * H[1]) / det, s[1] = -(g[1] * H[0] - g[0] * H[1]) / det;
+		else
+		{
+			for (k = 0; k < 3; k++)
+				r[k] = -r[k];
+			bo_solve2(a[0], a[1], r, s);
+		}
+		for (k = 0; k < 2; k++)
+			uv[k] += bo_clamp(s[k], -0.25 * (f->hi[k] - f->lo[k]), 0.25 * (f->hi[k] - f->lo[k]));
+		if (fabs(s[0]) <= end * (f->hi[0] - f->lo[0]) && fabs(s[1]) <= end * (f->hi[1] - f->lo[1]))
+			return 1;
+	}
+	return QAWS_SCALAR_IS_FLOAT;       /* (single precision goes on by its last digit) */
+}
+
+/* c moved to where three planes' distances n[i] . (x - c) are d[i]; 0 when they do not meet in a point */
+static int bo_planes(double* c, double const n[3][3], double const* d)
+{
+	double e[3][3], det;
+	unsigned int k;
+	bo_cross(e[0], n[1], n[2]), bo_cross(e[1], n[2], n[0]), bo_cross(e[2], n[0], n[1]);
+	det = bo_dot(n[0], e[0]);
+	if (fabs(det) < 1e-4)
+		return 0;
+	for (k = 0; k < 3; k++)
+		c[k] += (d[0] * e[0][k] + d[1] * e[1][k] + d[2] * e[2][k]) / det;
+	return 1;
+}
+
+/* face f touched by the ball at c: its foot, outward normal there, and how much farther the ball has to go along it */
+static double bo_touch(bo_face const* f, double const* c, double sign, double r, double* x, double* q, double* m)
+{
+	double e[3];
+	unsigned int k;
+	bo_foot(f, c, q);
+	for (k = 0; k < 2; k++)
+		if (f->per[k] > 0)
+			q[k] -= f->per[k] * floor((q[k] - f->lo[k]) / f->per[k]);
+	bo_at(f, q[0], q[1], x, NULL, NULL);
+	bo_outward(f, q, m);
+	for (k = 0; k < 3; k++)
+		e[k] = c[k] - x[k];
+	return -sign * r - bo_dot(e, m);
+}
+
+/* the ball put in the plane across the edge at t, from its state in *b on (first: from nothing); 0 when it finds no place */
+static int bo_put(bo const* B, bo_round const* R, double t, int first, bo_ball* b)
+{
+	double const end = (QAWS_SCALAR_IS_FLOAT ? 1e-7 : 1e-15) * B->ext;
+	double x[3], n[3][3], d[3], c[3], last = HUGE_VAL;
+	unsigned int it, k;
+	bo_rail(R, t, x, n[2]);
+	bo_unit(n[2]);
+	if (first)
+	{
+		memcpy(b->c, x, sizeof x);
+		for (k = 0; k < 2; k++)
+			bo_closest_in(&B->f[R->f[k]], x, 1, b->q[k]);
+	}
+	for (it = 0; it < 40; it++)
+	{
+		double g;
+		for (k = 0; k < 2; k++)
+			d[k] = bo_touch(&B->f[R->f[k]], b->c, R->sign, R->r, b->x[k], b->q[k], b->m[k]), memcpy(n[k], b->m[k], sizeof n[k]);
+		for (k = 0; k < 3; k++)
+			c[k] = x[k] - b->c[k];
+		d[2] = bo_dot(c, n[2]);
+		memcpy(c, b->c, sizeof c);
+		if (!bo_planes(b->c, (double const (*)[3])n, d))
+			return 0;
+		g = bo_dist(c, b->c);
+		if (g <= end || (g <= B->fit && g >= last))
+			break;
+		last = g;
+	}
+	if (it == 40)
+		return 0;
+	for (k = 0; k < 2; k++)
+		bo_touch(&B->f[R->f[k]], b->c, R->sign, R->r, b->x[k], b->q[k], b->m[k]);
+	b->t = t;
+	return 1;
+}
+
+/* the ball rolled to t, a sixteenth of the edge at most at a time */
+static int bo_roll(bo const* B, bo_round const* R, double t, int first, bo_ball* b)
+{
+	double const from = b->t;
+	unsigned int const n = first ? 1 : (unsigned int)bo_clamp(ceil(16 * fabs(t - from) / (R->t[1] - R->t[0])), 1, 256);
+	unsigned int i;
+	for (i = 1; i <= n; i++)
+		if (!bo_put(B, R, i == n ? t : from + (t - from) * i / n, first, b))
+			return 0;
+	return 1;
+}
+
+/* the arc between two contacts of the ball round c as a rational quadratic, and the ridge: a, the middle point times its
+   weight, that weight, b, the ridge */
+static int bo_arc(double const* c, double const* a, double const* b, double r, double* y)
+{
+	double u[3], v[3], cs;
+	unsigned int k;
+	for (k = 0; k < 3; k++)
+		u[k] = a[k] - c[k], v[k] = b[k] - c[k];
+	cs = bo_dot(u, v) / (r * r);
+	if (cs < -0.999 || cs > 0.999999)
+		return 0;
+	y[6] = sqrt(0.5 * (1 + cs));
+	for (k = 0; k < 3; k++)
+	{
+		double const m = (u[k] + v[k]) / (1 + cs);
+		y[k] = a[k], y[3 + k] = y[6] * (c[k] + m), y[7 + k] = b[k], y[10 + k] = c[k] + BO_RIDGE * m;
+	}
+	return 1;
+}
+
+#define BO_ROW 13
+
+static int bo_row(bo const* B, bo_round const* R, double t, bo_ball* b, double* y)
+{
+	return bo_roll(B, R, t, 0, b) && bo_arc(b->c, b->x[0], b->x[1], R->r, y);
+}
+
+/* the rows and their derivatives at n + 1 even places over the ball's way, more until the cubics through them are right in
+   their middles */
+static qaws_status bo_rows(bo const* B, bo_round const* R, double** out, unsigned int* count)
+{
+	double const h = (QAWS_SCALAR_IS_FLOAT ? 2e-2 : 1e-3) * (R->t[1] - R->t[0]);
+	double* w = (double*)qaws_internal_malloc(sizeof(double) * 2 * BO_ROW * (BO_FIT_MAX / 4 + 1));
+	unsigned int n, i, j, k;
+	*out = NULL;
+	if (!w)
+		return QAWS_STATUS_ALLOCATION_FAILURE;
+	for (n = 2;; n *= 2)
+	{
+		double const dt = (R->to[1] - R->to[0]) / n;
+		double worst = 0;
+		bo_ball b;
+		int ok = bo_roll(B, R, 0.5 * (R->t[0] + R->t[1]), 1, &b);
+		for (i = 0; i <= n && ok; i++)
+		{
+			double const t = R->to[0] + dt * i;
+			double z[4][BO_ROW], *y = w + 2 * BO_ROW * (size_t)i;
+			for (j = 0; j < 4 && ok; j++)
+				ok = bo_row(B, R, t + h * (j < 2 ? (double)j - 2 : (double)j - 1), &b, z[j]);
+			ok = ok && bo_row(B, R, t, &b, y);
+			for (k = 0; k < BO_ROW && ok; k++)
+				y[BO_ROW + k] = (z[0][k] - 8 * z[1][k] + 8 * z[2][k] - z[3][k]) / (12 * h);
+			if (i && ok)
+			{
+				double const* a = y - 2 * BO_ROW;
+				double m[BO_ROW], q[BO_ROW];
+				bo_ball c = b;
+				ok = bo_row(B, R, t - 0.5 * dt, &c, m);
+				for (k = 0; k < BO_ROW; k++)
+					q[k] = 0.5 * (a[k] + y[k]) + 0.125 * dt * (a[BO_ROW + k] - y[BO_ROW + k]), worst = fmax(worst, ok ? fabs(q[k] - m[k]) * (k == 6 ? R->r : 1) : 0);
+			}
+		}
+		if (!ok)
+		{
+			qaws_internal_free(w);
+			return QAWS_STATUS_OUT_OF_RANGE;
+		}
+		if (worst <= B->fit || 2 * n > BO_FIT_MAX / 4)
+			break;
+	}
+	*out = w, *count = n;
+	return QAWS_STATUS_OK;
+}
+
+/* a surface owned by the solid it is made for, once there is one */
+typedef struct bo_skin
+{
+	qaws_surface* s[10];
+	int rev[10];
+	unsigned int n;
+} bo_skin;
+
+/* s added, its normal in the middle turned along `out` */
+static qaws_status bo_skin_add(bo_skin* K, qaws_surface* s, double const* out)
+{
+	qaws_range const u = qaws_surface_get_u_range(s), v = qaws_surface_get_v_range(s);
+	qaws_surface_eval_result r;
+	double a[3], b[3], n[3];
+	memset(&r, 0, sizeof r);
+	qaws_surface_evaluate(&r, s, (qaws_scalar)(0.5 * ((double)u.min_value + u.max_value)), (qaws_scalar)(0.5 * ((double)v.min_value + v.max_value)),
+		QAWS_SURFACE_EVAL_DU | QAWS_SURFACE_EVAL_DV);
+	bo_v3(a, r.du), bo_v3(b, r.dv);
+	bo_cross(n, a, b);
+	K->rev[K->n] = bo_dot(n, out) < 0;
+	K->s[K->n++] = s;
+	return QAWS_STATUS_OK;
+}
+
+/* the skins as one closed solid holding them; they are its or gone after it */
+static qaws_status bo_skin_solid(bo const* B, bo_skin* K, qaws_brep_shell** out)
+{
+	qaws_brep_ops_desc d;
+	qaws_scalar volume = 0;
+	unsigned int i, flags = 0;
+	qaws_status st;
+	memset(&d, 0, sizeof d);
+	d.tolerance = (qaws_scalar)B->tol;
+	*out = NULL;
+	st = qaws_brep_sew(out, NULL, (qaws_surface const* const*)K->s, K->rev, K->n, &d);
+	for (i = 0; i < K->n; i++)
+		if (st == QAWS_STATUS_OK)
+			st = qaws_internal_brep_own_surface(*out, K->s[i]);
+		else
+			qaws_surface_destroy(K->s[i]);
+	K->n = 0;
+	if (st == QAWS_STATUS_OK)
+		st = qaws_brep_validate(&flags, *out);
+	if (st == QAWS_STATUS_OK)
+		st = qaws_brep_compute_volume(&volume, *out);
+	if (st == QAWS_STATUS_OK && ((flags & (QAWS_BREP_NOT_CLOSED | QAWS_BREP_NOT_ORIENTABLE)) || !(volume > 0)))
+		st = QAWS_STATUS_INVALID_TOPOLOGY;
+	if (st != QAWS_STATUS_OK)
+		qaws_brep_destroy(*out), *out = NULL;
+	return st;
+}
+
+/* a NURBS surface: rows points of degree rows - 1 across, columns along */
+static qaws_status bo_net(qaws_surface** out, qaws_vec3 const* p, qaws_scalar const* w, unsigned int rows, unsigned int columns, unsigned int degree,
+	qaws_scalar const* knots, unsigned int knot_count)
+{
+	qaws_surface_nurbs_desc d;
+	memset(&d, 0, sizeof d);
+	d.u_degree = rows - 1, d.v_degree = degree;
+	d.control_points = p, d.weights = w;
+	d.u_point_count = rows, d.v_point_count = columns;
+	d.v_knots = knots, d.v_knot_count = knot_count;
+	*out = NULL;
+	return qaws_surface_create_nurbs(out, &d);
+}
+
+static qaws_vec3 bo_vec(double const* x)
+{
+	qaws_vec3 v;
+	v.x = (qaws_scalar)x[0], v.y = (qaws_scalar)x[1], v.z = (qaws_scalar)x[2];
+	return v;
+}
+
+/* the flat end over one row: from its arc to its ridge */
+static qaws_status bo_end(bo_skin* K, double const* y, double const* out)
+{
+	qaws_vec3 p[6];
+	qaws_scalar w[6];
+	qaws_surface* s;
+	double m[3];
+	unsigned int k;
+	qaws_status st;
+	for (k = 0; k < 3; k++)
+		m[k] = y[3 + k] / y[6];
+	p[0] = bo_vec(y), p[2] = bo_vec(m), p[4] = bo_vec(y + 7);
+	p[1] = p[3] = p[5] = bo_vec(y + 10);
+	w[0] = w[1] = w[4] = w[5] = 1, w[2] = w[3] = (qaws_scalar)y[6];
+	st = bo_net(&s, p, w, 3, 2, 1, NULL, 0);
+	return st == QAWS_STATUS_OK ? bo_skin_add(K, s, out) : st;
+}
+
+/* the solid along one edge */
+static qaws_status bo_round_solid(bo const* B, bo_round* R)
+{
+	double* y = NULL;
+	qaws_vec3* p = NULL;
+	qaws_scalar *w = NULL, *kn = NULL;
+	bo_skin K;
+	unsigned int n = 0, i, k, e, cols;
+	qaws_status st = bo_rows(B, R, &y, &n);
+	memset(&K, 0, sizeof K);
+	if (st != QAWS_STATUS_OK)
+		return st;
+	cols = 2 * n + 2;
+	p = (qaws_vec3*)qaws_internal_malloc(sizeof(qaws_vec3) * 3 * cols);
+	w = (qaws_scalar*)qaws_internal_malloc(sizeof(qaws_scalar) * 3 * cols);
+	kn = (qaws_scalar*)qaws_internal_malloc(sizeof(qaws_scalar) * ((size_t)cols + 4));
+	if (!p || !w || !kn)
+		st = QAWS_STATUS_ALLOCATION_FAILURE;
+	else
+	{
+		double const dt = (R->to[1] - R->to[0]) / n;
+		for (i = 0; i <= n; i++)
+			kn[2 * i + 2] = kn[2 * i + 3] = (qaws_scalar)(R->to[0] + dt * i);
+		kn[0] = kn[1] = kn[2], kn[cols + 2] = kn[cols + 3] = kn[cols + 1];
+	}
+	for (e = 0; e < 3 && st == QAWS_STATUS_OK; e++)
+	{
+		static unsigned int const row[3][3] = { { 0, 3, 7 }, { 0, 10, 0 }, { 7, 10, 0 } };
+		unsigned int const rows = e ? 2 : 3;
+		double const *mid = y + 2 * BO_ROW * (size_t)(n / 2);
+		double out[3], a[3], b[3], g;
+		qaws_surface* s;
+		for (k = 0; k < rows; k++)
+			for (i = 0; i < cols; i++)
+			{
+				/* (the first and the last place, else a third of a span before or after one) */
+				double const* z = y + 2 * BO_ROW * (size_t)(i / 2);
+				double const h = (i == 0 || i == cols - 1 ? 0 : i % 2 ? 1 : -1) * (R->to[1] - R->to[0]) / n / 3;
+				double q[3], v = 1;
+				unsigned int c;
+				if (row[e][k] == 3)
+					v = z[6] + h * z[BO_ROW + 6];
+				for (c = 0; c < 3; c++)
+					q[c] = (z[row[e][k] + c] + h * z[BO_ROW + row[e][k] + c]) / v;
+				p[(size_t)k * cols + i] = bo_vec(q), w[(size_t)k * cols + i] = (qaws_scalar)v;
+			}
+		st = bo_net(&s, p, w, rows, cols, 3, kn, cols + 4);
+		if (st != QAWS_STATUS_OK)
+			break;
+		R->s[e] = s;
+		/* the ball's surface faces the ball's centre, away from the ridge; a wall faces away from the other contact */
+		for (k = 0; k < 3; k++)
+			a[k] = mid[10 + k] - mid[k], b[k] = mid[10 + k] - mid[7 + k];
+		if (!e)
+			for (k = 0; k < 3; k++)
+				out[k] = -a[k] - b[k];
+		else
+		{
+			double* s0 = e == 1 ? a : b;
+			double* s1 = e == 1 ? b : a;
+			g = bo_dot(s1, s0) / bo_dot(s0, s0);
+			for (k = 0; k < 3; k++)
+				out[k] = s1[k] - g * s0[k];
+		}
+		st = bo_skin_add(&K, s, out);
+	}
+	for (e = 0; e < 2 && !R->closed && st == QAWS_STATUS_OK; e++)
+	{
+		double x[3], d[3];
+		bo_rail(R, R->to[e], x, d);
+		if (!e)
+			for (k = 0; k < 3; k++)
+				d[k] = -d[k];
+		st = bo_end(&K, y + (e ? 2 * BO_ROW * (size_t)n : 0), d);
+	}
+	if (st == QAWS_STATUS_OK)
+		st = bo_skin_solid(B, &K, &R->solid);
+	for (i = 0; i < K.n; i++)
+		qaws_surface_destroy(K.s[i]);
+	qaws_internal_free(y);
+	qaws_internal_free(p);
+	qaws_internal_free(w);
+	qaws_internal_free(kn);
+	return st;
+}
+
+static qaws_status bo_skip_pair(bo_rounds* L, qaws_surface const* a, qaws_surface const* b)
+{
+	if (L->nskip + 2 > L->capskip && !bo_grow((void**)&L->skip, &L->capskip, sizeof *L->skip))
+		return QAWS_STATUS_ALLOCATION_FAILURE;
+	L->skip[L->nskip++] = a, L->skip[L->nskip++] = b;
+	return QAWS_STATUS_OK;
+}
+
+/* the edge as a fillet's: its faces, whether it is convex; INVALID_ARGUMENT when it has not two faces meeting at an angle */
+static qaws_status bo_round_make(bo const* B, qaws_brep_shell const* shell, unsigned int edge, double r, bo_round* R)
+{
+	double x[3], t[3], q[2], m[2][3], d[3];
+	unsigned int k;
+	qaws_vec3 p[2];
+	memset(R, 0, sizeof *R);
+	if (qaws_brep_get_edge_faces(&R->f[0], &R->f[1], shell, edge) != QAWS_STATUS_OK || R->f[0] == BO_NONE || R->f[1] == BO_NONE || R->f[0] == R->f[1])
+		return QAWS_STATUS_INVALID_ARGUMENT;
+	qaws_brep_get_edge_vertices(&R->v[0], &R->v[1], shell, edge);
+	qaws_brep_get_vertex_position(&p[0], shell, R->v[0]), qaws_brep_get_vertex_position(&p[1], shell, R->v[1]);
+	bo_v3(R->x[0], p[0]), bo_v3(R->x[1], p[1]);
+	R->r = r;
+	R->mate[0] = R->mate[1] = BO_NONE;
+	R->curve = qaws_internal_brep_edge_curve(shell, edge);
+	R->t[1] = 1;
+	if (R->curve)
+	{
+		qaws_range const g = qaws_curve_get_parameter_range(R->curve);
+		R->t[0] = (double)g.min_value, R->t[1] = (double)g.max_value;
+	}
+	if (R->v[0] == R->v[1])
+	{
+		double a[3], b[3];
+		if (!R->curve)
+			return QAWS_STATUS_INVALID_ARGUMENT;
+		bo_rail(R, R->t[0], x, a), bo_rail(R, R->t[1], x, b);
+		bo_unit(a), bo_unit(b);
+		R->closed = bo_dot(a, b) > 0.9999;
+	}
+	R->to[0] = R->t[0], R->to[1] = R->t[1];
+	bo_rail(R, 0.5 * (R->t[0] + R->t[1]), x, t);
+	bo_unit(t);
+	for (k = 0; k < 2; k++)
+		bo_closest_in(&B->f[R->f[k]], x, 1, q), bo_outward(&B->f[R->f[k]], q, m[k]);
+	/* the second face is on the edge's right: that way it goes from it */
+	bo_cross(d, t, m[1]);
+	R->sign = bo_dot(d, m[0]) < 0 ? 1 : -1;
+	return fabs(bo_dot(d, m[0])) > 1e-3 ? QAWS_STATUS_OK : QAWS_STATUS_INVALID_ARGUMENT;
+}
+
+/* the way out of R at its end e, a unit vector, and the outward normals of its faces there */
+static void bo_way_out(bo const* B, bo_round const* R, unsigned int e, double* d, double m[2][3])
+{
+	double x[3], q[2];
+	unsigned int k;
+	bo_rail(R, R->t[e], x, d);
+	bo_unit(d);
+	if (!e)
+		d[0] = -d[0], d[1] = -d[1], d[2] = -d[2];
+	for (k = 0; k < 2; k++)
+		bo_closest_in(&B->f[R->f[k]], x, 1, q), bo_outward(&B->f[R->f[k]], q, m[k]);
+}
+
+/* the ball goes straight on from R's end e to Q's end g */
+static int bo_goes_on(bo const* B, bo_round const* R, unsigned int e, bo_round const* Q, unsigned int g)
+{
+	double a[3], b[3], m[2][3], n[2][3];
+	if (R->closed || Q->closed || R->v[e] != Q->v[g] || R->sign != Q->sign)
+		return 0;
+	bo_way_out(B, R, e, a, m), bo_way_out(B, Q, g, b, n);
+	return bo_dot(a, b) < -0.99999 && ((bo_dot(m[0], n[0]) > 0.99999 && bo_dot(m[1], n[1]) > 0.99999)
+		|| (bo_dot(m[0], n[1]) > 0.99999 && bo_dot(m[1], n[0]) > 0.99999));
+}
+
+/* the edges asked for, and those the ball rolls on to from them */
+static qaws_status bo_rounds_gather(bo const* B, qaws_brep_shell const* shell, qaws_brep_edge_id const* edges, unsigned int count, double r, bo_rounds* L)
+{
+	unsigned int const ne = qaws_brep_get_edge_count(shell);
+	unsigned char* taken = (unsigned char*)qaws_internal_zalloc((size_t)ne + 1, 1);
+	unsigned int i, j, e, g;
+	qaws_status st = taken ? QAWS_STATUS_OK : QAWS_STATUS_ALLOCATION_FAILURE;
+	for (i = 0; i < count && st == QAWS_STATUS_OK; i++)
+	{
+		if (edges[i] >= ne)
+			st = QAWS_STATUS_INVALID_ARGUMENT;
+		else if (!taken[edges[i]])
+		{
+			taken[edges[i]] = 1;
+			if (!BO_ROOM(L, a, n, cap))
+				st = QAWS_STATUS_ALLOCATION_FAILURE;
+			else
+				st = bo_round_make(B, shell, edges[i], r, &L->a[L->n]);
+			L->n += st == QAWS_STATUS_OK;
+		}
+	}
+	for (i = 0; i < L->n && st == QAWS_STATUS_OK; i++)
+		for (j = 0; j < ne && st == QAWS_STATUS_OK; j++)
+		{
+			bo_round Q;
+			unsigned int v[2];
+			int on = 0;
+			qaws_brep_get_edge_vertices(&v[0], &v[1], shell, j);
+			if (taken[j] || (v[0] != L->a[i].v[0] && v[0] != L->a[i].v[1] && v[1] != L->a[i].v[0] && v[1] != L->a[i].v[1])
+				|| bo_round_make(B, shell, j, r, &Q) != QAWS_STATUS_OK)
+				continue;
+			for (e = 0; e < 2; e++)
+				for (g = 0; g < 2; g++)
+					on = on || bo_goes_on(B, &L->a[i], e, &Q, g);
+			if (!on)
+				continue;
+			taken[j] = 1;
+			if (!BO_ROOM(L, a, n, cap))
+				st = QAWS_STATUS_ALLOCATION_FAILURE;
+			else
+				L->a[L->n++] = Q;
+		}
+	qaws_internal_free(taken);
+	return st;
+}
+
+/* the ball at rest in the corner of three faces, from c on: its centre and contacts */
+static int bo_rest(bo const* B, unsigned int const* f, double sign, double r, double* c, double x[3][3])
+{
+	double q[3][2], n[3][3], d[3], last = HUGE_VAL;
+	unsigned int it, k;
+	for (k = 0; k < 3; k++)
+		bo_closest_in(&B->f[f[k]], c, 1, q[k]);
+	for (it = 0; it < 40; it++)
+	{
+		double o[3], g;
+		for (k = 0; k < 3; k++)
+			d[k] = bo_touch(&B->f[f[k]], c, sign, r, x[k], q[k], n[k]);
+		memcpy(o, c, sizeof o);
+		if (!bo_planes(c, (double const (*)[3])n, d))
+			return 0;
+		g = bo_dist(o, c);
+		if (g <= (QAWS_SCALAR_IS_FLOAT ? 1e-7 : 1e-15) * B->ext || (g <= B->fit && g >= last))
+			break;
+		last = g;
+	}
+	for (k = 0; k < 3; k++)
+		bo_touch(&B->f[f[k]], c, sign, r, x[k], q[k], n[k]);
+	return it < 40;
+}
+
+/* the ball's part between its contacts x[0], x[1], x[2]: a patch turned from the last one as its pole, cut along the arc
+   from the first to the second */
+static qaws_status bo_ball_patch(bo const* B, bo_skin* K, double const* c, double const x[3][3], double r, qaws_curve** cv, qaws_surface** base)
+{
+	double n[3][3], ex[3], ey[3], th[2], al, cl, sl, top, ct, st2, k2;
+	qaws_vec3 p[9];
+	qaws_scalar w[9];
+	unsigned int i, j, k;
+	qaws_status st;
+	for (i = 0; i < 3; i++)
+	{
+		for (k = 0; k < 3; k++)
+			n[i][k] = (x[i][k] - c[k]) / r;
+		bo_unit(n[i]);
+	}
+	for (i = 0; i < 2; i++)
+		th[i] = acos(bo_clamp(bo_dot(n[i], n[2]), -1, 1));
+	for (k = 0; k < 3; k++)
+		ex[k] = n[0][k] - cos(th[0]) * n[2][k], ey[k] = n[1][k] - cos(th[1]) * n[2][k];
+	bo_unit(ex), bo_unit(ey);
+	al = acos(bo_clamp(bo_dot(ex, ey), -1, 1));
+	for (cl = bo_dot(ex, ey), k = 0; k < 3; k++)
+		ey[k] -= cl * ex[k];
+	bo_unit(ey);
+	/* down to the lowest of the arc: it may hang under both its ends */
+	for (top = fmax(th[0], th[1]), i = 1; i < 32; i++)
+	{
+		double y[3];
+		for (k = 0; k < 3; k++)
+			y[k] = n[0][k] * (32 - i) + n[1][k] * i;
+		bo_unit(y);
+		top = fmax(top, acos(bo_clamp(bo_dot(y, n[2]), -1, 1)));
+	}
+	top = th[0] == top && th[1] == top ? top : top + 0.02;
+	if (al > 3.0 || top > 3.0)
+		return QAWS_STATUS_UNSUPPORTED_OPERATION;
+	/* a rational quadratic each way: (sin, cos) of the angle from the pole, turned */
+	cl = cos(0.5 * al), sl = sin(0.5 * al), ct = cos(0.5 * top), st2 = sin(0.5 * top), k2 = st2 / ct;
+	for (i = 0; i < 3; i++)            /* the turn: 0, half, all */
+		for (j = 0; j < 3; j++)        /* from the pole down */
+		{
+			double const rad = j == 0 ? 0 : j == 1 ? k2 : sin(top), up = j == 0 ? 1 : j == 1 ? 1 : cos(top);
+			double const a = i == 0 ? 1 : i == 1 ? 1 : cos(al), b = i == 0 ? 0 : i == 1 ? sl / cl : sin(al);
+			double y[3];
+			for (k = 0; k < 3; k++)
+				y[k] = c[k] + r * (rad * (a * ex[k] + b * ey[k]) + up * n[2][k]);
+			p[3 * i + j] = bo_vec(y);
+			w[3 * i + j] = (qaws_scalar)((i == 1 ? cl : 1) * (j == 1 ? ct : 1));
+		}
+	st = bo_net(base, p, w, 3, 3, 2, NULL, 0);
+	if (st != QAWS_STATUS_OK)
+		return st;
+	/* an angle g of g1 is at tan(g / 2) / (sin(g1 / 2) + tan(g / 2) (1 - cos(g1 / 2))) of its rational quadratic */
+	{
+		enum { N = 64 };
+		double const arc = acos(bo_clamp(bo_dot(n[0], n[1]), -1, 1));
+		double uv[2 * (3 * N + 1)], e[2 * 2], line[2][2 * 4];
+		qaws_trim_loop loop;
+		qaws_surface_trim_desc td;
+		qaws_surface* s = NULL;
+		double pt[N + 1][2], d[N + 1][2], out[3];
+		unsigned int nc = 0;
+		for (i = 0; i <= N; i++)
+			for (j = 0; j < 5; j++)
+			{
+				static double const wt[5] = { 1, -8, 0, 8, -1 };
+				double const h = 1e-3, g = (double)i / N + h * ((double)j - 2);
+				double y[3], a, b, ta, tb;
+				for (k = 0; k < 3; k++)
+					y[k] = (sin((1 - g) * arc) * n[0][k] + sin(g * arc) * n[1][k]) / sin(arc);
+				b = atan2(sqrt(fmax(0, bo_dot(y, ex) * bo_dot(y, ex) + bo_dot(y, ey) * bo_dot(y, ey))), bo_dot(y, n[2]));
+				a = atan2(bo_dot(y, ey), bo_dot(y, ex));
+				ta = tan(0.5 * a), tb = tan(0.5 * b);
+				e[0] = ta / (sl + ta * (1 - cl)), e[1] = tb / (st2 + tb * (1 - ct));
+				if (j == 0)
+					d[i][0] = d[i][1] = 0;
+				if (j == 2)
+					pt[i][0] = e[0], pt[i][1] = e[1];
+				d[i][0] += wt[j] * e[0] / (12 * h) / N, d[i][1] += wt[j] * e[1] / (12 * h) / N;
+			}
+		pt[0][0] = 0, pt[N][0] = 1;
+		for (i = 0; i <= N; i++)
+			for (k = 0; k < 2; k++)
+			{
+				uv[6 * i + k] = bo_clamp(pt[i][k], 0, 1);
+				if (i)
+					uv[6 * i - 2 + k] = pt[i][k] - d[i][k] / 3;
+				if (i < N)
+					uv[6 * i + 2 + k] = pt[i][k] + d[i][k] / 3;
+			}
+		for (i = 0; i < 4; i++)
+		{
+			line[0][2 * i] = 0, line[0][2 * i + 1] = uv[1] * i / 3;
+			line[1][2 * i] = 1, line[1][2 * i + 1] = uv[6 * N + 1] * (3 - i) / 3;
+		}
+		st = qaws_internal_bezier_chain(&cv[0], line[0], 3, 1, NULL);
+		nc += st == QAWS_STATUS_OK;
+		if (st == QAWS_STATUS_OK)
+			st = qaws_internal_bezier_chain(&cv[1], uv, 3, N, NULL), nc += st == QAWS_STATUS_OK;
+		if (st == QAWS_STATUS_OK)
+			st = qaws_internal_bezier_chain(&cv[2], line[1], 3, 1, NULL), nc += st == QAWS_STATUS_OK;
+		if (st == QAWS_STATUS_OK)
+		{
+			/* the pole's side closes it */
+			double const top0[8] = { 1, 0, 2.0 / 3, 0, 1.0 / 3, 0, 0, 0 };
+			st = qaws_internal_bezier_chain(&cv[3], top0, 3, 1, NULL);
+		}
+		if (st != QAWS_STATUS_OK)
+			return st;
+		loop.curves = (qaws_curve const* const*)cv, loop.curve_count = 4, loop.is_outer = 1;
+		td.base = *base, td.loops = &loop, td.loop_count = 1;
+		st = qaws_surface_create_trimmed(&s, &td);
+		if (st != QAWS_STATUS_OK)
+			return st;
+		for (k = 0; k < 3; k++)
+			out[k] = -(n[0][k] + n[1][k] + n[2][k]);
+		(void)B;
+		return bo_skin_add(K, s, out);
+	}
+}
+
+/* the solid in the corner where three fillets meet: a[i] ends there with its end e[i] */
+static qaws_status bo_corner_solid(bo const* B, bo_rounds* L, unsigned int const* a, unsigned int const* e)
+{
+	bo_round* R[3];
+	unsigned int f[3], i, j, k, nf = 0;
+	double c[3] = { 0, 0, 0 }, x[3][3], y[3][BO_ROW], z[3], n[3][3], d[3];
+	bo_skin K;
+	qaws_curve* cv[4] = { NULL, NULL, NULL, NULL };
+	qaws_surface* base = NULL;
+	qaws_brep_shell* S = NULL;
+	qaws_status st = QAWS_STATUS_OK;
+	memset(&K, 0, sizeof K);
+	for (i = 0; i < 3; i++)
+	{
+		R[i] = &L->a[a[i]];
+		for (j = 0; j < 2; j++)
+		{
+			for (k = 0; k < nf && f[k] != R[i]->f[j]; k++)
+				;
+			if (k == nf && nf == 3)
+				return QAWS_STATUS_UNSUPPORTED_OPERATION;
+			if (k == nf)
+				f[nf++] = R[i]->f[j];
+		}
+	}
+	if (nf != 3)
+		return QAWS_STATUS_UNSUPPORTED_OPERATION;
+	for (i = 0; i < 3; i++)
+	{
+		bo_ball b;
+		if (!bo_roll(B, R[i], R[i]->t[e[i]], 1, &b))
+			return QAWS_STATUS_OUT_OF_RANGE;
+		for (k = 0; k < 3; k++)
+			c[k] += b.c[k] / 3;
+	}
+	if (!bo_rest(B, f, R[0]->sign, R[0]->r, c, x))
+		return QAWS_STATUS_OUT_OF_RANGE;
+	for (i = 0; i < 3; i++)
+	{
+		/* the edge's fillet ends where its plane goes through the ball's centre */
+		double t = R[i]->t[e[i]], p[3], g[3], u, h, other = R[i]->to[1 - e[i]];
+		unsigned int it, m[2];
+		for (it = 0; it < 30; it++)
+		{
+			bo_rail(R[i], t, p, g);
+			for (k = 0; k < 3; k++)
+				p[k] = c[k] - p[k];
+			u = bo_dot(p, g) / bo_dot(g, g);
+			t += u;
+			if (fabs(u) <= 1e-15 * (R[i]->t[1] - R[i]->t[0]))
+				break;
+		}
+		h = e[i] ? t - other : other - t;
+		if (!(h > 1e-6 * (R[i]->t[1] - R[i]->t[0])))
+			return QAWS_STATUS_OUT_OF_RANGE;
+		R[i]->to[e[i]] = t;
+		R[i]->flush[e[i]] = 1;
+		for (j = 0; j < 2; j++)
+			for (m[j] = 0; f[m[j]] != R[i]->f[j]; m[j]++)
+				;
+		if (!bo_arc(c, x[m[0]], x[m[1]], R[i]->r, y[i]))
+			return QAWS_STATUS_UNSUPPORTED_OPERATION;
+		/* its flat end, facing away from the corner: along the edge */
+		for (k = 0; k < 3; k++)
+			g[k] = e[i] ? -g[k] : g[k];
+		st = bo_end(&K, y[i], g);
+		if (st != QAWS_STATUS_OK)
+			goto done;
+	}
+	/* the corner's own ridge point: past where the tangent planes at the contacts meet */
+	memcpy(z, c, sizeof z);
+	for (i = 0; i < 3; i++)
+	{
+		for (k = 0; k < 3; k++)
+			n[i][k] = (x[i][k] - c[k]) / R[0]->r;
+		d[i] = BO_RIDGE * R[0]->r;
+	}
+	if (!bo_planes(z, (double const (*)[3])n, d))
+	{
+		st = QAWS_STATUS_UNSUPPORTED_OPERATION;
+		goto done;
+	}
+	/* two flat triangles a face: its contact, the ridge of one of its two edges, the corner's */
+	for (i = 0; i < 3; i++)
+		for (j = 0; j < 2 && st == QAWS_STATUS_OK; j++)
+		{
+			unsigned int const m = R[i]->f[j] == f[0] ? 0 : R[i]->f[j] == f[1] ? 1 : 2;
+			qaws_vec3 p[4];
+			qaws_scalar const w[4] = { 1, 1, 1, 1 };
+			qaws_surface* s;
+			double u[3], v[3], out[3], in[3];
+			p[0] = p[1] = bo_vec(x[m]), p[2] = bo_vec(y[i] + 10), p[3] = bo_vec(z);
+			for (k = 0; k < 3; k++)
+				u[k] = y[i][10 + k] - x[m][k], v[k] = z[k] - x[m][k], in[k] = (x[0][k] + x[1][k] + x[2][k]) / 3 - x[m][k];
+			bo_cross(out, u, v);
+			if (bo_dot(out, in) > 0)
+				out[0] = -out[0], out[1] = -out[1], out[2] = -out[2];
+			st = bo_net(&s, p, w, 2, 2, 1, NULL, 0);
+			if (st == QAWS_STATUS_OK)
+				st = bo_skin_add(&K, s, out);
+		}
+	if (st == QAWS_STATUS_OK)
+		st = bo_ball_patch(B, &K, c, (double const (*)[3])x, R[0]->r, cv, &base);
+	if (st == QAWS_STATUS_OK)
+		st = bo_skin_solid(B, &K, &S);
+	if (st == QAWS_STATUS_OK && !BO_ROOM(L, more, nmore, capmore))
+		st = QAWS_STATUS_ALLOCATION_FAILURE;
+	if (st == QAWS_STATUS_OK)
+	{
+		L->more[L->nmore].solid = S, L->more[L->nmore].sign = R[0]->sign, L->more[L->nmore++].ball = 1;
+		/* the ball touches the faces in a point each */
+		for (i = 0; i < 3 && st == QAWS_STATUS_OK; i++)
+			st = bo_skip_pair(L, base, B->f[f[i]].base);
+		for (i = 0; i < 4; i++)
+		{
+			if (st == QAWS_STATUS_OK)
+				st = qaws_internal_brep_own_curve(S, cv[i]), cv[i] = NULL;
+		}
+		if (st == QAWS_STATUS_OK)
+			st = qaws_internal_brep_own_surface(S, base), base = NULL;
+		S = NULL;
+	}
+done:
+	for (i = 0; i < K.n; i++)
+		qaws_surface_destroy(K.s[i]);
+	qaws_brep_destroy(S);
+	for (i = 0; i < 4; i++)
+		qaws_curve_destroy(cv[i]);
+	qaws_surface_destroy(base);
+	return st;
+}
+
+/* R's solid cut off at face g, kept on the side the edge is on */
+static qaws_status bo_cut_off(bo const* B, bo_round* R, unsigned int e, unsigned int g, double const* m, double size)
+{
+	bo_face const* f = &B->f[g];
+	qaws_surface const* s = f->base;
+	qaws_surface* own = NULL;
+	qaws_brep_shell *sheet = NULL, *out = NULL;
+	qaws_brep_ops_desc d;
+	int rev = f->rev;
+	qaws_status st = QAWS_STATUS_OK;
+	if (f->flat)
+	{
+		qaws_surface_bilinear_desc b;
+		double u[3] = { 0, 0, 0 }, v[3], p[4][3];
+		unsigned int k;
+		u[fabs(m[0]) < 0.6 ? 0 : fabs(m[1]) < 0.6 ? 1 : 2] = 1;
+		bo_cross(v, m, u), bo_unit(v), bo_cross(u, v, m);
+		for (k = 0; k < 3; k++)
+		{
+			p[0][k] = R->x[e][k] - size * (u[k] + v[k]), p[1][k] = R->x[e][k] + size * (u[k] - v[k]);
+			p[2][k] = R->x[e][k] - size * (u[k] - v[k]), p[3][k] = R->x[e][k] + size * (u[k] + v[k]);
+		}
+		b.p00 = bo_vec(p[0]), b.p10 = bo_vec(p[1]), b.p01 = bo_vec(p[2]), b.p11 = bo_vec(p[3]);
+		st = qaws_surface_create_bilinear(&own, &b);
+		s = own, rev = 0;               /* (u x v is m) */
+	}
+	memset(&d, 0, sizeof d);
+	d.tolerance = (qaws_scalar)B->tol;
+	if (st == QAWS_STATUS_OK)
+		st = qaws_brep_sew(&sheet, NULL, &s, &rev, 1, &d);
+	if (st == QAWS_STATUS_OK && own)
+		st = qaws_internal_brep_own_surface(sheet, own), own = NULL;
+	if (st == QAWS_STATUS_OK)
+		st = qaws_brep_boolean(&out, NULL, R->solid, sheet, R->sign > 0 ? QAWS_BREP_DIFFERENCE : QAWS_BREP_INTERSECTION, &d);
+	if (st == QAWS_STATUS_OK)
+	{
+		qaws_brep_destroy(R->solid);
+		R->solid = out;
+	}
+	qaws_surface_destroy(own);
+	qaws_brep_destroy(sheet);
+	return st;
+}
+
+/* the ball's row at R's end e moved out by far, and how wide it is about the vertex there */
+static int bo_section(bo const* B, bo_round const* R, unsigned int e, double far, double* y, double* wide)
+{
+	double x[3], d[3];
+	unsigned int k;
+	bo_ball b;
+	bo_rail(R, R->t[e], x, d);
+	if (!bo_roll(B, R, 0.5 * (R->t[0] + R->t[1]), 1, &b) || !bo_roll(B, R, R->t[e], 0, &b)
+		|| !bo_row(B, R, R->t[e] + (e ? 1 : -1) * far / sqrt(bo_dot(d, d)), &b, y))
+		return 0;
+	*wide = 0;
+	for (k = 0; k < 3; k++)
+		d[k] = y[3 + k] / y[6];
+	*wide = fmax(fmax(bo_dist(y, R->x[e]), bo_dist(d, R->x[e])), fmax(bo_dist(y + 7, R->x[e]), bo_dist(y + 10, R->x[e])));
+	return 1;
+}
+
+/* how R ends at its vertices: on into the next fillet, into a corner's ball, past the end faces, or at them, where it is
+   to be cut off; its solid, not cut yet */
+static qaws_status bo_round_ends(bo const* B, qaws_brep_shell const* shell, bo_rounds* L, unsigned int at)
+{
+	bo_round* R = &L->a[at];
+	unsigned int e, i, j, k;
+	qaws_status st = QAWS_STATUS_OK;
+	for (e = 0; e < 2 && !R->closed; e++)
+	{
+		double d[3], m[2][3], y[BO_ROW], w, far = 0, past = 0.02 * R->r;
+		unsigned int faces[64], nf = 64, ng = 0, tries;
+		if (R->flush[e])
+			continue;
+		if (qaws_brep_get_vertex_faces(faces, &nf, shell, 64, R->v[e]) != QAWS_STATUS_OK)
+			return QAWS_STATUS_UNSUPPORTED_OPERATION;
+		bo_way_out(B, R, e, d, m);
+		if (R->mate[e] != BO_NONE)
+		{
+			/* past all of the other */
+			bo_round const* Q = &L->a[R->mate[e]];
+			if (!bo_section(B, Q, Q->v[0] == R->v[e] ? 0 : 1, 0, y, &w))
+				return QAWS_STATUS_OUT_OF_RANGE;
+			past = 1.1 * w;
+		}
+		for (tries = 0; tries < 8; tries++)
+		{
+			double need = 0;
+			if (!bo_section(B, R, e, far, y, &w))
+				return QAWS_STATUS_OUT_OF_RANGE;
+			R->size = fmax(R->size, w);
+			for (i = 0, ng = 0; i < nf; i++)
+			{
+				double q[2], n[3], s;
+				if (faces[i] == R->f[0] || faces[i] == R->f[1])
+					continue;
+				bo_closest_in(&B->f[faces[i]], R->x[e], 1, q);
+				bo_outward(&B->f[faces[i]], q, n);
+				s = bo_dot(n, d);
+				if (fabs(s) < 0.05)
+					return QAWS_STATUS_UNSUPPORTED_OPERATION;
+				ng++;
+				for (k = 0; k < 4; k++)
+				{
+					double const* p = y + (k == 0 ? 0 : k == 1 ? 7 : k == 2 ? 10 : 3);
+					double g = 0;
+					for (j = 0; j < 3; j++)
+						g += ((k == 3 ? p[j] / y[6] : p[j]) - R->x[e][j]) * n[j];
+					g = s > 0 ? g : -g;
+					need = fmax(need, g < past ? (past + 0.08 * R->r - g) / fabs(s) : 0);
+				}
+				if (tries == 0 && (s > 0) != (R->sign > 0))
+				{
+					if (R->ncut[e] == BO_ENDS)
+						return QAWS_STATUS_UNSUPPORTED_OPERATION;
+					memcpy(R->m[e][R->ncut[e]], n, sizeof n), R->cut[e][R->ncut[e]++] = faces[i];
+				}
+			}
+			if (need <= 0)
+				break;
+			far += need;
+		}
+		/* an edge ending where nothing else ends it: the ball has nowhere to stop */
+		if (!ng || tries == 8)
+			return QAWS_STATUS_UNSUPPORTED_OPERATION;
+		bo_rail(R, R->t[e], y, d);
+		R->to[e] = R->t[e] + (e ? 1 : -1) * far / sqrt(bo_dot(d, d));
+	}
+	st = bo_round_solid(B, R);
+	for (e = 0; e < 2 && st == QAWS_STATUS_OK; e++)
+	{
+		st = bo_skip_pair(L, R->s[0], B->f[R->f[e]].base);
+		if (st == QAWS_STATUS_OK)
+			st = bo_skip_pair(L, R->s[1 + e], B->f[R->f[e]].base);
+	}
+	return st;
+}
+
+/* where only two rounds meet, and each would stop at the face the other goes along, they go on past the corner until
+   they meet: what both have in common there is a solid of its own */
+static void bo_mates(bo const* B, qaws_brep_shell const* shell, bo_rounds* L)
+{
+	unsigned int i, j, e, g, k;
+	for (i = 0; i < L->n; i++)
+		for (e = 0; e < 2; e++)
+		{
+			unsigned int n = 0, ne = 64, edge[64], real = 0, at = 0, end = 0, stop = 0;
+			bo_round *R = &L->a[i], *Q;
+			for (j = 0; j < L->n; j++)
+				for (g = 0; g < 2; g++)
+					if (!R->closed && !L->a[j].closed && (j != i || g != e) && L->a[j].v[g] == R->v[e])
+						at = j, end = g, n++;
+			Q = &L->a[at];
+			if (n != 1 || at <= i || Q->sign != R->sign || R->flush[e] || Q->flush[end]
+				|| qaws_brep_get_vertex_edges(edge, &ne, shell, 64, R->v[e]) != QAWS_STATUS_OK)
+				continue;
+			for (j = 0; j < ne; j++)
+			{
+				qaws_brep_face_id fa = 0, fb = 0;
+				qaws_brep_get_edge_faces(&fa, &fb, shell, edge[j]);
+				real += fa != fb;
+			}
+			for (k = 0; k < 4 && real == 3; k++)
+			{
+				bo_round const *a = k / 2 ? Q : R, *b = k / 2 ? R : Q;
+				unsigned int const f = b->f[k % 2];
+				double d[3], m[2][3], q[2], o[3];
+				if (f == a->f[0] || f == a->f[1])
+					continue;
+				bo_way_out(B, a, k / 2 ? end : e, d, m);
+				bo_closest_in(&B->f[f], R->x[e], 1, q);
+				bo_outward(&B->f[f], q, o);
+				stop += bo_dot(o, d) * a->sign < 0;
+			}
+			if (stop == 2)
+				R->mate[e] = at, Q->mate[end] = i;
+		}
+}
+
+static void bo_rounds_free(bo_rounds* L)
+{
+	unsigned int i;
+	for (i = 0; i < L->n; i++)
+		qaws_brep_destroy(L->a[i].solid);
+	for (i = 0; i < L->nmore; i++)
+		qaws_brep_destroy(L->more[i].solid);
+	qaws_internal_free(L->a);
+	qaws_internal_free(L->more);
+	qaws_internal_free((void*)L->skip);
+}
+
+qaws_status qaws_brep_fillet(qaws_brep_shell** out_shell, qaws_brep_ops_report* out_report, qaws_brep_shell const* shell,
+	qaws_brep_edge_id const* edges, unsigned int count, qaws_scalar radius, qaws_brep_ops_desc const* desc)
+{
+	bo B;
+	bo_rounds L;
+	qaws_brep_ops_desc d;
+	qaws_brep_shell* S = NULL;
+	unsigned int i, j, e, g;
+	double const r = (double)radius;
+	qaws_status st;
+	bo_clear(out_shell, out_report);
+	if (!out_shell || !shell || !edges || !count || !(r > 0) || !qaws_brep_get_face_count(shell))
+		return QAWS_STATUS_INVALID_ARGUMENT;
+	memset(&L, 0, sizeof L);
+	bo_start(&B, desc);
+	st = bo_add_shell(&B, shell, 0);
+	if (st == QAWS_STATUS_OK)
+	{
+		bo_scale(&B);
+		st = bo_sides(&B);
+	}
+	if (st == QAWS_STATUS_OK)
+		st = bo_rounds_gather(&B, shell, edges, count, r, &L);
+	for (i = 0; i < L.n && st == QAWS_STATUS_OK; i++)
+	{
+		bo_round* R = &L.a[i];
+		/* the ball has to touch both faces inside their sides, away from the ends at least */
+		for (j = 1; j < 4 && st == QAWS_STATUS_OK; j++)
+		{
+			bo_ball b;
+			if (!bo_roll(&B, R, R->t[0] + (R->t[1] - R->t[0]) * j / 4, 1, &b) || !bo_inside(&B, R->f[0], b.q[0]) || !bo_inside(&B, R->f[1], b.q[1]))
+				st = QAWS_STATUS_OUT_OF_RANGE;
+		}
+		for (j = 0; j < L.n; j++)
+			for (e = 0; e < 2; e++)
+				for (g = 0; g < 2 && (i != j || e != g); g++)
+					R->flush[e] = R->flush[e] || bo_goes_on(&B, R, e, &L.a[j], g);
+	}
+	/* three alike at one vertex, and nothing else there: a ball rests in the corner */
+	for (i = 0; i < 2 * L.n && st == QAWS_STATUS_OK; i++)
+	{
+		unsigned int a[3], end[3], n = 0, ne = 64, edge[64], real = 0;
+		unsigned int const v = L.a[i / 2].v[i % 2];
+		for (j = 0; j < 2 * L.n; j++)
+			if (!L.a[j / 2].closed && L.a[j / 2].v[j % 2] == v)
+			{
+				if (n < 3)
+					a[n] = j / 2, end[n] = j % 2;
+				n++;
+				if (L.a[j / 2].sign != L.a[i / 2].sign)
+					st = QAWS_STATUS_UNSUPPORTED_OPERATION;
+			}
+		if (st != QAWS_STATUS_OK || n != 3 || a[0] != i / 2 || end[0] != i % 2 || L.a[a[0]].flush[end[0]] || L.a[a[1]].sign != L.a[a[0]].sign || L.a[a[2]].sign != L.a[a[0]].sign
+			|| qaws_brep_get_vertex_edges(edge, &ne, shell, 64, v) != QAWS_STATUS_OK)
+			continue;
+		for (j = 0; j < ne; j++)
+		{
+			qaws_brep_face_id fa = 0, fb = 0;
+			qaws_brep_get_edge_faces(&fa, &fb, shell, edge[j]);
+			real += fa != fb;
+		}
+		if (real == 3)
+			st = bo_corner_solid(&B, &L, a, end);
+	}
+	bo_mates(&B, shell, &L);
+	for (i = 0; i < L.n && st == QAWS_STATUS_OK; i++)
+		st = bo_round_ends(&B, shell, &L, i);
+	memset(&d, 0, sizeof d);
+	d.tolerance = (qaws_scalar)B.tol;
+	for (i = 0; i < L.n && st == QAWS_STATUS_OK; i++)
+		for (e = 0; e < 2 && st == QAWS_STATUS_OK; e++)
+			if (L.a[i].mate[e] != BO_NONE && L.a[i].mate[e] > i)
+			{
+				if (!BO_ROOM(&L, more, nmore, capmore))
+					st = QAWS_STATUS_ALLOCATION_FAILURE;
+				else
+				{
+					memset(&L.more[L.nmore], 0, sizeof *L.more);
+					L.more[L.nmore].sign = L.a[i].sign;
+					st = qaws_brep_boolean(&L.more[L.nmore++].solid, NULL, L.a[i].solid, L.a[L.a[i].mate[e]].solid, QAWS_BREP_INTERSECTION, &d);
+				}
+			}
+	for (i = 0; i < L.n && st == QAWS_STATUS_OK; i++)
+		for (e = 0; e < 2; e++)
+			for (j = 0; j < L.a[i].ncut[e] && st == QAWS_STATUS_OK; j++)
+				st = bo_cut_off(&B, &L.a[i], e, L.a[i].cut[e][j], L.a[i].m[e][j], 3 * (L.a[i].size + r));
+	/* neighbours' surfaces run into one another without an angle, or touch in a point */
+	for (i = 0; i < L.n && st == QAWS_STATUS_OK; i++)
+	{
+		for (j = i + 1; j < L.n && st == QAWS_STATUS_OK; j++)
+			for (e = 0; e < 4 && st == QAWS_STATUS_OK; e++)
+				if (L.a[i].v[e / 2] == L.a[j].v[e % 2] && L.a[i].flush[e / 2] && L.a[j].flush[e % 2])
+					st = bo_skip_pair(&L, L.a[i].s[0], L.a[j].s[0]);
+		for (j = 0; j < L.nmore && st == QAWS_STATUS_OK; j++)
+		{
+			if (!L.more[j].ball)
+				continue;
+			qaws_surface const* s = NULL;
+			qaws_brep_get_face_surface(&s, L.more[j].solid, qaws_brep_get_face_count(L.more[j].solid) - 1);
+			st = bo_skip_pair(&L, L.a[i].s[0], qaws_internal_trim_base(s));
+		}
+	}
+	memset(&d, 0, sizeof d);
+	if (desc)
+		d = *desc;
+	d.tolerance = (qaws_scalar)B.tol;
+	for (i = 0; i < L.n + L.nmore && st == QAWS_STATUS_OK; i++)
+	{
+		qaws_brep_ops_report rep;
+		qaws_brep_shell* N = NULL;
+		double const sign = i < L.n ? L.a[i].sign : L.more[i - L.n].sign;
+		st = bo_boolean(&N, &rep, S ? S : shell, i < L.n ? L.a[i].solid : L.more[i - L.n].solid, sign > 0 ? QAWS_BREP_DIFFERENCE : QAWS_BREP_UNION, &d, L.skip, L.nskip);
+		qaws_brep_destroy(S);
+		S = N;
+		if (out_report && st == QAWS_STATUS_OK)
+		{
+			out_report->tolerance = rep.tolerance;
+			out_report->gap = rep.gap > out_report->gap ? rep.gap : out_report->gap;
+			out_report->cut_count += rep.cut_count, out_report->overlap_count += rep.overlap_count;
+		}
+	}
+	/* an added part's flat ends, and what is left where one was cut off, go on from the faces round them */
+	for (i = 0; i < L.n && L.a[i].sign > 0 && !L.a[i].ncut[0] && !L.a[i].ncut[1]; i++)
+		;
+	if (i < L.n && st == QAWS_STATUS_OK)
+	{
+		qaws_brep_shell* N = NULL;
+		st = qaws_brep_merge_faces(&N, NULL, S, &d);
+		qaws_brep_destroy(S);
+		S = N;
+	}
+	bo_rounds_free(&L);
+	bo_free(&B);
+	if (st != QAWS_STATUS_OK)
+	{
+		qaws_brep_destroy(S);
+		bo_clear(NULL, out_report);
+		return st;
+	}
+	*out_shell = S;
+	return QAWS_STATUS_OK;
 }

@@ -655,13 +655,15 @@ static qaws_status ex_composite(qaws_curve const* c, qaws_scalar t0, qaws_scalar
 {
 	qaws_composite_impl const* impl = (qaws_composite_impl const*)c->impl;
 	qaws_scalar u0, u1;
-	unsigned int s0 = qaws_internal_find_span(&u0, c, t0);
-	unsigned int s1 = qaws_internal_find_span(&u1, c, t1);
-	unsigned int s, n = 0, i;
+	unsigned int s0, s1, s, n = 0, i;
 	qaws_curve** parts;
 	qaws_composite_desc d;
 	qaws_status st = QAWS_STATUS_OK;
 
+	t0 = ex_snap_boundary(c, t0);
+	t1 = ex_snap_boundary(c, t1);
+	s0 = qaws_internal_find_span(&u0, c, t0);
+	s1 = qaws_internal_find_span(&u1, c, t1);
 	if (s1 > s0 && u1 <= QAWS_ZERO) { s1--; u1 = QAWS_ONE; }
 	parts = (qaws_curve**)qaws_internal_malloc(qaws_internal_mul2(sizeof(qaws_curve*), (s1 - s0 + 1)));
 	if (!parts) return QAWS_STATUS_ALLOCATION_FAILURE;

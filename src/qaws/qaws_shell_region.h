@@ -93,7 +93,10 @@ typedef struct qaws_shell_face_desc
    point off its trimmed face: INVALID_ARGUMENT. */
 qaws_status qaws_shell_atlas_create_trimmed(qaws_shell_atlas** out_atlas, qaws_shell_face_desc const* faces, unsigned int face_count,
 	qaws_scalar tolerance);
-/* The atlas of a B-rep shell's faces. */
+/* The atlas of a B-rep shell's faces, trimmed ones by their loops. Surfaces
+   whose own normals disagree across an edge (a shell with some faces
+   reversed) are INVALID_ARGUMENT, as above; UNSUPPORTED_OPERATION for a face
+   trimmed by holes only, without an outer loop. */
 qaws_status qaws_shell_atlas_create_from_brep(qaws_shell_atlas** out_atlas, qaws_brep_shell const* shell, qaws_scalar tolerance);
 void qaws_shell_atlas_destroy(qaws_shell_atlas* atlas);
 /* An exact 2D Boolean for the atlas's region Booleans (qaws_surface_region.h):

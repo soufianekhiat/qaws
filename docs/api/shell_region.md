@@ -418,6 +418,10 @@ unsigned int qaws_shell_atlas_get_edge_count(qaws_shell_atlas const* atlas);
 - `tolerance`: the distance in space at which sides coincide; 0 = 1e-7 of
   the shell's size (1e-4 in float). `INVALID_ARGUMENT` when faces meet
   oriented oppositely, or a trim loop does not close.
+- `create_from_brep`: the shell's faces, trimmed ones by their loops. Surfaces
+  whose own normals disagree across an edge (some faces reversed) are
+  `INVALID_ARGUMENT`; a face trimmed by holes only, without an outer loop,
+  `UNSUPPORTED_OPERATION`.
 - `create_trimmed`: sides meet any other face's sides where they coincide
   in space, whatever their parametrisations; T-junctions are split.
 - `set_exact_boolean`: the exact 2D Boolean (`qaws_region_boolean_fn`,

@@ -21,6 +21,8 @@ qaws_status qaws_internal_brep_own_surface(qaws_brep_shell* shell, qaws_surface*
 qaws_status qaws_internal_brep_own_curve(qaws_brep_shell* shell, qaws_curve* curve);
 /* the shell also holds what `from` owns */
 qaws_status qaws_internal_brep_share(qaws_brep_shell* shell, qaws_brep_shell const* from);
+/* the edge's curve in space, NULL when it has none */
+qaws_curve const* qaws_internal_brep_edge_curve(qaws_brep_shell const* shell, qaws_brep_edge_id edge);
 int qaws_internal_brep_face_reversed(qaws_brep_shell const* shell, qaws_brep_face_id face);
 /* the curve's spans, those inside a composite's segments among them: their count, and their count + 1 ends (out may be
    NULL) */

@@ -2,7 +2,7 @@
 
 Operations on B-rep shells ([brep.md](brep.md)): faces sewn into a shell,
 Booleans of two solids, a solid cut by a sheet, faces that are parts of one
-surface merged.
+surface merged, faces trimmed by their edges, edges rounded by a rolling ball.
 
 Names are shown without precision suffix; each exists as `_f32` and `_f64`
 (see [precision.md](precision.md)).
@@ -97,3 +97,51 @@ those over the same surface, and those on one plane, over a quad made for
 them. Edges running straight on from one another at a vertex nothing else
 meets become one too. Faces meeting where a surface closes on itself stay
 apart.
+
+## qaws_brep_rebuild_trims
+
+```c
+qaws_status qaws_brep_rebuild_trims(qaws_brep_shell** out_shell, qaws_brep_ops_report* out_report,
+	qaws_brep_shell const* shell, qaws_brep_ops_desc const* desc);
+```
+
+For a shell put together from whole surfaces and edges with curves in space
+(an edge without a curve runs straight): each edge is laid on its faces'
+surfaces as (u, v) curves, and each face trimmed by them.
+
+- A face is what its edges go round: on their left, seen from outside, where
+  they are listed with orientation +1. Trims the faces have are not read.
+- A face lying across where its surface closes on itself comes out as the
+  parts on either side.
+- `QAWS_STATUS_INVALID_ARGUMENT` for an edge farther than the tolerance from a
+  face it is listed on, or running through a pole of it (it may end there).
+  `QAWS_STATUS_INVALID_TOPOLOGY` when a face's edges do not go round one side
+  of it.
+
+## qaws_brep_fillet
+
+```c
+qaws_status qaws_brep_fillet(qaws_brep_shell** out_shell, qaws_brep_ops_report* out_report,
+	qaws_brep_shell const* shell, qaws_brep_edge_id const* edges, unsigned int count,
+	qaws_scalar radius, qaws_brep_ops_desc const* desc);
+```
+
+The closed shell with edges rounded by a ball of the radius rolling along
+them, touching both faces: material taken away along convex edges, added along
+concave ones. The new faces are NURBS surfaces, exact arcs across, fitted
+along to the tolerance.
+
+- Edges running straight on from one asked for, their faces too, are rounded
+  with it.
+- Two rounded edges meeting at a corner meet in a crease. Where a corner's
+  three edges are all rounded, all convex or all concave, the ball's own
+  surface closes it. Rounds overlapping one another cross in a ridge.
+- A convex and a concave edge meeting at a corner cannot be rounded in one
+  call (`QAWS_STATUS_UNSUPPORTED_OPERATION`): round one, then the other.
+- `QAWS_STATUS_OUT_OF_RANGE` when the ball does not fit: it touches a face
+  outside its sides, or finds no place. `QAWS_STATUS_INVALID_ARGUMENT` for an
+  edge without two faces meeting at an angle.
+  `QAWS_STATUS_UNSUPPORTED_OPERATION` for an end the ball cannot stop at (a
+  face there nearly along the edge, or none).
+- In single precision, rounds touching several faces at one point can be
+  refused with `QAWS_STATUS_INVALID_TOPOLOGY`; use double precision there.

@@ -18,6 +18,7 @@
 #include "qaws_triangulate.h"
 #include "qaws_operations.h"
 #include "qaws_path.h"
+#include "internal/qaws_internal_surface.h"
 #include "internal/qaws_internal_surface_region.h"
 #include <stdlib.h>
 #include <string.h>
@@ -1208,20 +1209,49 @@ qaws_status qaws_shell_atlas_create(qaws_shell_atlas** out_atlas, qaws_surface c
 
 qaws_status qaws_shell_atlas_create_from_brep(qaws_shell_atlas** out_atlas, qaws_brep_shell const* shell, qaws_scalar tolerance)
 {
-	unsigned int n, i;
-	qaws_surface const** s;
+	unsigned int n, i, l, loops = 0;
+	qaws_shell_face_desc* f;
+	qaws_path_2d* t = NULL;
 	qaws_status st = QAWS_STATUS_OK;
 	if (!shell || !out_atlas)
 		return QAWS_STATUS_INVALID_ARGUMENT;
 	n = qaws_brep_get_face_count(shell);
-	s = (qaws_surface const**)qaws_internal_malloc(qaws_internal_mul2(sizeof(qaws_surface const*), (n + 1)));
-	if (!s)
+	f = (qaws_shell_face_desc*)qaws_internal_zalloc((size_t)n + 1, sizeof(qaws_shell_face_desc));
+	if (!f)
 		return QAWS_STATUS_ALLOCATION_FAILURE;
 	for (i = 0; i < n && st == QAWS_STATUS_OK; i++)
-		st = qaws_brep_get_face_surface(&s[i], shell, i);
+	{
+		st = qaws_brep_get_face_surface(&f[i].surface, shell, i);
+		if (st == QAWS_STATUS_OK)
+			loops += f[i].trim_count = qaws_internal_trim_loop_count(f[i].surface);
+	}
+	if (st == QAWS_STATUS_OK && loops)
+	{
+		t = (qaws_path_2d*)qaws_internal_zalloc(loops, sizeof(qaws_path_2d));
+		if (!t)
+			st = QAWS_STATUS_ALLOCATION_FAILURE;
+	}
+	for (i = 0, loops = 0; i < n && st == QAWS_STATUS_OK; i++)
+	{
+		int outer = 0;
+		if (!f[i].trim_count)
+			continue;
+		f[i].trims = t + loops;
+		for (l = 0; l < f[i].trim_count; l++, loops++)
+		{
+			int out = 0;
+			t[loops].curves = qaws_internal_trim_loop(&t[loops].curve_count, &out, f[i].surface, l);
+			t[loops].closed = 1;
+			outer |= out;
+		}
+		if (!outer)     /* its domain with holes: a face of an atlas has its domain's sides or loops */
+			st = QAWS_STATUS_UNSUPPORTED_OPERATION;
+		f[i].surface = qaws_internal_trim_base(f[i].surface);
+	}
 	if (st == QAWS_STATUS_OK)
-		st = qaws_shell_atlas_create(out_atlas, s, n, tolerance);
-	qaws_internal_free(s);
+		st = qaws_shell_atlas_create_trimmed(out_atlas, f, n, tolerance);
+	qaws_internal_free(t);
+	qaws_internal_free(f);
 	return st;
 }
 

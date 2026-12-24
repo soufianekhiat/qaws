@@ -275,6 +275,11 @@ qaws_status qaws_internal_brep_share(qaws_brep_shell* shell, qaws_brep_shell con
 	return st;
 }
 
+qaws_curve const* qaws_internal_brep_edge_curve(qaws_brep_shell const* shell, qaws_brep_edge_id edge)
+{
+	return shell && edge < shell->edge_count ? shell->edges[edge].curve_3d : NULL;
+}
+
 int qaws_internal_brep_face_reversed(qaws_brep_shell const* shell, qaws_brep_face_id face)
 {
 	return shell->faces[face].is_reversed;
@@ -850,22 +855,68 @@ static double brep_strip(qaws_surface const* s, double u0, double u, double widt
 	return sum;
 }
 
-/* that integral over the face's trimmed domain: round its loops, by Green's theorem */
-static double brep_face_integral(qaws_surface const* surface, double const* o, int area)
+typedef struct brep_flow {
+	qaws_surface const* base;
+	double const* o;
+	double u0, width;
+	int area;
+	double turn;                    /* the (u, v) area to the curve's left, summed */
+} brep_flow;
+
+/* the share of a loop's curve from a to a + w: that strip's integral by dv; NULL is the domain's side u = u0 + width by v */
+static double brep_flow_part(brep_flow* f, qaws_curve const* g, double a, double w)
 {
 	static double const node[5] = { -0.90617984593866399, -0.53846931010568309, 0, 0.53846931010568309, 0.90617984593866399 };
 	static double const weight[5] = { 0.23692688505618909, 0.47862867049936647, 0.56888888888888889, 0.47862867049936647, 0.23692688505618909 };
+	double sum = 0;
+	unsigned int k;
+	for (k = 0; k < 5; k++) {
+		qaws_eval_result_2d r;
+		double d;
+		memset(&r, 0, sizeof(r));
+		if (g)
+			qaws_curve_evaluate_2d(&r, g, (qaws_scalar)(a + w * (0.5 + 0.5 * node[k])), QAWS_EVAL_FLAG_POSITION | QAWS_EVAL_FLAG_D1);
+		else
+			r.position.x = (qaws_scalar)(f->u0 + f->width), r.position.y = (qaws_scalar)(a + w * (0.5 + 0.5 * node[k])), r.d1.y = 1;
+		d = 0.5 * w * weight[k] * (double)r.d1.y;
+		f->turn += d * ((double)r.position.x - f->u0);
+		sum += d * brep_strip(f->base, f->u0, (double)r.position.x, f->width, (double)r.position.y, f->o, f->area);
+	}
+	return sum;
+}
+
+/* the same in halves until they add up to the whole (value, within tol): next to a pole a curve turns fast, a
+   surface of many spans has as many bends */
+static double brep_flow_fine(brep_flow* f, qaws_curve const* g, double a, double w, double value, double tol, unsigned int depth)
+{
+	double const x = brep_flow_part(f, g, a, 0.5 * w), y = brep_flow_part(f, g, a + 0.5 * w, 0.5 * w);
+	/* (its own rounding is as near as they get) */
+	if (!depth || !(fabs(x + y - value) > tol + (QAWS_SCALAR_IS_FLOAT ? 4e-6 : 1e-14) * fabs(value)))
+		return x + y;
+	return brep_flow_fine(f, g, a, 0.5 * w, x, tol, depth - 1) + brep_flow_fine(f, g, a + 0.5 * w, 0.5 * w, y, tol, depth - 1);
+}
+
+/* that integral over the face's trimmed domain: round its loops, by Green's theorem */
+static double brep_face_integral(qaws_surface const* surface, double const* o, int area)
+{
+	double const rel = QAWS_SCALAR_IS_FLOAT ? 1e-6 : 1e-9;
 	qaws_surface const* base = qaws_internal_trim_base(surface);
 	unsigned int const loops = qaws_internal_trim_loop_count(surface);
 	qaws_range ru, rv;
-	double u0, u1, v0, v1, total = 0;
-	unsigned int l, c, s, i, k;
+	brep_flow f;
+	double u0, u1, v0, v1, tol, total = 0;
+	unsigned int l, c, s, i;
 	int outer = 0;
 	if (!base)
 		base = surface;
 	ru = qaws_surface_get_u_range(base);
 	rv = qaws_surface_get_v_range(base);
 	u0 = (double)ru.min_value, u1 = (double)ru.max_value, v0 = (double)rv.min_value, v1 = (double)rv.max_value;
+	/* what to be right to: a share of the surface's own area, times its size for a volume */
+	f.base = base, f.o = o, f.u0 = u0, f.width = u1 - u0, f.area = 1;
+	tol = rel * brep_flow_part(&f, NULL, v0, v1 - v0);
+	tol *= area ? 1 : sqrt(tol / rel);
+	f.area = area;
 	for (l = 0; l < loops; l++) {
 		unsigned int count = 0;
 		int out = 0;
@@ -874,33 +925,33 @@ static double brep_face_integral(qaws_surface const* surface, double const* o, i
 		outer |= out;
 		for (c = 0; c < count; c++) {
 			qaws_curve const* g = curves[c];
-			unsigned int const spans = qaws_internal_curve_spans(NULL, g), per = spans < 16 ? (16 + spans - 1) / spans : 1;
-			double* at = (double*)qaws_internal_malloc(qaws_internal_mul2(sizeof(double), (size_t)spans + 1));
+			unsigned int const spans = qaws_internal_curve_spans(NULL, g), per = spans < 8 ? (8 + spans - 1) / spans : 1;
+			double* at = (double*)qaws_internal_malloc(qaws_internal_mul2(sizeof(double), (size_t)spans * (per + 1) + 1));
+			double* part = at ? at + spans + 1 : NULL;
 			if (!at)
 				return NAN;
 			qaws_internal_curve_spans(at, g);
+			f.turn = 0;
 			for (s = 0; s < spans; s++)
 				for (i = 0; i < per; i++) {
-					double const a = at[s], w = (at[s + 1] - a) / per;
-					for (k = 0; k < 5; k++) {
-						qaws_eval_result_2d r;
-						double d;
-						memset(&r, 0, sizeof(r));
-						qaws_curve_evaluate_2d(&r, g, (qaws_scalar)(a + w * (i + 0.5 + 0.5 * node[k])), QAWS_EVAL_FLAG_POSITION | QAWS_EVAL_FLAG_D1);
-						d = 0.5 * w * weight[k] * (double)r.d1.y;
-						turn += d * ((double)r.position.x - u0);
-						sum += d * brep_strip(base, u0, (double)r.position.x, u1 - u0, (double)r.position.y, o, area);
-					}
+					double const w = (at[s + 1] - at[s]) / per;
+					part[s * per + i] = brep_flow_part(&f, g, at[s] + w * i, w);
+				}
+			turn += f.turn;
+			for (s = 0; s < spans; s++)
+				for (i = 0; i < per; i++) {
+					double const w = (at[s + 1] - at[s]) / per;
+					sum += brep_flow_fine(&f, g, at[s] + w * i, w, part[s * per + i], tol / (spans * per), 6);
 				}
 			qaws_internal_free(at);
 		}
 		total += (turn > 0) == (out != 0) ? sum : -sum;
 	}
-	if (!outer)
-		for (i = 0; i < 16; i++)
-			for (k = 0; k < 5; k++)
-				total += 0.5 * (v1 - v0) / 16 * weight[k]
-					* brep_strip(base, u0, u1, u1 - u0, v0 + (v1 - v0) * (i + 0.5 + 0.5 * node[k]) / 16, o, area);
+	if (!outer) {
+		double const w = (v1 - v0) / 8;
+		for (i = 0; i < 8; i++)
+			total += brep_flow_fine(&f, NULL, v0 + w * i, w, brep_flow_part(&f, NULL, v0 + w * i, w), tol / 8, 7);
+	}
 	return total;
 }
 
