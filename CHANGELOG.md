@@ -108,7 +108,7 @@ a new order, and the binary interface changes. Release notes:
 - Inspection: area, bounds, Gaussian and mean curvature, tessellation,
   guaranteed enclosures of S, S_u, S_v and the second derivatives over a
   parameter box (`qaws_surface_enclose`), revolved, extruded, ruled and bilinear
-  surfaces included, and arcs among the curves.
+  surfaces included, and arcs and composites among the curves.
 - Surface / surface intersection curves by marching with Newton refinement
   (`qaws_surface_intersect.h`).
 - Export to Wavefront OBJ (`qaws_surface_export_obj`).

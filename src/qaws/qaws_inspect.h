@@ -423,7 +423,7 @@ qaws_status qaws_surface_enclose(
    window - a Hermite or uniform Catmull-Rom span its Bezier points, in intervals - blossomed over the interval's part in
    the span, every operation rounded outward, the quotient rule for rational curves. Bezier, rational Bezier, B-spline,
    NURBS (positive weights), Hermite, uniform Catmull-Rom and borrowed spline curves of degree at most 15; arcs, their
-   sines and cosines by their series;
+   sines and cosines by their series; composites of these;
    QAWS_STATUS_UNSUPPORTED_OPERATION for other curves, QAWS_STATUS_NUMERICAL_FAILURE where a weight's range reaches 0,
    QAWS_STATUS_INVALID_ARGUMENT for an interval empty, not finite or past the range, an order past 3. */
 qaws_status qaws_curve_enclose(

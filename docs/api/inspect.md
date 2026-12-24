@@ -571,7 +571,7 @@ Bernstein's hull bounds the polynomial parts, interval arithmetic and the quotie
 - `qaws_curve_enclose`, slots of `dim` doubles: `[0 .. dim-1]` C; order >= 1: `[dim .. 2dim-1]` C'; order >= 2:
   `[2dim .. 3dim-1]` C''; order 3: `[3dim .. 4dim-1]` C''' (unbounded over a joint of spans that may be less than C2). Hermite and uniform Catmull-Rom spans use their Bezier points, in intervals.
   Bezier, rational Bezier, B-spline, NURBS (positive weights), Hermite, uniform Catmull-Rom and borrowed spline
-  curves of degree at most 15; arcs, sines and cosines by their series.
+  curves of degree at most 15; arcs, sines and cosines by their series; composites of these.
 - Errors: `QAWS_STATUS_UNSUPPORTED_OPERATION` for other surfaces / curves; `QAWS_STATUS_NUMERICAL_FAILURE` where a
   weight's range reaches 0; `QAWS_STATUS_INVALID_ARGUMENT` for a box or interval that is empty, not finite or past
   the domain, or an order past 3.

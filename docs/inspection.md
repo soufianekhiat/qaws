@@ -130,7 +130,7 @@ operation rounded outward: wider than the true ranges, never narrower, and
 shrinking with the interval.
 
 - Curves: Bezier, rational Bezier, B-spline, NURBS (positive weights),
-  Hermite, uniform Catmull-Rom and borrowed splines of degree at most 15; arcs.
+  Hermite, uniform Catmull-Rom and borrowed splines of degree at most 15; arcs; composites of these.
 - Surfaces: Bezier, B-spline, NURBS (positive weights) and borrowed spline
   surfaces of degree at most 15; bilinear patches, and extrusions, ruled
   surfaces and surfaces of revolution made from the curves above. The third

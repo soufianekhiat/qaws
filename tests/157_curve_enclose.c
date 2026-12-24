@@ -221,6 +221,41 @@ int test_157_curve_enclose_main(void)
 				&& fabs(lo[1] + 3) < 20 * eps && fabs(hi[1] - 1) < 20 * eps, "a whole turn's ranges are the circle's box");
 			TEST_ASSERT(qaws_curve_enclose(lo, hi, arc, 0.3, 0.3, 2) == QAWS_STATUS_OK && hi[0] - lo[0] < 1e-14, "a point's range is rounding wide");
 		}
+		/* a composite of the arc and a quarter of it: each part's ranges are its own curve's, a unit of the composite's
+		   parameter to it, and an interval over the joint holds both sides */
+		{
+			qaws_curve *part[2] = { NULL, NULL }, *all = NULL;
+			qaws_composite_desc cd;
+			double worst = 0, wide = 0, own_lo[12], own_hi[12];
+			qaws_curve_create_arc(&part[0], &ad);
+			seg.angle_end = 2.75;
+			qaws_curve_create_arc(&part[1], &ad);
+			memset(&cd, 0, sizeof cd);
+			cd.dimension = QAWS_DIMENSION_2D, cd.segments = part, cd.segment_count = 2;
+			TEST_ASSERT(qaws_curve_create_composite(&all, &cd) == QAWS_STATUS_OK, "a composite of arcs");
+			for (k = 0; k < 32 && all; k++)
+			{
+				double const len = k < 16 ? 14 : 3.5, a = (k % 16 + 0.5) / 17.0, b = a + 1 / 17.0;     /* (off the joint, which is both's) */
+				double f = 1;
+				unsigned int q;
+				if (qaws_curve_enclose(lo, hi, all, k / 16 + a, k / 16 + b, 3) != QAWS_STATUS_OK
+					|| qaws_curve_enclose(own_lo, own_hi, part[k / 16], a * len, b * len, 3) != QAWS_STATUS_OK)
+					worst = INFINITY;
+				for (q = 0; q < 8; q++)
+				{
+					f *= q && q % 2 == 0 ? len : 1;
+					worst = fmax(worst, fmax(fabs(lo[q] - f * own_lo[q]), fabs(hi[q] - f * own_hi[q])) / f);
+					wide = fmax(wide, (hi[q] - lo[q]) / f);
+				}
+			}
+			TEST_ASSERT(worst < (sizeof(qaws_scalar) == sizeof(double) ? 1e-13 : 1e-5) && wide < 1.8, "a composite's ranges are its parts' own");
+			TEST_ASSERT(all && qaws_curve_enclose(lo, hi, all, 0.99, 1.01, 0) == QAWS_STATUS_OK && lo[0] < 1 + 2 * cos(8.0) + 1e-6 && hi[0] > 1 + 2 * cos(1.0) - 1e-6,
+				"over a joint both parts");
+			if (all)
+				qaws_curve_destroy(all);
+			else
+				qaws_curve_destroy(part[0]), qaws_curve_destroy(part[1]);
+		}
 		qaws_curve_destroy(arc);
 	}
 	/* order 3: C''' against differences of C'', on every curve; unbounded over the circle's double knot */
