@@ -15,6 +15,7 @@ qaws_surface_curve* c;
 qaws_surface_curve_create_geodesic(&c, surface, a_uv, b_uv, 0);           /* geodesic from a to b */
 qaws_surface_curve_create_geodesic_ray(&c, surface, p_uv, dir_uv, len, 0); /* from p along dir */
 qaws_surface_curve_create_geodesic_arc(&c, surface, centre_uv, r, a0, a1, 0); /* geodesic circle arc */
+qaws_surface_curve_create_bezier(&c, surface, controls_uv, 4, 0);         /* Bezier curve, geodesics for its lines */
 qaws_surface_curve_create_uv(&c, surface, uv_curve);                       /* a curve drawn in (u, v) */
 
 qaws_surface_curve_get_uv(c);              /* its (u, v) image: a qaws 2D curve */
@@ -972,6 +973,8 @@ qaws_status qaws_surface_curve_create_geodesic_ray(qaws_surface_curve** out_curv
 	qaws_vec2 direction, qaws_scalar length, qaws_scalar tolerance);
 qaws_status qaws_surface_curve_create_geodesic_arc(qaws_surface_curve** out_curve, qaws_surface const* surface, qaws_vec2 centre,
 	qaws_scalar radius, qaws_scalar angle0, qaws_scalar angle1, qaws_scalar tolerance);
+qaws_status qaws_surface_curve_create_bezier(qaws_surface_curve** out_curve, qaws_surface const* surface, qaws_vec2 const* controls,
+	unsigned int control_count, qaws_scalar tolerance);
 qaws_status qaws_surface_curve_create_offset(qaws_surface_curve** out_curve, qaws_surface_curve const* base, qaws_scalar distance,
 	qaws_scalar tolerance);
 void qaws_surface_curve_destroy(qaws_surface_curve* curve);
@@ -991,6 +994,14 @@ qaws_status qaws_surface_curve_evaluate(qaws_vec2* out_uv, qaws_vec3* out_point,
   and must outlive it.
 - `create_geodesic_arc`: angles in radians, a full turn closes the circle;
   `INVALID_ARGUMENT` past the injectivity radius (the circle crosses itself).
+- `create_bezier`: de Casteljau's construction with geodesics for its straight
+  lines, each run the share t of its length; on a plane the Bezier curve. It
+  leaves the first control along the first leg and reaches the last along the
+  last one, so two curves join smoothly where those legs make one geodesic. A
+  control a period over in a closed direction makes its leg go round. 2 to
+  `QAWS_SURFACE_CURVE_BEZIER_CONTROLS` (64) controls, not all one point; t from
+  0 to 1 runs evenly over the (u, v) image's range. `NUMERICAL_FAILURE` where a
+  geodesic is not found.
 - `create_offset`: the base must be G1; positive distance to the left of
   travel about S_u x S_v.
 - `get_uv`: the (u, v) image, owned by the surface curve; its range from

@@ -105,6 +105,22 @@ qaws_status qaws_surface_curve_create_geodesic_ray(qaws_surface_curve** out_curv
 qaws_status qaws_surface_curve_create_geodesic_arc(qaws_surface_curve** out_curve, qaws_surface const* surface, qaws_vec2 centre,
 	qaws_scalar radius, qaws_scalar angle0, qaws_scalar angle1, qaws_scalar tolerance);
 
+/* The Bezier curve of controls (parameter points) on the surface: de
+   Casteljau's construction with geodesics for its straight lines, each run
+   the share t of its length (Park and Ravani 1995); on a plane the Bezier
+   curve. The geodesics are those of qaws_surface_curve_create_geodesic; the
+   legs go to the controls as given, so that one a period over in a closed
+   direction goes round. It starts at the first control along the first leg and
+   ends at the last along the last one, its speed there the degree times the leg's
+   length. Smooth between, as long as no geodesic of the construction runs
+   past where it stops being the shortest. Kept as a curve drawn in (u, v), t
+   from 0 to 1 spread evenly over that image's range. 2 to
+   QAWS_SURFACE_CURVE_BEZIER_CONTROLS controls, not all one point
+   (INVALID_ARGUMENT); NUMERICAL_FAILURE where a geodesic is not found. */
+#define QAWS_SURFACE_CURVE_BEZIER_CONTROLS 64
+qaws_status qaws_surface_curve_create_bezier(qaws_surface_curve** out_curve, qaws_surface const* surface, qaws_vec2 const* controls,
+	unsigned int control_count, qaws_scalar tolerance);
+
 /* The geodesic offset of a curve: each point carried the surface distance
    |distance| along the geodesic leaving the base square to it, to the left
    of travel (about S_u x S_v) for a positive distance, to the right for a

@@ -752,12 +752,42 @@ qaws_status qaws_surface_curve_create_geodesic_ray(qaws_surface_curve** out_curv
 	return sg_ray_to(out_curve, surface, p, direction, length, tolerance, NULL);
 }
 
+/* the geodesic from a to b: its angle and length, from the chord, or by continuation along it. NUMERICAL_FAILURE when none is found */
+static qaws_status sg_between(sg_ctx const* c, double const* a, double const* b, double* th, double* L)
+{
+	double const d[2] = { b[0] - a[0], b[1] - a[1] };
+	unsigned int m, j;
+	int ok;
+	qaws_status st = sg_angle(c, a[0], a[1], d, th);
+	if (st != QAWS_STATUS_OK)
+		return st;
+	*L = sg_chord_length(c, a, b);
+	ok = sg_newton(c, a, b, th, L);
+	for (m = 8; m <= 256 && !ok; m *= 4)
+	{
+		/* the targets a + l (b - a) */
+		double t2 = *th, L2;
+		if (sg_angle(c, a[0], a[1], d, &t2) != QAWS_STATUS_OK)
+			break;
+		ok = 1;
+		for (j = 1; j <= m && ok; j++)
+		{
+			double tg[2], lam = (double)j / m;
+			tg[0] = a[0] + lam * d[0]; tg[1] = a[1] + lam * d[1];
+			L2 = j == 1 ? sg_chord_length(c, a, tg) : *L * lam / ((double)(j - 1) / m);
+			ok = sg_newton(c, a, tg, &t2, &L2);
+			*th = t2;
+			*L = L2;
+		}
+	}
+	return ok ? QAWS_STATUS_OK : QAWS_STATUS_NUMERICAL_FAILURE;
+}
+
 qaws_status qaws_surface_curve_create_geodesic(qaws_surface_curve** out_curve, qaws_surface const* surface, qaws_vec2 a,
 	qaws_vec2 b, qaws_scalar tolerance)
 {
 	sg_ctx ctx;
-	double pa[2], pb[2], d[2], th, L;
-	int ok;
+	double pa[2], pb[2], th, L;
 	qaws_status st;
 	if (!surface || !out_curve)
 		return QAWS_STATUS_INVALID_ARGUMENT;
@@ -765,36 +795,10 @@ qaws_status qaws_surface_curve_create_geodesic(qaws_surface_curve** out_curve, q
 	if ((st = sg_init(&ctx, surface, (double)tolerance)) != QAWS_STATUS_OK)
 		return st;
 	pa[0] = (double)a.x; pa[1] = (double)a.y; pb[0] = (double)b.x; pb[1] = (double)b.y;
-	d[0] = pb[0] - pa[0]; d[1] = pb[1] - pa[1];
-	if (!(hypot(d[0], d[1]) > 0))
+	if (!(hypot(pb[0] - pa[0], pb[1] - pa[1]) > 0))
 		return QAWS_STATUS_INVALID_ARGUMENT;
-	if ((st = sg_angle(&ctx, pa[0], pa[1], d, &th)) != QAWS_STATUS_OK)
+	if ((st = sg_between(&ctx, pa, pb, &th, &L)) != QAWS_STATUS_OK)
 		return st;
-	L = sg_chord_length(&ctx, pa, pb);
-	ok = sg_newton(&ctx, pa, pb, &th, &L);
-	if (!ok)
-	{
-		/* continuation along the chord: the targets a + l (b - a) */
-		unsigned int m, j;
-		for (m = 8; m <= 256 && !ok; m *= 4)
-		{
-			double t2 = th, L2;
-			if (sg_angle(&ctx, pa[0], pa[1], d, &t2) != QAWS_STATUS_OK)
-				break;
-			ok = 1;
-			for (j = 1; j <= m && ok; j++)
-			{
-				double tg[2], lam = (double)j / m;
-				tg[0] = pa[0] + lam * d[0]; tg[1] = pa[1] + lam * d[1];
-				L2 = j == 1 ? sg_chord_length(&ctx, pa, tg) : L * lam / ((double)(j - 1) / m);
-				ok = sg_newton(&ctx, pa, tg, &t2, &L2);
-				th = t2;
-				L = L2;
-			}
-		}
-	}
-	if (!ok)
-		return QAWS_STATUS_NUMERICAL_FAILURE;
 	{
 		qaws_vec2 dir;
 		double dd[2];
@@ -809,6 +813,229 @@ qaws_status qaws_surface_curve_create_geodesic(qaws_surface_curve** out_curve, q
 		*out_curve = c;
 	}
 	return QAWS_STATUS_OK;
+}
+
+/* de Casteljau's construction at t with geodesics for its lines. x: the n controls, used up; th, L: per geodesic, row by row, the one
+   found for the parameter before (L below 0: none), then this one's */
+static qaws_status sg_casteljau(sg_ctx const* c, double* x, unsigned int n, double t, double* th, double* L)
+{
+	unsigned int r, i;
+	for (r = n - 1; r > 0; r--)
+		for (i = 0; i < r; i++, th++, L++)
+		{
+			double *a = x + 2 * i, *b = a + 2;
+			double const th0 = *th, L0 = *L;
+			qaws_status st;
+			if (hypot(b[0] - a[0], b[1] - a[1]) <= 0.05 * c->tol)
+			{
+				*L = -1;
+				continue;
+			}
+			if (!(L0 > 0 && sg_newton(c, a, b, th, L)))
+			{
+				*th = th0;
+				if ((st = sg_between(c, a, b, th, L)) != QAWS_STATUS_OK)
+					return st;
+			}
+			if ((st = t > 0 ? sg_shoot(c, a, *th, t * *L, a, NULL) : QAWS_STATUS_OK) != QAWS_STATUS_OK)
+				return st;
+		}
+	return QAWS_STATUS_OK;
+}
+
+#define SG_CHEB 16              /* degree of a part's polynomials */
+#define SG_PARTS 14             /* a part is halved this often at most */
+
+/* a part [a, b] of a Bezier curve: per coordinate the coefficients of T_0 to T_SG_CHEB over it */
+typedef struct sg_part
+{
+	double a, b, k[2][SG_CHEB + 1];
+} sg_part;
+
+typedef struct sg_bezier
+{
+	sg_ctx const* c;
+	qaws_vec2 const* control;
+	unsigned int n;
+	size_t rows;
+	double *x, *th, *L;         /* sg_casteljau's */
+	sg_part* part;
+	unsigned int parts, cap;
+} sg_bezier;
+
+static qaws_status sg_bezier_at(sg_bezier* B, double t, double* p)
+{
+	unsigned int i;
+	qaws_status st = QAWS_STATUS_OK;
+	for (i = 0; i < B->n; i++) B->x[2 * i] = (double)B->control[i].x, B->x[2 * i + 1] = (double)B->control[i].y;
+	if (t >= 1)
+		memcpy(p, B->x + 2 * (B->n - 1), 2 * sizeof(double));
+	else if ((st = sg_casteljau(B->c, B->x, B->n, t, B->th, B->L)) == QAWS_STATUS_OK)
+		memcpy(p, B->x, 2 * sizeof(double));
+	return st;
+}
+
+/* a part's point, and its derivative by t */
+static void sg_part_at(sg_part const* q, double t, double* p, double* d)
+{
+	double const x = (2 * t - q->a - q->b) / (q->b - q->a);
+	unsigned int i, k;
+	for (i = 0; i < 2; i++)
+	{
+		/* T_k and U_(k - 1), T_k' = k U_(k - 1) */
+		double t0 = 1, t1 = x, u0 = 0, u1 = 1, v = q->k[i][0], w = 0;
+		for (k = 1; k <= SG_CHEB; k++)
+		{
+			double const t2 = 2 * x * t1 - t0, u2 = 2 * x * u1 - u0;
+			v += q->k[i][k] * t1;
+			w += q->k[i][k] * k * u1;
+			t0 = t1, t1 = t2, u0 = u1, u1 = u2;
+		}
+		p[i] = v;
+		if (d)
+			d[i] = w * 2 / (q->b - q->a);
+	}
+}
+
+/* the parts of [a, b], added: one when its polynomials' last terms are within the tolerance and a place between its points agrees, else
+   its halves'. The curve is analytic where the surface is, so that a few points do */
+static qaws_status sg_bezier_parts(sg_bezier* B, double a, double b, unsigned int depth)
+{
+	double p[SG_CHEB + 1][2], q[2], r[2], off;
+	double* kept = (double*)qaws_internal_malloc(sizeof(double) * 2 * B->rows);
+	unsigned int i, j, k;
+	sg_part part;
+	qaws_status st = QAWS_STATUS_OK;
+	if (!kept)
+		return QAWS_STATUS_ALLOCATION_FAILURE;
+	for (j = 0; j <= SG_CHEB && st == QAWS_STATUS_OK; j++)
+	{
+		st = sg_bezier_at(B, j == SG_CHEB ? b : a + (b - a) * 0.5 * (1 - cos(SG_PI * j / SG_CHEB)), p[j]);
+		if (!j)
+			memcpy(kept, B->th, sizeof(double) * 2 * B->rows);
+	}
+	part.a = a, part.b = b;
+	for (i = 0; i < 2 && st == QAWS_STATUS_OK; i++)
+		for (k = 0; k <= SG_CHEB; k++)
+		{
+			double s = 0;
+			for (j = 0; j <= SG_CHEB; j++) s += (j == 0 || j == SG_CHEB ? 0.5 : 1) * p[j][i] * cos(SG_PI * k * (SG_CHEB - j) / SG_CHEB);
+			part.k[i][k] = s * (k == 0 || k == SG_CHEB ? 1 : 2) / SG_CHEB;
+		}
+	if (st == QAWS_STATUS_OK)
+	{
+		off = 0;
+		for (i = 0; i < 2; i++) off = fmax(off, fabs(part.k[i][SG_CHEB]) + fabs(part.k[i][SG_CHEB - 1]));
+		if (off <= B->c->tol)
+		{
+			double const t = a + (b - a) * 0.5 * (1 - cos(SG_PI * (SG_CHEB / 2 + 0.5) / SG_CHEB));
+			st = sg_bezier_at(B, t, r);
+			sg_part_at(&part, t, q, NULL);
+			off = hypot(q[0] - r[0], q[1] - r[1]);
+		}
+		if (st != QAWS_STATUS_OK) { }
+		else if (off <= B->c->tol || depth == SG_PARTS)
+		{
+			if (B->parts == B->cap)
+			{
+				unsigned int const cap = B->cap ? 2 * B->cap : 8;
+				sg_part* g = (sg_part*)qaws_internal_realloc(B->part, sizeof(sg_part) * cap);
+				if (g)
+					B->part = g, B->cap = cap;
+				else
+					st = QAWS_STATUS_ALLOCATION_FAILURE;
+			}
+			if (st == QAWS_STATUS_OK)
+				B->part[B->parts++] = part;
+		}
+		else
+		{
+			/* (from the geodesics at a) */
+			memcpy(B->th, kept, sizeof(double) * 2 * B->rows);
+			st = sg_bezier_parts(B, a, 0.5 * (a + b), depth + 1);
+			if (st == QAWS_STATUS_OK)
+				st = sg_bezier_parts(B, 0.5 * (a + b), b, depth + 1);
+		}
+	}
+	qaws_internal_free(kept);
+	return st;
+}
+
+qaws_status qaws_surface_curve_create_bezier(qaws_surface_curve** out_curve, qaws_surface const* surface, qaws_vec2 const* controls,
+	unsigned int control_count, qaws_scalar tolerance)
+{
+	sg_ctx ctx;
+	sg_bezier B;
+	double prev = 1e300;
+	unsigned int n, i, k, m;
+	qaws_curve* cv = NULL;
+	qaws_status st;
+	if (!surface || !out_curve || !controls || control_count < 2 || control_count > QAWS_SURFACE_CURVE_BEZIER_CONTROLS || !(tolerance >= 0))
+		return QAWS_STATUS_INVALID_ARGUMENT;
+	*out_curve = NULL;
+	for (i = 0; i < control_count; i++)
+		if (!isfinite((double)controls[i].x) || !isfinite((double)controls[i].y))
+			return QAWS_STATUS_INVALID_ARGUMENT;
+	for (i = 1; i < control_count && controls[i].x == controls[0].x && controls[i].y == controls[0].y; i++) { }
+	if (i == control_count)
+		return QAWS_STATUS_INVALID_ARGUMENT;
+	if ((st = sg_init(&ctx, surface, (double)tolerance)) != QAWS_STATUS_OK)
+		return st;
+	memset(&B, 0, sizeof(B));
+	B.c = &ctx, B.control = controls, B.n = control_count;
+	B.rows = (size_t)control_count * (control_count - 1) / 2;
+	B.x = (double*)qaws_internal_malloc(sizeof(double) * (2 * (size_t)control_count + 2 * B.rows));
+	if (!B.x)
+		return QAWS_STATUS_ALLOCATION_FAILURE;
+	B.th = B.x + 2 * (size_t)control_count, B.L = B.th + B.rows;
+	for (i = 0; i < 2 * B.rows; i++) B.th[i] = -1;
+	st = sg_bezier_parts(&B, 0, 1, 0);
+	/* one cubic a step of t, held against the parts at its middle */
+	for (n = 8; st == QAWS_STATUS_OK; n *= 2)
+	{
+		double* hp = (double*)qaws_internal_malloc(sizeof(double) * 4 * ((size_t)n + 1));
+		double *hd = hp + 2 * ((size_t)n + 1), worst = 0;
+		if (!hp)
+		{
+			st = QAWS_STATUS_ALLOCATION_FAILURE;
+			break;
+		}
+		for (k = 0, m = 0; k <= n; k++)
+		{
+			double const t = (double)k / n;
+			while (m + 1 < B.parts && t >= B.part[m].b) m++;
+			sg_part_at(&B.part[m], t, hp + 2 * k, hd + 2 * k);
+			hd[2 * k] /= n, hd[2 * k + 1] /= n;
+		}
+		for (i = 0; i < 2; i++)
+		{
+			qaws_vec2 const* e = &controls[i ? control_count - 1 : 0];
+			hp[2 * (i ? n : 0)] = (double)e->x, hp[2 * (i ? n : 0) + 1] = (double)e->y;
+		}
+		st = sg_hermite(hp, hd, n + 1, &cv);
+		qaws_internal_free(hp);
+		for (k = 0, m = 0; k < n && st == QAWS_STATUS_OK; k++)
+		{
+			double const t = (k + 0.5) / n;
+			double p[2];
+			qaws_eval_result_2d e;
+			while (m + 1 < B.parts && t >= B.part[m].b) m++;
+			sg_part_at(&B.part[m], t, p, NULL);
+			if (qaws_curve_evaluate_2d(&e, cv, (qaws_scalar)(k + 0.5), QAWS_EVAL_FLAG_POSITION) == QAWS_STATUS_OK)
+				worst = fmax(worst, hypot((double)e.position.x - p[0], (double)e.position.y - p[1]));
+		}
+		if (st != QAWS_STATUS_OK || worst <= ctx.tol || n >= 1u << 16 || sg_stalled(worst, prev, n))
+			break;
+		prev = worst;
+		qaws_curve_destroy(cv);
+		cv = NULL;
+	}
+	if (st == QAWS_STATUS_OK)
+		st = qaws_surface_curve_create_uv(out_curve, surface, cv);
+	qaws_curve_destroy(cv);
+	qaws_internal_free(B.part);
+	qaws_internal_free(B.x);
+	return st;
 }
 
 /* polyline self-crossing (non-adjacent segments), closed or not */
