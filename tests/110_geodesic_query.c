@@ -15,6 +15,7 @@
  *   - shortest paths ending on a patch's domain corners, flat and saddle
  *   - the logarithmic map (qaws_surface_log): a sphere against great circles, from and to its poles too; a cylinder
  *     unrolled; a torus against the distances above; a wavy patch by the exponential map back to every point
+ *   - averages of points (qaws_surface_find_center): a sphere's by closed forms, a torus and a patch against places about and all over
  */
 
 #include "test_common.h"
@@ -408,10 +409,10 @@ static void test_log(void)
 	qaws_surface* s = gq_round(0, R, -GQ_PI / 2, GQ_PI / 2, &prof);
 	unsigned int i, k;
 	char msg[260];
-	/* the sphere: from three places and a pole, the direction against the great circle's */
-	for (k = 0; k < 4; k++)
+	/* the sphere: from three places, a pole and places ever closer to one, the direction against the great circle's */
+	for (k = 0; k < 7; k++)
 	{
-		static double const from[4][2] = { { 0.1, 0.4 }, { 0.97, 0.75 }, { 0.5, 0.06 }, { 0, 1 } };
+		static double const from[7][2] = { { 0.1, 0.4 }, { 0.97, 0.75 }, { 0.5, 0.06 }, { 0, 1 }, { 0.13, 0.99 }, { 0.3, 0.9999 }, { 0.53, 1e-3 } };
 		qaws_range const ru = qaws_surface_get_u_range(s), rv = qaws_surface_get_v_range(s);
 		double const lu = (double)ru.max_value - ru.min_value, lv = (double)rv.max_value - rv.min_value;
 		qaws_vec2 const p = gq_uv(ru.min_value + lu * from[k][0], rv.min_value + lv * from[k][1]);
@@ -437,7 +438,7 @@ static void test_log(void)
 			double du[3], dv[3], w[3];
 			du[0] = r.du.x; du[1] = r.du.y; du[2] = r.du.z; dv[0] = r.dv.x; dv[1] = r.dv.y; dv[2] = r.dv.z;
 			gq_cross(du, dv, w);
-			if (k < 3 && gq_dot(w, n) < 0) for (i = 0; i < 3; i++) e2[i] = -e2[i];
+			if (k != 3 && gq_dot(w, n) < 0) for (i = 0; i < 3; i++) e2[i] = -e2[i];
 		}
 		for (i = 0; i < N * N; i++)
 		{
@@ -535,6 +536,122 @@ static void test_log(void)
 	}
 }
 
+/* the sum of w d^power from p to the points */
+static double gq_sum(qaws_surface const* s, qaws_vec2 p, qaws_vec2 const* q, qaws_scalar const* w, unsigned int n, unsigned int power)
+{
+	qaws_vec2 xy[16];
+	double sum = 0;
+	unsigned int i;
+	if (qaws_surface_log(xy, s, p, q, n, 0) != QAWS_STATUS_OK)
+		return HUGE_VAL;
+	for (i = 0; i < n; i++)
+		sum += (double)w[i] * pow(hypot((double)xy[i].x, (double)xy[i].y), power);
+	return sum;
+}
+
+/* averages: two points of a sphere against the arc between them, four round its pole, the third-of-a-turn angles of a median;
+   on a torus and a patch no place about nor anywhere on a grid sums to less */
+static void test_center(void)
+{
+	double const tol = GQ_F32 ? 2e-3 : 1e-7, R = 1.3;
+	qaws_curve* prof = NULL;
+	qaws_surface* s = gq_round(0, R, -GQ_PI / 2, GQ_PI / 2, &prof);
+	qaws_vec2 q[16], c, xy[16];
+	qaws_scalar w[16], sum;
+	unsigned int i, k, power;
+	char msg[260];
+	{
+		qaws_range const ru = qaws_surface_get_u_range(s), rv = qaws_surface_get_v_range(s);
+		double const lu = (double)ru.max_value - ru.min_value, lv = (double)rv.max_value - rv.min_value;
+		double a[3], b[3], x[3], th, off = 0;
+		q[0] = gq_uv(ru.min_value + 0.95 * lu, rv.min_value + 0.4 * lv); q[1] = gq_uv(ru.min_value + 0.2 * lu, rv.min_value + 0.8 * lv);
+		w[0] = 1; w[1] = 3;
+		TEST_ASSERT(qaws_surface_find_center(&c, &sum, s, q, w, 2, 2, 0) == QAWS_STATUS_OK, "sphere: a mean");
+		gq_at(s, q[0].x, q[0].y, a); gq_at(s, q[1].x, q[1].y, b); gq_at(s, c.x, c.y, x);
+		th = acos(gq_dot(a, b) / (R * R));
+		for (i = 0; i < 3; i++)
+			off = fmax(off, fabs(x[i] - (sin(0.25 * th) * a[i] + sin(0.75 * th) * b[i]) / sin(th)));
+		sprintf(msg, "sphere: two points' mean %.2g off the arc's, its sum %.2g", off, fabs((double)sum - 0.75 * R * R * th * th));
+		TEST_ASSERT(off <= tol && fabs((double)sum - 0.75 * R * R * th * th) <= tol, msg);
+		for (i = 0; i < 4; i++)
+			q[i] = gq_uv(ru.min_value + (0.1 + 0.25 * i) * lu, rv.min_value + 0.8 * lv), w[i] = 1;
+		for (power = 1; power <= 2; power++)
+		{
+			TEST_ASSERT(qaws_surface_find_center(&c, NULL, s, q, NULL, 4, power, 0) == QAWS_STATUS_OK, "sphere: about a pole");
+			gq_at(s, c.x, c.y, x);
+			sprintf(msg, "sphere: power %u of four points round the pole %.2g off it", power, hypot(x[0], x[1]));
+			TEST_ASSERT(hypot(x[0], x[1]) <= tol && x[2] > 0, msg);
+		}
+		q[0] = gq_uv(ru.min_value + 0.1 * lu, rv.min_value + 0.4 * lv); q[1] = gq_uv(ru.min_value + 0.3 * lu, rv.min_value + 0.45 * lv);
+		q[2] = gq_uv(ru.min_value + 0.18 * lu, rv.min_value + 0.7 * lv);
+		TEST_ASSERT(qaws_surface_find_center(&c, NULL, s, q, NULL, 3, 1, 0) == QAWS_STATUS_OK, "sphere: a median");
+		qaws_surface_log(xy, s, c, q, 3, 0);
+		for (off = 0, i = 0; i < 3; i++)
+		{
+			double const l = hypot((double)xy[i].x, (double)xy[i].y), m = hypot((double)xy[(i + 1) % 3].x, (double)xy[(i + 1) % 3].y);
+			off = fmax(off, fabs(((double)xy[i].x * xy[(i + 1) % 3].x + (double)xy[i].y * xy[(i + 1) % 3].y) / (l * m) + 0.5));
+		}
+		sprintf(msg, "sphere: a median's cosines %.2g off a third of a turn", off);
+		TEST_ASSERT(off <= 10 * tol, msg);
+		w[1] = 5; w[0] = w[2] = 1;
+		TEST_ASSERT(qaws_surface_find_center(&c, NULL, s, q, w, 3, 1, 0) == QAWS_STATUS_OK && c.x == q[1].x && c.y == q[1].y, "sphere: a heavy point holds the median");
+		TEST_ASSERT(qaws_surface_find_center(&c, NULL, s, q, w, 0, 1, 0) == QAWS_STATUS_INVALID_ARGUMENT, "no point");
+		TEST_ASSERT(qaws_surface_find_center(&c, NULL, s, q, w, 3, 3, 0) == QAWS_STATUS_INVALID_ARGUMENT, "power 3");
+		w[1] = -1;
+		TEST_ASSERT(qaws_surface_find_center(&c, NULL, s, q, w, 3, 2, 0) == QAWS_STATUS_INVALID_ARGUMENT, "a negative weight");
+		w[0] = w[1] = w[2] = 0;
+		TEST_ASSERT(qaws_surface_find_center(&c, NULL, s, q, w, 3, 2, 0) == QAWS_STATUS_INVALID_ARGUMENT, "no weight");
+	}
+	qaws_surface_destroy(s);
+	qaws_curve_destroy(prof);
+	prof = NULL;
+	for (k = 0; k < 2; k++)
+	{
+		qaws_vec3 cp[16];
+		qaws_surface_bezier_desc d;
+		qaws_range ru, rv;
+		double lu, lv;
+		if (k == 0)
+			s = gq_round(1, 0.35, 0, 2 * GQ_PI, &prof);
+		else
+		{
+			for (i = 0; i < 16; i++)
+			{
+				cp[i].x = (qaws_scalar)(i % 4); cp[i].y = (qaws_scalar)(i / 4);
+				cp[i].z = (qaws_scalar)(i == 5 ? 3 : i == 10 ? 3 : i == 6 || i == 9 ? -2 : 0);
+			}
+			memset(&d, 0, sizeof(d));
+			d.u_degree = 3; d.v_degree = 3; d.control_points = cp; d.u_point_count = 4; d.v_point_count = 4;
+			s = NULL;
+			qaws_surface_create_bezier(&s, &d);
+		}
+		ru = qaws_surface_get_u_range(s); rv = qaws_surface_get_v_range(s);
+		lu = (double)ru.max_value - ru.min_value; lv = (double)rv.max_value - rv.min_value;
+		for (i = 0; i < 9; i++)
+		{
+			/* on the torus about the seams, both ways */
+			double const u = k ? 0.15 + 0.7 * fmod(0.618 * i + 0.1, 1) : fmod(0.9 + 0.3 * fmod(0.618 * i, 1), 1);
+			double const v = k ? 0.15 + 0.7 * fmod(0.414 * i + 0.3, 1) : fmod(0.85 + 0.4 * fmod(0.414 * i, 1), 1);
+			q[i] = gq_uv(ru.min_value + u * lu, rv.min_value + v * lv);
+			w[i] = (qaws_scalar)(1 + i % 3);
+		}
+		for (power = 1; power <= 2; power++)
+		{
+			double about = HUGE_VAL, grid = HUGE_VAL;
+			TEST_ASSERT(qaws_surface_find_center(&c, &sum, s, q, w, 9, power, 0) == QAWS_STATUS_OK, "an average");
+			for (i = 0; i < 8; i++)
+				about = fmin(about, gq_sum(s, gq_uv(c.x + (i % 2 ? 1e-2 : 1e-3) * lu * cos(0.79 * i), c.y + (i % 2 ? 1e-2 : 1e-3) * lv * sin(0.79 * i)), q, w, 9, power));
+			for (i = 0; i < 25; i++)
+				grid = fmin(grid, gq_sum(s, gq_uv(ru.min_value + lu * ((i % 5) + 0.5) / 5, rv.min_value + lv * ((i / 5) + 0.5) / 5), q, w, 9, power));
+			sprintf(msg, "%s: power %u at (%.4f, %.4f) sums to %.9g; about it %.9g, on a grid %.9g", k ? "patch" : "torus", power, (double)c.x, (double)c.y, (double)sum, about, grid);
+			TEST_ASSERT((double)sum <= about * (1 + (GQ_F32 ? 1e-6 : 1e-12)) && (double)sum <= grid, msg);
+		}
+		qaws_surface_destroy(s);
+		if (prof) qaws_curve_destroy(prof);
+		prof = NULL;
+	}
+}
+
 int test_110_geodesic_query_main(void)
 {
 	g_pass = 0;
@@ -546,6 +663,7 @@ int test_110_geodesic_query_main(void)
 	test_torus_shortest();
 	test_corner_shortest();
 	test_log();
+	test_center();
 	test_progress();
 	printf("  Results: %d passed, %d failed\n", g_pass, g_fail);
 	return g_fail;

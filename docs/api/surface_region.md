@@ -686,6 +686,7 @@ inside.
 ```c
 qaws_surface_distance(&d, surface, a, b, 0);                                  /* along the surface */
 qaws_surface_log(xy, surface, p, points, count, 0);                          /* the surface about p laid flat */
+qaws_surface_find_center(&q, &sum, surface, points, weights, count, 2, 0);   /* the points' average */
 qaws_surface_curve_closest_point(&t, &q, &d, curve, p, 0);                   /* a curve's point nearest p */
 qaws_surface_curve_intersect(crossings, &count, a, b, capacity);             /* where two curves cross */
 qaws_surface_curve_closest_points(&ta, &tb, &pa, &pb, &d, a, b, 0);          /* two curves' nearest pair */
@@ -1094,6 +1095,8 @@ qaws_status qaws_surface_distance(qaws_scalar* out_distance, qaws_surface const*
 	qaws_scalar tolerance);
 qaws_status qaws_surface_log(qaws_vec2* out_coordinates, qaws_surface const* surface, qaws_vec2 p, qaws_vec2 const* points,
 	unsigned int count, qaws_scalar tolerance);
+qaws_status qaws_surface_find_center(qaws_vec2* out_center, qaws_scalar* out_sum, qaws_surface const* surface, qaws_vec2 const* points,
+	qaws_scalar const* weights, unsigned int count, unsigned int power, qaws_scalar tolerance);
 qaws_status qaws_surface_curve_closest_point(qaws_scalar* out_parameter, qaws_vec2* out_point, qaws_scalar* out_distance,
 	qaws_surface_curve const* curve, qaws_vec2 p, qaws_scalar tolerance);
 qaws_status qaws_surface_curve_intersect(qaws_surface_crossing* out_crossings, unsigned int* out_count, qaws_surface_curve const* a,
@@ -1107,6 +1110,11 @@ qaws_status qaws_surface_curve_create_shortest_path(qaws_surface_curve** out_cur
 	qaws_vec2 p0, qaws_vec2 p1, qaws_scalar tolerance, qaws_progress const* progress);
 ```
 
+- `log` within a few hundredths of a pole aims from the end farther from it, along the way by the pole. In floats, between
+  points close to opposite ends of the surface, the way round the other side can come out instead.
+- `find_center`: `weights` NULL is 1 each, `power` 2 the mean, 1 the median; `out_sum` may be NULL.
+  `INVALID_ARGUMENT` for no point, a weight negative or not finite, none above 0, another power;
+  `NUMERICAL_FAILURE` when from none of the points all the others are reached.
 - `closest_point`, `closest_points`: any output may be NULL.
   `region_distance`: `out_nearest` may be NULL.
 - `intersect` writes up to `capacity` crossings and the count of all.

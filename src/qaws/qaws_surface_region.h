@@ -403,6 +403,15 @@ qaws_status qaws_surface_distance(qaws_scalar* out_distance, qaws_surface const*
 qaws_status qaws_surface_log(qaws_vec2* out_coordinates, qaws_surface const* surface, qaws_vec2 p, qaws_vec2 const* points,
 	unsigned int count, qaws_scalar tolerance);
 
+/* The average of weighted points along the surface: the place where their geodesic distances' squares (power 2, the mean) or
+   the distances (1, the median, which a few far points hardly move) sum to the least. weights 0 or more, NULL: 1 each.
+   out_sum: that sum (may be NULL). Gone down to from the best of the 4 points that are nearest to the others straight through space,
+   so of several such places far apart on a closed surface it may not be the least. A median held by
+   one of the points is that point. Where the way down leaves the surface it stops at the border. NUMERICAL_FAILURE when from none of
+   those points all the others are reached. */
+qaws_status qaws_surface_find_center(qaws_vec2* out_center, qaws_scalar* out_sum, qaws_surface const* surface, qaws_vec2 const* points,
+	qaws_scalar const* weights, unsigned int count, unsigned int power, qaws_scalar tolerance);
+
 /* The point of a curve nearest p along the surface: its parameter (of the
    (u, v) image), its (u, v) and the geodesic distance (any may be NULL).
    Inside the curve it is where the geodesic to p leaves the curve square

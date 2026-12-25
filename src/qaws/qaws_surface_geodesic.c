@@ -1807,15 +1807,152 @@ static int sg_fan_aim(sg_ctx const* c, sg_fan const* f, double const* p, double 
 	return found;
 }
 
+/* a pole seen from a place: the place's angle about it (as a shot's from the pole) and distance, and the way from the place to it
+   as an angle there */
+typedef struct sg_leg { double th, L, back; } sg_leg;
+
+static int sg_leg_to(sg_ctx const* c, double const* pole, double const* p, sg_leg* o)
+{
+	double end[2], v[2];
+	qaws_surface_eval_result a, b;
+	if (sg_eval(c, pole[0], pole[1], QAWS_SURFACE_EVAL_POSITION, &a) != QAWS_STATUS_OK || sg_eval(c, p[0], p[1], QAWS_SURFACE_EVAL_POSITION, &b) != QAWS_STATUS_OK)
+		return 0;
+	o->th = 2 * SG_PI * (p[0] - c->u0) / (c->pu * sg_pole(c, pole));
+	o->L = sg_apart(a.position, b.position);
+	if (qaws_internal_sg_reach(&o->th, &o->L, pole, p, c) && sg_shoot(c, pole, o->th, o->L, end, v) == QAWS_STATUS_OK)
+	{
+		v[0] = -v[0]; v[1] = -v[1];
+	}
+	else
+	{
+		/* (too close to the pole for a shot from it: along the meridian) */
+		if (!(o->L <= 1e-3 * sg_chord_length(c, pole, p) + 1e-2 * c->tol) && !(fabs(p[1] - pole[1]) <= (QAWS_SCALAR_IS_FLOAT ? 2e-3 : 1e-5) * (c->v1 - c->v0)))
+			return 0;
+		v[0] = 0; v[1] = pole[1] - p[1];
+	}
+	return sg_angle(c, p[0], p[1], v, &o->back) == QAWS_STATUS_OK;
+}
+
+/* a shot's end in space, and its unit velocity there */
+static int sg_land(sg_ctx const* c, double const* a, double th, double L, double* x, double* t)
+{
+	double end[2], v[2];
+	qaws_surface_eval_result r;
+	if (!(L > 0) || sg_shoot(c, a, th, L, end, v) != QAWS_STATUS_OK ||
+		sg_eval(c, end[0], end[1], QAWS_SURFACE_EVAL_POSITION | QAWS_SURFACE_EVAL_DU | QAWS_SURFACE_EVAL_DV, &r) != QAWS_STATUS_OK)
+		return 0;
+	x[0] = (double)r.position.x; x[1] = (double)r.position.y; x[2] = (double)r.position.z;
+	t[0] = v[0] * r.du.x + v[1] * r.dv.x; t[1] = v[0] * r.du.y + v[1] * r.dv.y; t[2] = v[0] * r.du.z + v[1] * r.dv.z;
+	return 1;
+}
+
+/* Newton as sg_newton, the miss measured in space: near a pole a hair on the surface is a long way in u. t: the way it arrives */
+static int sg_newton_space(sg_ctx const* c, double const* a, qaws_vec3 b, double* th, double* L, double* t)
+{
+	double const dth = QAWS_SCALAR_IS_FLOAT ? 1e-3 : 1e-6, want = fmax(0.05 * c->tol, (QAWS_SCALAR_IS_FLOAT ? 5e-6 : 1e-14) * *L);
+	double x[3], last = HUGE_VAL;
+	unsigned int it, k;
+	for (it = 0; it < 30; it++)
+	{
+		double xp[3], xm[3], tt[3], d[3], miss, along = 0, side = 0, ss = 0;
+		if (!sg_land(c, a, *th, *L, x, t))
+			return 0;
+		d[0] = (double)b.x - x[0]; d[1] = (double)b.y - x[1]; d[2] = (double)b.z - x[2];
+		miss = sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+		if (miss <= want)
+			return 1;
+		if (!(miss < last) || !sg_land(c, a, *th + dth, *L, xp, tt) || !sg_land(c, a, *th - dth, *L, xm, tt))
+			return 0;
+		last = miss;
+		/* (the shots about it land square to it) */
+		for (k = 0; k < 3; k++)
+		{
+			double const e = (xp[k] - xm[k]) / (2 * dth);
+			along += d[k] * t[k]; side += d[k] * e; ss += e * e;
+		}
+		if (!(ss > 0))
+			return 0;
+		*th += side / ss; *L += along;
+	}
+	return 0;
+}
+
+/* how far apart the shots from a pole land at the length L, per radian between them, and how fast that grows, against itself */
+static int sg_spread(sg_ctx const* c, double const* pole, double th, double L, double* m, double* grow)
+{
+	double const dth = QAWS_SCALAR_IS_FLOAT ? 1e-2 : 1e-4, h = (QAWS_SCALAR_IS_FLOAT ? 2e-2 : 1e-3) * L;
+	double wide[2];
+	unsigned int i;
+	for (i = 0; i < 2; i++)
+	{
+		double x[3], y[3], t[3];
+		if (!sg_land(c, pole, th + dth, i ? L + h : L - h, x, t) || !sg_land(c, pole, th - dth, i ? L + h : L - h, y, t))
+			return 0;
+		wide[i] = sqrt((x[0] - y[0]) * (x[0] - y[0]) + (x[1] - y[1]) * (x[1] - y[1]) + (x[2] - y[2]) * (x[2] - y[2])) / (2 * dth);
+	}
+	*m = 0.5 * (wide[0] + wide[1]);
+	if (!(*m > 0))
+		return 0;
+	*grow = (wide[1] - wide[0]) / (2 * h * *m);
+	return 1;
+}
+
+/* from p to q round a pole, their legs to it known: aimed as if the surface were flat about the pole, from the end farther from it.
+   th, L: as set off with from p. at, to: their points */
+static int sg_round_pole(sg_ctx const* c, double const* pole, double const* p, double const* q, sg_leg const* lp, sg_leg const* lq, qaws_vec3 at, qaws_vec3 to, double* th, double* L)
+{
+	int const back = lq->L > lp->L;
+	sg_leg const *f = back ? lq : lp, *n = back ? lp : lq;
+	double const turn = remainder(n->th - f->th, 2 * SG_PI);
+	double t[3], len = hypot(f->L - n->L * cos(turn), n->L * sin(turn)), a = f->back + atan2(-n->L * sin(turn), f->L - n->L * cos(turn));
+	double const near = n->L / f->L;
+	int const close = near <= (QAWS_SCALAR_IS_FLOAT ? 4e-3 : 1e-6);
+	if (close || !sg_newton_space(c, back ? q : p, back ? at : to, &a, &len, t))
+	{
+		/* close by the pole no shot is needed: to second order, how the shots from the pole spread says it */
+		double m, grow;
+		if ((close || near <= (QAWS_SCALAR_IS_FLOAT ? 2e-2 : 1e-4)) && sg_spread(c, pole, f->th, f->L, &m, &grow))
+		{
+			*th = back ? n->back + SG_PI - turn - n->L * sin(turn) * grow : f->back - n->L * sin(turn) / m;
+			*L = f->L - n->L * cos(turn) + 0.5 * n->L * n->L * sin(turn) * sin(turn) * grow;
+			return 1;
+		}
+		/* (straight over the pole, where no shot passes: along the two legs) */
+		if (!(fabs(fabs(turn) - SG_PI) <= 1e-4))
+			return 0;
+		*th = lp->back; *L = lp->L + lq->L;
+		return 1;
+	}
+	if (back)
+	{
+		/* the way it arrives, turned round, in p's own frame */
+		qaws_surface_eval_result r;
+		double e, g, cx, cy, cz, cl, x, y;
+		if (sg_eval(c, p[0], p[1], QAWS_SURFACE_EVAL_DU | QAWS_SURFACE_EVAL_DV, &r) != QAWS_STATUS_OK)
+			return 0;
+		cx = (double)r.du.y * r.dv.z - (double)r.du.z * r.dv.y; cy = (double)r.du.z * r.dv.x - (double)r.du.x * r.dv.z;
+		cz = (double)r.du.x * r.dv.y - (double)r.du.y * r.dv.x;
+		e = sqrt(sg_dot(r.du, r.du)); cl = sqrt(cx * cx + cy * cy + cz * cz); g = e * cl;
+		if (!(g > 0))
+			return 0;
+		x = -(t[0] * r.du.x + t[1] * r.du.y + t[2] * r.du.z) / e;
+		y = -(t[0] * (cy * r.du.z - cz * r.du.y) + t[1] * (cz * r.du.x - cx * r.du.z) + t[2] * (cx * r.du.y - cy * r.du.x)) / g;
+		a = atan2(y, x);
+	}
+	*th = a; *L = len;
+	return 1;
+}
+
 qaws_status qaws_surface_log(qaws_vec2* out_coordinates, qaws_surface const* surface, qaws_vec2 p, qaws_vec2 const* points,
 	unsigned int count, qaws_scalar tolerance)
 {
 	sg_ctx c;
 	sg_fan* f;
 	qaws_surface_eval_result r;
-	double a[2], reach = 0;
-	unsigned int i;
-	int pole;
+	double a[2], reach = 0, poles[2][2], meridian = 0;
+	sg_leg from[2];
+	unsigned int i, k, n = 0;
+	int pole, fanned = 0;
 	qaws_status st;
 	if (!surface || (count && (!out_coordinates || !points)))
 		return QAWS_STATUS_INVALID_ARGUMENT;
@@ -1840,8 +1977,18 @@ qaws_status qaws_surface_log(qaws_vec2* out_coordinates, qaws_surface const* sur
 	f = (sg_fan*)qaws_internal_zalloc(1, sizeof(sg_fan));
 	if (!f)
 		return QAWS_STATUS_ALLOCATION_FAILURE;
-	if (reach > 0)
-		sg_fan_out(&c, a, pole, r.position, reach, f);
+	/* the surface's poles, and the way to them */
+	for (k = 0; k < 2 && !pole; k++)
+	{
+		poles[n][0] = c.u0; poles[n][1] = k ? c.v1 : c.v0;
+		n += sg_pole(&c, poles[n]) && sg_leg_to(&c, poles[n], a, &from[n]);
+	}
+	if (n)
+	{
+		double e0[2], e1[2];
+		e0[0] = e1[0] = c.u0; e0[1] = c.v0; e1[1] = c.v1;
+		meridian = sg_chord_length(&c, e0, e1);
+	}
 	for (i = 0; i < count; i++)
 	{
 		qaws_surface_eval_result e;
@@ -1869,7 +2016,43 @@ qaws_status qaws_surface_log(qaws_vec2* out_coordinates, qaws_surface const* sur
 				ok = sg_angle(&c, a[0], a[1], v, &th) == QAWS_STATUS_OK;
 			}
 		}
-		else if (!(ok = sg_fan_aim(&c, f, a, q, e.position, &th, &L)) && !pole)
+		else
+		{
+			sg_leg leg[2];
+			int have[2] = { 0, 0 };
+			ok = 0;
+			/* where one end is close to a pole, against the other: the coordinates turn too fast there to be aimed in */
+			for (k = 0; k < n && !ok; k++)
+			{
+				have[k] = sg_leg_to(&c, poles[k], q, &leg[k]);
+				if (have[k] && (fmin(leg[k].L, from[k].L) < 0.1 * fmax(leg[k].L, from[k].L) || fmax(leg[k].L, from[k].L) < 0.05 * meridian))
+					ok = sg_round_pole(&c, poles[k], a, q, &from[k], &leg[k], r.position, e.position, &th, &L);
+			}
+			if (!ok)
+			{
+				if (!fanned)
+					sg_fan_out(&c, a, pole, r.position, reach, f);
+				fanned = 1;
+				ok = sg_fan_aim(&c, f, a, q, e.position, &th, &L);
+				/* straight over a pole, where no shot of the fan passes */
+				for (k = 0; k < n; k++)
+					if (have[k] && fabs(fabs(remainder(leg[k].th - from[k].th, 2 * SG_PI)) - SG_PI) <= 1e-4 && (!ok || leg[k].L + from[k].L < L))
+					{
+						th = from[k].back; L = leg[k].L + from[k].L; ok = 1;
+					}
+				/* none, or one longer than the way over a pole: round it */
+				for (k = 0; k < n; k++)
+				{
+					double t, l;
+					if (have[k] && (!ok || L > leg[k].L + from[k].L) &&
+						sg_round_pole(&c, poles[k], a, q, &from[k], &leg[k], r.position, e.position, &t, &l) && (!ok || l < L))
+					{
+						th = t; L = l; ok = 1;
+					}
+				}
+			}
+		}
+		if (!ok && !pole && !sg_pole(&c, q))
 		{
 			double d[2], to[2];
 			sg_near_copy(&c, a, q, to);
@@ -1881,5 +2064,260 @@ qaws_status qaws_surface_log(qaws_vec2* out_coordinates, qaws_surface const* sur
 		out_coordinates[i].y = (qaws_scalar)(ok ? L * sin(th) : HUGE_VAL);
 	}
 	qaws_internal_free(f);
+	return st;
+}
+
+/* ------------------------------------------------------------------------ */
+/*  Averages of points                                                      */
+/* ------------------------------------------------------------------------ */
+
+typedef struct sg_center
+{
+	sg_ctx c;
+	qaws_surface const* s;
+	qaws_vec2 const* points;
+	qaws_scalar const* weights;
+	unsigned int count, power;
+	qaws_scalar tol;
+	qaws_vec2* xy;       /* the points seen from the place last summed at */
+} sg_center;
+
+static double sg_center_weight(sg_center const* a, unsigned int i) { return a->weights ? (double)a->weights[i] : 1; }
+
+/* the sum at p, HUGE_VAL when a point is not reached */
+static qaws_status sg_center_sum(sg_center* a, qaws_vec2 p, double* out)
+{
+	unsigned int i;
+	qaws_status const st = qaws_surface_log(a->xy, a->s, p, a->points, a->count, a->tol);
+	*out = 0;
+	for (i = 0; i < a->count && st == QAWS_STATUS_OK; i++)
+	{
+		double const l = hypot((double)a->xy[i].x, (double)a->xy[i].y), w = sg_center_weight(a, i);
+		if (w > 0)
+			*out += w * (a->power == 1 ? l : l * l);
+	}
+	return st;
+}
+
+/* from the place last summed at to the average as if the surface were flat; 0: it is there. *far: the farthest point's distance */
+static int sg_center_step(sg_center const* a, double* v, double* far)
+{
+	double gx = 0, gy = 0, xx = 0, xy = 0, yy = 0, held = 0, all = 0, pull, det;
+	unsigned int i;
+	*far = 0;
+	for (i = 0; i < a->count; i++)
+	{
+		double const x = (double)a->xy[i].x, y = (double)a->xy[i].y, l = hypot(x, y), w = sg_center_weight(a, i);
+		double const stiff = a->power == 1 ? w / l : w;
+		if (!(w > 0))
+			continue;
+		*far = fmax(*far, l);
+		if (a->power == 1 && l <= a->c.tol)
+		{
+			held += w; /* a point under the place holds it by its weight, whichever way it is pulled */
+			continue;
+		}
+		gx += stiff * x; gy += stiff * y; all += stiff;
+		if (l > 0)
+		{
+			xx += stiff * y * y / (l * l); xy -= stiff * x * y / (l * l); yy += stiff * x * x / (l * l);
+		}
+	}
+	pull = hypot(gx, gy);
+	if (!(all > 0) || pull <= held)
+		return 0;
+	v[0] = gx / all * (1 - held / pull); v[1] = gy / all * (1 - held / pull);
+	/* the median by Newton's step, unless the points are in line with the place */
+	det = xx * yy - xy * xy;
+	if (a->power == 1 && held == 0 && det > 1e-6 * all * all)
+	{
+		v[0] = (yy * gx - xy * gy) / det; v[1] = (xx * gy - xy * gx) / det;
+	}
+	return 1;
+}
+
+/* the (at most 4) points the others are the nearest to in sum, straight through space, least first; of 1024 of them spread through the
+   list where there are more */
+static qaws_status sg_center_starts(sg_center const* a, unsigned int* start, unsigned int* out_n)
+{
+	unsigned int const tried = a->count < 1024 ? a->count : 1024;
+	double sums[4] = { HUGE_VAL, HUGE_VAL, HUGE_VAL, HUGE_VAL };
+	unsigned int i, j, k, n = 0;
+	qaws_vec3* x = (qaws_vec3*)qaws_internal_zalloc(a->count, sizeof(qaws_vec3));
+	if (!x)
+		return QAWS_STATUS_ALLOCATION_FAILURE;
+	for (i = 0; i < a->count; i++)
+	{
+		qaws_surface_eval_result r;
+		qaws_status const st = sg_eval(&a->c, (double)a->points[i].x, (double)a->points[i].y, QAWS_SURFACE_EVAL_POSITION, &r);
+		if (st != QAWS_STATUS_OK)
+		{
+			qaws_internal_free(x);
+			return st;
+		}
+		x[i] = r.position;
+	}
+	for (k = 0; k < tried; k++)
+	{
+		unsigned int const at = (unsigned int)((unsigned long long)k * a->count / tried);
+		double sum = 0;
+		for (i = 0; i < a->count; i++)
+		{
+			double const l = sg_apart(x[i], x[at]);
+			sum += sg_center_weight(a, i) * (a->power == 1 ? l : l * l);
+		}
+		for (j = n < 4 ? n : 4; j > 0 && sum < sums[j - 1]; j--)
+			if (j < 4)
+			{
+				sums[j] = sums[j - 1]; start[j] = start[j - 1];
+			}
+		if (j < 4)
+		{
+			sums[j] = sum; start[j] = at;
+			n += n < 4;
+		}
+	}
+	qaws_internal_free(x);
+	*out_n = n;
+	return QAWS_STATUS_OK;
+}
+
+qaws_status qaws_surface_find_center(qaws_vec2* out_center, qaws_scalar* out_sum, qaws_surface const* surface, qaws_vec2 const* points,
+	qaws_scalar const* weights, unsigned int count, unsigned int power, qaws_scalar tolerance)
+{
+	double const noise = sizeof(qaws_scalar) == 4 ? 1e-6 : 1e-14;
+	sg_center a;
+	qaws_vec2 p = { 0, 0 };
+	unsigned int start[4];
+	double sum = HUGE_VAL, last = HUGE_VAL, all = 0, B[4] = { 1, 0, 0, 1 }, was[2] = { 0, 0 }, moved[2] = { 0, 0 };
+	int learnt = 0;
+	unsigned int i, k;
+	qaws_status st;
+	if (!surface || !points || !count || !out_center || (power != 1 && power != 2))
+		return QAWS_STATUS_INVALID_ARGUMENT;
+	memset(&a, 0, sizeof(a));
+	for (i = 0; i < count; i++)
+	{
+		double const w = weights ? (double)weights[i] : 1;
+		if (!(w >= 0) || !isfinite(w) || !isfinite((double)points[i].x) || !isfinite((double)points[i].y))
+			return QAWS_STATUS_INVALID_ARGUMENT;
+		all += w;
+	}
+	if (!(all > 0))
+		return QAWS_STATUS_INVALID_ARGUMENT;
+	if ((st = sg_init(&a.c, surface, (double)tolerance)) != QAWS_STATUS_OK)
+		return st;
+	a.s = surface; a.points = points; a.weights = weights; a.count = count; a.power = power; a.tol = tolerance;
+	a.xy = (qaws_vec2*)qaws_internal_zalloc(count, sizeof(qaws_vec2));
+	if (!a.xy)
+		return QAWS_STATUS_ALLOCATION_FAILURE;
+	st = sg_center_starts(&a, start, &k);
+	for (i = 0; i < k && st == QAWS_STATUS_OK; i++)
+	{
+		double there;
+		if ((st = sg_center_sum(&a, points[start[i]], &there)) == QAWS_STATUS_OK && there < sum)
+		{
+			sum = there; p = points[start[i]];
+		}
+	}
+	if (st != QAWS_STATUS_OK)
+	{
+		qaws_internal_free(a.xy);
+		return st;
+	}
+	if (!isfinite(sum))
+	{
+		qaws_internal_free(a.xy);
+		return QAWS_STATUS_NUMERICAL_FAILURE;
+	}
+	for (k = 0; k < 200; k++)
+	{
+		double from[2], v[2], go[2], length, step, far, det, there = sum;
+		int pole, taken = 0;
+		/* (the points seen from p: a try that went no lower left them seen from elsewhere) */
+		if ((st = sg_center_sum(&a, p, &sum)) != QAWS_STATUS_OK || !sg_center_step(&a, v, &far))
+			break;
+		length = hypot(v[0], v[1]);
+		if (length <= a.c.tol)
+			break;
+		/* how the flat average falls short as the surface bends, learnt from one step to the next (Broyden's update) */
+		if (learnt)
+		{
+			double const ss = moved[0] * moved[0] + moved[1] * moved[1];
+			double const ex = was[0] - v[0] - B[0] * moved[0] - B[1] * moved[1], ey = was[1] - v[1] - B[2] * moved[0] - B[3] * moved[1];
+			B[0] += ex * moved[0] / ss; B[1] += ex * moved[1] / ss; B[2] += ey * moved[0] / ss; B[3] += ey * moved[1] / ss;
+		}
+		det = B[0] * B[3] - B[1] * B[2];
+		go[0] = (B[3] * v[0] - B[1] * v[1]) / det; go[1] = (B[0] * v[1] - B[2] * v[0]) / det;
+		if (!(det > 0) || !(go[0] * v[0] + go[1] * v[1] > 0.1 * length * hypot(go[0], go[1])) || !(hypot(go[0], go[1]) < 10 * length))
+		{
+			B[0] = B[3] = 1; B[1] = B[2] = 0;
+			go[0] = v[0]; go[1] = v[1];
+		}
+		was[0] = v[0]; was[1] = v[1];
+		length = hypot(go[0], go[1]);
+		learnt = 0;
+		from[0] = (double)p.x; from[1] = (double)p.y;
+		pole = sg_pole(&a.c, from);
+		for (step = fmin(1, far / length), i = 0; i < 12 && !taken; step *= 0.5, i++)
+		{
+			double y[4];
+			qaws_vec2 to;
+			/* shortcut: a way that leaves the surface is only shortened, slide along the border when averages on it matter */
+			if (sg_ray(&a.c, from, pole, atan2(go[1], go[0]), step * length, y) != QAWS_STATUS_OK)
+				continue;
+			to.x = (qaws_scalar)sg_wrap(y[0], a.c.u0, a.c.pu); to.y = (qaws_scalar)sg_wrap(y[1], a.c.v0, a.c.pv);
+			if (sg_center_sum(&a, to, &there) == QAWS_STATUS_OK && there <= sum * (1 + noise))
+			{
+				p = to; taken = learnt = 1;
+				moved[0] = step * go[0]; moved[1] = step * go[1];
+				/* beside a pole the coordinates turn too fast to come closer: the pole itself, if no worse */
+				for (pole = 0; pole < 2; pole++)
+				{
+					qaws_vec2 end;
+					double e[2], at;
+					e[0] = a.c.u0; e[1] = pole ? a.c.v1 : a.c.v0;
+					if (!(fabs((double)to.y - e[1]) <= 1e-2 * (a.c.v1 - a.c.v0)) || !sg_pole(&a.c, e))
+						continue;
+					end.x = (qaws_scalar)e[0]; end.y = (qaws_scalar)e[1];
+					if (sg_center_sum(&a, end, &at) == QAWS_STATUS_OK && at <= there * (1 + noise))
+					{
+						there = at; p = end;
+						learnt = 0; /* (another frame) */
+						B[0] = B[3] = 1; B[1] = B[2] = 0;
+					}
+				}
+			}
+		}
+		/* (no lower, or down to rounding and the steps no longer shrinking) */
+		if (!taken || (there >= sum * (1 - noise) && length > 0.5 * last))
+			break;
+		last = length;
+	}
+	/* a median coming close to a point it is held by: that point */
+	if (st == QAWS_STATUS_OK && power == 1 && (st = sg_center_sum(&a, p, &sum)) == QAWS_STATUS_OK)
+	{
+		double least = HUGE_VAL, there;
+		unsigned int near = 0;
+		for (i = 0; i < count; i++)
+		{
+			double const l = hypot((double)a.xy[i].x, (double)a.xy[i].y);
+			if (sg_center_weight(&a, i) > 0 && l < least)
+			{
+				least = l; near = i;
+			}
+		}
+		if (sg_center_sum(&a, points[near], &there) == QAWS_STATUS_OK && there <= sum)
+		{
+			sum = there; p = points[near];
+		}
+	}
+	if (st == QAWS_STATUS_OK)
+	{
+		*out_center = p;
+		if (out_sum)
+			*out_sum = (qaws_scalar)sum;
+	}
+	qaws_internal_free(a.xy);
 	return st;
 }
