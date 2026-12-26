@@ -30,6 +30,7 @@ typedef struct qaws_surface_batch_desc {
 	qaws_scalar flatness;                  /* deviation bound; 0 = 2^-9 of the scene extent */
 	qaws_batch_executor const* executor;   /* optional */
 	qaws_progress const* progress;         /* optional: cancel and progress reports */
+	int trims;                             /* sets only: 1 = trimmed surfaces are met only where they are kept */
 } qaws_surface_batch_desc;
 
 typedef struct qaws_surface_set qaws_surface_set;   /* opaque */
@@ -42,10 +43,25 @@ unsigned int qaws_surface_set_get_patch_count(qaws_surface_set const* set);
 A set does the flattening once, for surfaces queried again and again (a
 terrain against changing points). It copies the `surfaces` and `families`
 arrays but keeps pointers to the surfaces themselves: they must outlive the
-set and stay unchanged. Its `executor` is used by every query on the set.
+set and stay unchanged. The grid the closest points and rays search is built
+with it too, so a single question costs only its own search. Its `executor` is used by every query on the set.
 `families` groups surfaces for pair queries over a set against itself
 (surfaces of one family are not paired); against another set, `surface_a`
 indexes the first set and `surface_b` the other.
+
+Trimmed surfaces count whole, their base's domain over, unless
+`desc.trims` is 1. Then:
+
+- rays (`qaws_surface_set_raycast`) and curves
+  (`qaws_curve_set_find_surface_intersections`) go through what a trim took
+  away;
+- a closest point is one of the kept part or of its trim curves, reported
+  with its (u, v) on the curve then. Trim curves are searched inside the
+  base's domain.
+
+The trim curves must then outlive the set too. The curves where two surfaces
+meet are not cut at the trims either way, and the one-shot
+`qaws_surface_batch_*` functions do not look at `trims`.
 
 - `qaws_surface_set_create`: `QAWS_STATUS_INVALID_ARGUMENT` on a NULL
   `desc`/`out_set` or a NULL surface, `QAWS_STATUS_ALLOCATION_FAILURE` when

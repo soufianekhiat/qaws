@@ -22,6 +22,7 @@
 #include "qaws_clip_engine.h"
 #include "qaws_skeleton.h"
 #include "qaws_progress.h"
+#include "qaws_batch_executor.h"
 
 /*
  * Curves and regions on a parametric surface, defined by the surface's own
@@ -402,6 +403,22 @@ qaws_status qaws_surface_distance(qaws_scalar* out_distance, qaws_surface const*
    meridians', counter-clockwise seen from outside. */
 qaws_status qaws_surface_log(qaws_vec2* out_coordinates, qaws_surface const* surface, qaws_vec2 p, qaws_vec2 const* points,
 	unsigned int count, qaws_scalar tolerance);
+
+/* The surface about one point p laid flat, kept for as many questions as there are (a brush or a decal moved about under the
+   hand): the 64 geodesics from p run once, out to `distance` along the surface, 0: all of it. Points
+   farther than that may not be found. Any threads may ask at once; surface must outlive the map. */
+typedef struct qaws_tangent_map qaws_tangent_map;
+
+qaws_status qaws_tangent_map_create(qaws_tangent_map** out_map, qaws_surface const* surface, qaws_vec2 p, qaws_scalar distance,
+	qaws_scalar tolerance);
+void qaws_tangent_map_destroy(qaws_tangent_map* map);
+/* qaws_surface_log from p: per point (u, v) its x y in p's tangent plane; executor may be NULL */
+qaws_status qaws_tangent_map_log(qaws_vec2* out_coordinates, qaws_tangent_map const* map, qaws_vec2 const* points, unsigned int count,
+	qaws_batch_executor const* executor);
+/* back: per x y the point (u, v) where the geodesic that way ends after that length; HUGE_VAL twice where it leaves the
+   surface first */
+qaws_status qaws_tangent_map_exp(qaws_vec2* out_points, qaws_tangent_map const* map, qaws_vec2 const* coordinates, unsigned int count,
+	qaws_batch_executor const* executor);
 
 /* The average of weighted points along the surface: the place where their geodesic distances' squares (power 2, the mean) or
    the distances (1, the median, which a few far points hardly move) sum to the least. weights 0 or more, NULL: 1 each.

@@ -47,6 +47,28 @@ least squares, on the domain [0, 1].
   `QAWS_STATUS_INVALID_CONTROL_POINT_COUNT` (`n <= degree` or `n > m`), `QAWS_STATUS_NUMERICAL_FAILURE` (singular
   normal equations), `QAWS_STATUS_ALLOCATION_FAILURE`.
 
+### Many fits at the same parameters
+
+```c
+typedef struct qaws_curve_fitter qaws_curve_fitter;
+
+qaws_status qaws_curve_fitter_create(qaws_curve_fitter** out_fitter, qaws_bspline_fit_desc const* desc);
+void qaws_curve_fitter_destroy(qaws_curve_fitter* fitter);
+qaws_status qaws_curve_fitter_solve(qaws_curve** out_curve, qaws_curve_fitter const* fitter, void const* data_points);
+```
+
+For an animated curve or the rows of a grid, the knots, the basis and the factored equations are worked out once;
+each solve then costs in proportion to the points. The curve is `qaws_curve_fit_bspline`'s for those points and
+parameters, to the last digit.
+
+- `desc->data_points` may be NULL when `desc->parameters` is given. Without parameters they are taken from the
+  points and stay as they are for every solve.
+- Nothing of `desc` is kept. Any threads may solve with one fitter at once.
+- `create` returns the statuses of `qaws_curve_fit_bspline`; `solve` takes as many points, of the same dimension,
+  as the fitter's.
+
+`qaws_surface_fit_grid`, `qaws_surface_fit_loft` and `qaws_surface_blend` fit their rows this way.
+
 ---
 
 ## SVG path data

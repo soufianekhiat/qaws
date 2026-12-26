@@ -16,6 +16,7 @@
 
 #include "qaws_surface_types.h"
 #include "qaws_curve.h"
+#include "qaws_batch_executor.h"
 
 /* Trimmed surface: restricts a base surface to a region defined by trim loops
    in (u,v) parameter space.
@@ -51,6 +52,18 @@ qaws_status qaws_surface_trim_contains(
 	int* out_inside,
 	qaws_surface const* trimmed_surface, qaws_scalar u,
 	qaws_scalar v);
+
+/* The same question asked many times of one trimmed surface: its loops' samples taken once and sorted into bands, so a
+   point meets only those level with it, and the curves are evaluated only for a point right beside them. The answers are
+   qaws_surface_trim_contains's. Any threads may ask at once. The surface, its base and its curves must outlive the query
+   and stay unchanged. INVALID_ARGUMENT for a surface that is not trimmed. */
+typedef struct qaws_trim_query qaws_trim_query;
+
+qaws_status qaws_trim_query_create(qaws_trim_query** out_query, qaws_surface const* trimmed_surface);
+void qaws_trim_query_destroy(qaws_trim_query* query);
+/* out_inside: 1 or 0 per point, count of them, in (u, v); executor may be NULL */
+qaws_status qaws_trim_query_contains(int* out_inside, qaws_trim_query const* query, qaws_vec2 const* points, unsigned int count,
+	qaws_batch_executor const* executor);
 
 /* A trimmed surface read back (a trimmed surface made here, by
    qaws_surface_region_create_trimmed, or a shatter's piece): its base surface

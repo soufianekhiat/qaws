@@ -204,6 +204,9 @@ qaws_surface const* qaws_internal_trim_base(qaws_surface const* surface);
 unsigned int qaws_internal_trim_loop_count(qaws_surface const* surface);
 struct qaws_curve;
 struct qaws_curve const* const* qaws_internal_trim_loop(unsigned int* out_count, int* out_outer, qaws_surface const* surface, unsigned int index);
+/* qaws_trim_query_contains for one point */
+struct qaws_trim_query;
+int qaws_internal_trim_query_inside(struct qaws_trim_query const* query, qaws_scalar u, qaws_scalar v);
 
 /* qaws_surface_evaluate_batch on B-spline and NURBS surfaces of degrees 1 to 5: the u and v basis functions of a SIMD
    register's worth of points at once (qaws_internal_bspline_basis_derivs_lanes), each result as qaws_surface_evaluate

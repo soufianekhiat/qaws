@@ -9,6 +9,7 @@
 #include "internal/qaws_internal_batch.h"
 #include "internal/qaws_internal_parallel.h"
 #include "internal/qaws_internal_progress.h"
+#include "internal/qaws_internal_surface.h"
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -55,6 +56,168 @@ qaws_scalar sb_dot(qaws_scalar const* a, qaws_scalar const* b)
 static char const* const ss_stages[] = { "flatten" };
 static char const* const sc_stages[] = { "flatten", "query" };
 
+/* the grid over a set's patches and trim pieces */
+static qaws_status sf_grid(qaws_surface_set* set)
+{
+	unsigned int const n = set->npatch + set->npiece;
+	qaws_bp_box* boxes;
+	unsigned int i, k;
+	qaws_status s;
+	if (!n)
+		return QAWS_STATUS_OK;
+	boxes = (qaws_bp_box*)qaws_internal_malloc(qaws_internal_mul2(n, sizeof(qaws_bp_box)));
+	if (!boxes)
+		return QAWS_STATUS_ALLOCATION_FAILURE;
+	for (i = 0; i < n; i++)
+	{
+		qaws_scalar const* lo = i < set->npatch ? set->patches[i].lo : set->pieces[i - set->npatch].lo;
+		qaws_scalar const* hi = i < set->npatch ? set->patches[i].hi : set->pieces[i - set->npatch].hi;
+		for (k = 0; k < 3; k++)
+		{
+			boxes[i].lo[k] = (double)lo[k];
+			boxes[i].hi[k] = (double)hi[k];
+		}
+	}
+	s = qaws_internal_grid_create(&set->grid, boxes, n, 3);
+	qaws_internal_free(boxes);
+	return s;
+}
+
+/* a trim curve's point on its surface, how it moves there (d may be NULL), and whether it is in the surface's domain */
+static qaws_status sf_trim_point(qaws_scalar* uv, qaws_scalar* p, qaws_scalar* d, int* in, qaws_curve const* c, qaws_surface const* s, qaws_scalar t)
+{
+	qaws_range const ur = qaws_surface_get_u_range(s), vr = qaws_surface_get_v_range(s);
+	qaws_scalar const eu = (ur.max_value - ur.min_value) * SB_PAR_REL, ev = (vr.max_value - vr.min_value) * SB_PAR_REL;
+	qaws_eval_result_2d e;
+	qaws_surface_eval_result r;
+	qaws_status st;
+	memset(&r, 0, sizeof r);
+	st = qaws_curve_evaluate_2d(&e, c, t, d ? QAWS_EVAL_FLAG_POSITION | QAWS_EVAL_FLAG_D1 : QAWS_EVAL_FLAG_POSITION);
+	if (st == QAWS_STATUS_OK)
+		st = qaws_surface_evaluate(&r, s, e.position.x, e.position.y,
+			d ? QAWS_SURFACE_EVAL_POSITION | QAWS_SURFACE_EVAL_DU | QAWS_SURFACE_EVAL_DV : QAWS_SURFACE_EVAL_POSITION);
+	if (st != QAWS_STATUS_OK)
+		return st;
+	uv[0] = e.position.x; uv[1] = e.position.y;
+	p[0] = r.position.x; p[1] = r.position.y; p[2] = r.position.z;
+	*in = uv[0] >= ur.min_value - eu && uv[0] <= ur.max_value + eu && uv[1] >= vr.min_value - ev && uv[1] <= vr.max_value + ev;
+	if (d)
+	{
+		d[0] = r.du.x * e.d1.x + r.dv.x * e.d1.y;
+		d[1] = r.du.y * e.d1.x + r.dv.y * e.d1.y;
+		d[2] = r.du.z * e.d1.x + r.dv.z * e.d1.y;
+	}
+	return QAWS_STATUS_OK;
+}
+
+/* a trim curve from t0 to t1 in pieces, halved until its quarter points are within the flatness of the chord's */
+static qaws_status sf_trim_split(qaws_surface_set* set, unsigned int* cap, qaws_curve const* c, unsigned int owner, qaws_scalar t0, qaws_scalar const* a,
+	int a_in, qaws_scalar t1, qaws_scalar const* b, int b_in, unsigned int depth)
+{
+	qaws_surface const* s = set->desc.surfaces[owner];
+	qaws_scalar uv[2], q[3][3], r = 0;
+	int in[3];
+	unsigned int i, k;
+	qaws_trim_piece* o;
+	for (i = 0; i < 3; i++)
+	{
+		qaws_scalar const w = (qaws_scalar)(i + 1) / 4;
+		qaws_scalar d[3], l;
+		qaws_status const st = sf_trim_point(uv, q[i], NULL, &in[i], c, s, t0 + w * (t1 - t0));
+		if (st != QAWS_STATUS_OK)
+			return st;
+		for (k = 0; k < 3; k++)
+			d[k] = q[i][k] - (a[k] + w * (b[k] - a[k]));
+		l = (qaws_scalar)sqrt(sb_dot(d, d));
+		r = l > r ? l : r;
+	}
+	if (r > set->flat && depth)
+	{
+		qaws_scalar const t = t0 + (t1 - t0) / 2;
+		qaws_status const st = sf_trim_split(set, cap, c, owner, t0, a, a_in, t, q[1], in[1], depth - 1);
+		return st != QAWS_STATUS_OK ? st : sf_trim_split(set, cap, c, owner, t, q[1], in[1], t1, b, b_in, depth - 1);
+	}
+	if (set->npiece == *cap)
+	{
+		unsigned int const n = qaws_internal_grow(*cap, (size_t)set->npiece + 1, 64);
+		qaws_trim_piece* g = n ? (qaws_trim_piece*)qaws_internal_realloc(set->pieces, qaws_internal_mul2(n, sizeof *g)) : NULL;
+		if (!g)
+			return QAWS_STATUS_ALLOCATION_FAILURE;
+		set->pieces = g;
+		*cap = n;
+	}
+	o = &set->pieces[set->npiece++];
+	o->curve = c; o->owner = owner;
+	o->t0 = t0; o->t1 = t1;
+	o->in[0] = a_in; o->in[1] = b_in;
+	for (k = 0; k < 3; k++)
+	{
+		o->p[0][k] = a[k]; o->p[1][k] = b[k];
+		o->lo[k] = (a[k] < b[k] ? a[k] : b[k]) - 2 * r;
+		o->hi[k] = (a[k] > b[k] ? a[k] : b[k]) + 2 * r;
+	}
+	return QAWS_STATUS_OK;
+}
+
+/* the queries, the trim curves' pieces and the patches' kept corners */
+static qaws_status sf_trims(qaws_surface_set* set)
+{
+	unsigned int i, l, c, k, cap = 0;
+	qaws_status st = QAWS_STATUS_OK;
+	set->trims = (qaws_trim_query**)qaws_internal_zalloc((size_t)set->desc.surface_count + 1, sizeof(qaws_trim_query*));
+	set->kept = (unsigned char*)qaws_internal_malloc((size_t)set->npatch + 1);
+	if (!set->trims || !set->kept)
+		return QAWS_STATUS_ALLOCATION_FAILURE;
+	for (i = 0; i < set->desc.surface_count && st == QAWS_STATUS_OK; i++)
+	{
+		qaws_surface const* s = set->desc.surfaces[i];
+		if (!qaws_internal_trim_base(s))
+			continue;
+		st = qaws_trim_query_create(&set->trims[i], s);
+		for (l = 0; l < qaws_internal_trim_loop_count(s) && st == QAWS_STATUS_OK; l++)
+		{
+			unsigned int count = 0;
+			int outer;
+			qaws_curve const* const* curves = qaws_internal_trim_loop(&count, &outer, s, l);
+			for (c = 0; c < count && st == QAWS_STATUS_OK; c++)
+			{
+				/* shortcut: 32 parts to start with, more when a curve can turn away and back between their quarter points */
+				qaws_range const range = curves[c]->parameter_range;
+				qaws_scalar t0 = range.min_value, uv[2], a[3];
+				int a_in;
+				st = sf_trim_point(uv, a, NULL, &a_in, curves[c], s, t0);
+				for (k = 1; k <= 32 && st == QAWS_STATUS_OK; k++)
+				{
+					qaws_scalar const t1 = k == 32 ? range.max_value : range.min_value + (range.max_value - range.min_value) * (qaws_scalar)k / 32;
+					qaws_scalar b[3];
+					int b_in;
+					st = sf_trim_point(uv, b, NULL, &b_in, curves[c], s, t1);
+					if (st == QAWS_STATUS_OK)
+						st = sf_trim_split(set, &cap, curves[c], i, t0, a, a_in, t1, b, b_in, 16);
+					t0 = t1; a_in = b_in;
+					memcpy(a, b, sizeof a);
+				}
+			}
+		}
+	}
+	for (i = 0; i < set->npatch && st == QAWS_STATUS_OK; i++)
+	{
+		qaws_flat_patch const* P = &set->patches[i];
+		qaws_trim_query const* q = set->trims[P->owner];
+		set->kept[i] = 0;
+		for (k = 0; k < 4; k++)
+			if (!q || qaws_internal_trim_query_inside(q, k & 1 ? P->u1 : P->u0, k & 2 ? P->v1 : P->v0))
+				set->kept[i] |= (unsigned char)(1u << k);
+	}
+	return st;
+}
+
+/* is (u, v) of a surface kept? */
+static int sf_kept(qaws_surface_set const* set, unsigned int surface, qaws_scalar u, qaws_scalar v)
+{
+	return !set->trims || !set->trims[surface] || qaws_internal_trim_query_inside(set->trims[surface], u, v);
+}
+
 qaws_status qaws_surface_set_create(qaws_surface_set** out_set, qaws_surface_batch_desc const* desc)
 {
 	qaws_pg g;
@@ -94,6 +257,10 @@ qaws_status qaws_surface_set_create(qaws_surface_set** out_set, qaws_surface_bat
 		if (s == QAWS_STATUS_OK && QAWS_PG_STEP(&g, i + 1))
 			s = QAWS_STATUS_CANCELLED;
 	}
+	if (s == QAWS_STATUS_OK && desc->trims)
+		s = sf_trims(set);
+	if (s == QAWS_STATUS_OK)
+		s = sf_grid(set);
 	if (s == QAWS_STATUS_OK)
 		qaws_pg_end(&g);
 	if (s != QAWS_STATUS_OK)
@@ -107,8 +274,15 @@ qaws_status qaws_surface_set_create(qaws_surface_set** out_set, qaws_surface_bat
 
 void qaws_surface_set_destroy(qaws_surface_set* set)
 {
+	unsigned int i;
 	if (!set)
 		return;
+	for (i = 0; set->trims && i < set->desc.surface_count; i++)
+		qaws_trim_query_destroy(set->trims[i]);
+	qaws_internal_free(set->trims);
+	qaws_internal_free(set->pieces);
+	qaws_internal_free(set->kept);
+	qaws_internal_grid_destroy(set->grid);
 	qaws_internal_free((void*)set->desc.surfaces);
 	qaws_internal_free((void*)set->desc.families);
 	qaws_internal_free(set->patches);
@@ -259,15 +433,68 @@ static qaws_scalar sc_refine(qaws_surface const* s, qaws_scalar const* p, qaws_s
 	return (qaws_scalar)sqrt(sb_dot(w, w));
 }
 
+/* the nearest point of a trim piece: one of its ends, or where the way to p is square to it. HUGE_VAL: none in the domain */
+static qaws_scalar sc_piece(qaws_surface const* s, qaws_trim_piece const* P, qaws_scalar const* p, qaws_scalar* u, qaws_scalar* v, qaws_scalar* pos)
+{
+	qaws_scalar t[2], f[2], best = (qaws_scalar)HUGE_VAL;
+	unsigned int it, k;
+	int side = -1;
+	t[0] = P->t0; t[1] = P->t1;
+	f[0] = f[1] = 0;
+	for (it = 0; it < 64; it++)
+	{
+		qaws_scalar uv[2], q[3], d[3], w[3], l, g, at;
+		int in;
+		if (it < 2)
+			at = t[it];
+		else
+		{
+			/* the false position, a side's value halved when it stays put twice */
+			if (!(f[0] < 0 && f[1] > 0))
+				break;
+			at = t[1] - f[1] * (t[1] - t[0]) / (f[1] - f[0]);
+			if (!(at > t[0] && at < t[1]))
+				at = t[0] + (t[1] - t[0]) / 2;
+			if (!(at > t[0] && at < t[1]) || t[1] - t[0] <= (P->t1 - P->t0) * SB_STEP_REL)
+				break;
+		}
+		if (sf_trim_point(uv, q, d, &in, P->curve, s, at) != QAWS_STATUS_OK)
+			break;
+		for (k = 0; k < 3; k++)
+			w[k] = q[k] - p[k];
+		l = (qaws_scalar)sqrt(sb_dot(w, w));
+		if (in && l < best)
+		{
+			best = l;
+			*u = uv[0]; *v = uv[1];
+			pos[0] = q[0]; pos[1] = q[1]; pos[2] = q[2];
+		}
+		g = sb_dot(w, d);
+		if (it < 2)
+			f[it] = g;
+		else
+		{
+			k = g > 0;
+			t[k] = at; f[k] = g;
+			if (side == (int)k)
+				f[1 - k] /= 2;
+			side = (int)k;
+			if (g == 0)
+				break;
+		}
+	}
+	return best;
+}
+
 typedef struct sc_cand
 {
-	unsigned int patch;
+	unsigned int patch;         /* npatch on: a trim piece */
 	qaws_scalar lb;
 } sc_cand;
 
 typedef struct sc_ctx
 {
-	qaws_flat_patch const* patches;
+	qaws_surface_set const* set;
 	unsigned int* stamp;
 	unsigned int query;
 	qaws_scalar const* p;
@@ -280,7 +507,10 @@ typedef struct sc_ctx
 static void sc_visit(void* user, unsigned int item)
 {
 	sc_ctx* x = (sc_ctx*)user;
-	qaws_flat_patch const* P = &x->patches[item];
+	qaws_surface_set const* S = x->set;
+	qaws_flat_patch const* P = item < S->npatch ? &S->patches[item] : NULL;
+	qaws_trim_piece const* T = P ? NULL : &S->pieces[item - S->npatch];
+	qaws_scalar const *lo = P ? P->lo : T->lo, *hi = P ? P->hi : T->hi;
 	qaws_scalar lb = 0, e;
 	int k, i;
 	if (x->stamp[item] == x->query)
@@ -288,18 +518,20 @@ static void sc_visit(void* user, unsigned int item)
 	x->stamp[item] = x->query;
 	for (k = 0; k < 3; k++)
 	{
-		e = x->p[k] < P->lo[k] ? P->lo[k] - x->p[k] : (x->p[k] > P->hi[k] ? x->p[k] - P->hi[k] : 0);
+		e = x->p[k] < lo[k] ? lo[k] - x->p[k] : (x->p[k] > hi[k] ? x->p[k] - hi[k] : 0);
 		lb += e * e;
 	}
 	lb = (qaws_scalar)sqrt(lb);
 	if (lb > x->best_ub)
 		return;
-	/* the corners lie on the surface: an upper bound */
-	for (i = 0; i < 4; i++)
+	/* the corners (a piece's ends) lie on the surface: an upper bound */
+	for (i = 0; i < (P ? 4 : 2); i++)
 	{
 		qaws_scalar d[3], dd;
+		if (P ? S->kept && !(S->kept[item] >> i & 1) : !T->in[i])
+			continue;
 		for (k = 0; k < 3; k++)
-			d[k] = P->p[i][k] - x->p[k];
+			d[k] = (P ? P->p[i][k] : T->p[i][k]) - x->p[k];
 		dd = (qaws_scalar)sqrt(sb_dot(d, d));
 		if (dd < x->best_ub)
 			x->best_ub = dd;
@@ -331,10 +563,7 @@ static int sc_cmp(void const* a, void const* b)
 
 typedef struct sc_job
 {
-	qaws_surface const* const* surfaces;
-	qaws_flat_patch const* patches;
-	unsigned int npatch;
-	qaws_bp_grid* grid;
+	qaws_surface_set const* set;
 	qaws_scalar const* points;
 	qaws_scalar max_distance;
 	qaws_surface_batch_closest* out;
@@ -345,17 +574,19 @@ static qaws_status sc_chunk(void* ctx, unsigned int chunk, unsigned int begin, u
 {
 	static int const tri[2][3] = { { 0, 1, 3 }, { 0, 3, 2 } };
 	sc_job const* J = (sc_job const*)ctx;
+	qaws_surface_set const* S = J->set;
+	unsigned int const nitem = S->npatch + S->npiece;
 	qaws_surface_batch_stats* stats = &J->stats[chunk];
 	sc_ctx x;
 	unsigned int i, k;
 	qaws_status s = QAWS_STATUS_OK;
 	memset(&x, 0, sizeof(x));
-	x.stamp = (unsigned int*)qaws_internal_malloc(qaws_internal_mul2(J->npatch, sizeof(unsigned int)));
+	x.stamp = (unsigned int*)qaws_internal_malloc(qaws_internal_mul2(nitem, sizeof(unsigned int)));
 	if (!x.stamp)
 		return QAWS_STATUS_ALLOCATION_FAILURE;
-	for (i = 0; i < J->npatch; i++)
+	for (i = 0; i < nitem; i++)
 		x.stamp[i] = ~0u;
-	x.patches = J->patches;
+	x.set = S;
 	for (i = begin; i < end && s == QAWS_STATUS_OK; i++)
 	{
 		qaws_scalar const* p = J->points + 3 * i;
@@ -369,7 +600,7 @@ static qaws_status sc_chunk(void* ctx, unsigned int chunk, unsigned int begin, u
 		pd[0] = (double)p[0]; pd[1] = (double)p[1]; pd[2] = (double)p[2];
 		for (r = 0;; r++)
 		{
-			double b = qaws_internal_grid_ring(J->grid, pd, r, sc_visit, &x);
+			double b = qaws_internal_grid_ring(S->grid, pd, r, sc_visit, &x);
 			if (x.failed)
 			{
 				s = QAWS_STATUS_ALLOCATION_FAILURE;
@@ -384,7 +615,9 @@ static qaws_status sc_chunk(void* ctx, unsigned int chunk, unsigned int begin, u
 		qsort(x.cand, x.ncand, sizeof(sc_cand), sc_cmp);
 		for (c = 0; c < x.ncand; c++)
 		{
-			qaws_flat_patch const* P = &J->patches[x.cand[c].patch];
+			unsigned int const item = x.cand[c].patch;
+			qaws_flat_patch const* P = &S->patches[item < S->npatch ? item : 0];
+			unsigned int const owner = item < S->npatch ? P->owner : S->pieces[item - S->npatch].owner;
 			qaws_scalar uc[4], vc[4], wb[3], u, v, d, pos[3], seed_d = (qaws_scalar)HUGE_VAL;
 			int t, ts = 0;
 			qaws_scalar wsel[3] = { 1, 0, 0 };
@@ -392,6 +625,12 @@ static qaws_status sc_chunk(void* ctx, unsigned int chunk, unsigned int begin, u
 				break;
 			stats->candidate_count++;
 			stats->newton_count++;
+			if (item >= S->npatch)
+			{
+				u = v = pos[0] = pos[1] = pos[2] = 0;
+				d = sc_piece(S->desc.surfaces[owner], &S->pieces[item - S->npatch], p, &u, &v, pos);
+				goto candidate;
+			}
 			uc[0] = P->u0; vc[0] = P->v0; uc[1] = P->u1; vc[1] = P->v0; uc[2] = P->u0; vc[2] = P->v1; uc[3] = P->u1; vc[3] = P->v1;
 			/* the seed: the nearest point of the patch's two triangles */
 			for (t = 0; t < 2; t++)
@@ -413,11 +652,30 @@ static qaws_status sc_chunk(void* ctx, unsigned int chunk, unsigned int begin, u
 			}
 			u = wsel[0] * uc[tri[ts][0]] + wsel[1] * uc[tri[ts][1]] + wsel[2] * uc[tri[ts][2]];
 			v = wsel[0] * vc[tri[ts][0]] + wsel[1] * vc[tri[ts][1]] + wsel[2] * vc[tri[ts][2]];
-			d = sc_refine(J->surfaces[P->owner], p, &u, &v, pos);
-			if (d < best || (d == best && P->owner < bsurf))
+			d = sc_refine(S->desc.surfaces[owner], p, &u, &v, pos);
+			if (!sf_kept(S, owner, u, v))
+			{
+				/* taken away there: the nearest is on a trim curve, or at another patch's; the corners kept stand in */
+				d = (qaws_scalar)HUGE_VAL;
+				for (t = 0; t < 4; t++)
+				{
+					qaws_scalar w[3], l;
+					for (k = 0; k < 3; k++)
+						w[k] = P->p[t][k] - p[k];
+					l = (qaws_scalar)sqrt(sb_dot(w, w));
+					if ((S->kept[item] >> t & 1) && l < d)
+					{
+						d = l;
+						u = uc[t]; v = vc[t];
+						pos[0] = P->p[t][0]; pos[1] = P->p[t][1]; pos[2] = P->p[t][2];
+					}
+				}
+			}
+		candidate:
+			if (d < best || (d == best && owner < bsurf && d < (qaws_scalar)HUGE_VAL))
 			{
 				best = d;
-				bsurf = P->owner;
+				bsurf = owner;
 				bu = u;
 				bv = v;
 				bp[0] = pos[0]; bp[1] = pos[1]; bp[2] = pos[2];
@@ -440,55 +698,36 @@ static qaws_status sc_chunk(void* ctx, unsigned int chunk, unsigned int begin, u
 	return s;
 }
 
-static qaws_status sc_run(qaws_surface const* const* surfaces, qaws_flat_patch const* patches, unsigned int npatch, qaws_scalar const* points,
-	unsigned int point_count, qaws_scalar max_distance, qaws_batch_executor const* executor, qaws_surface_batch_closest* out, qaws_surface_batch_stats* stats,
+static qaws_status sc_run(qaws_surface_set const* set, qaws_scalar const* points, unsigned int point_count, qaws_scalar max_distance, qaws_batch_executor const* executor, qaws_surface_batch_closest* out, qaws_surface_batch_stats* stats,
 	qaws_pg* g)
 {
 	sc_job J;
-	qaws_bp_box* boxes;
 	unsigned int i, k, nchunk;
 	qaws_status s;
 	memset(&J, 0, sizeof(J));
-	stats->patch_count = npatch;
+	stats->patch_count = set->npatch;
 	for (i = 0; i < point_count; i++)
 	{
 		memset(&out[i], 0, sizeof(out[i]));
 		out[i].surface = QAWS_CURVE_BATCH_NONE;
 	}
-	if (!npatch || !point_count)
+	if (!set->npatch || !point_count)
 		return QAWS_STATUS_OK;
-	boxes = (qaws_bp_box*)qaws_internal_malloc(qaws_internal_mul2(npatch, sizeof(qaws_bp_box)));
 	nchunk = qaws_internal_chunk_count(point_count, SC_GRAIN);
 	J.stats = (qaws_surface_batch_stats*)qaws_internal_zalloc(nchunk, sizeof(qaws_surface_batch_stats));
-	if (!boxes || !J.stats)
-	{
-		qaws_internal_free(boxes);
-		qaws_internal_free(J.stats);
+	if (!J.stats)
 		return QAWS_STATUS_ALLOCATION_FAILURE;
-	}
-	for (i = 0; i < npatch; i++)
-		for (k = 0; k < 3; k++)
-		{
-			boxes[i].lo[k] = (double)patches[i].lo[k];
-			boxes[i].hi[k] = (double)patches[i].hi[k];
-		}
-	s = qaws_internal_grid_create(&J.grid, boxes, npatch, 3);
-	qaws_internal_free(boxes);
-	J.surfaces = surfaces;
-	J.patches = patches;
-	J.npatch = npatch;
+	J.set = set;
 	J.points = points;
 	J.max_distance = max_distance;
 	J.out = out;
-	if (s == QAWS_STATUS_OK)
-		s = qaws_internal_parallel_pg(point_count, SC_GRAIN, sc_chunk, &J, executor, g);
+	s = qaws_internal_parallel_pg(point_count, SC_GRAIN, sc_chunk, &J, executor, g);
 	for (k = 0; k < nchunk; k++)
 	{
 		stats->candidate_count += J.stats[k].candidate_count;
 		stats->newton_count += J.stats[k].newton_count;
 		stats->hit_count += J.stats[k].hit_count;
 	}
-	qaws_internal_grid_destroy(J.grid);
 	qaws_internal_free(J.stats);
 	return s;
 }
@@ -499,12 +738,12 @@ qaws_status qaws_surface_batch_find_closest(
 	qaws_surface_batch_closest_desc const* desc)
 {
 	qaws_surface_batch_stats st;
-	qaws_flat_patch* patches = NULL;
-	unsigned int npatch = 0, cap = 0, i;
-	qaws_scalar ext, flat;
+	qaws_surface_set set;   /* of this call alone */
+	unsigned int cap = 0, i;
 	qaws_pg g;
 	qaws_status s = QAWS_STATUS_OK;
 	memset(&st, 0, sizeof(st));
+	memset(&set, 0, sizeof(set));
 	if (out_stats)
 		*out_stats = st;
 	if (!desc || (desc->surface_count && !desc->surfaces) || (desc->point_count && (!desc->points || !out_points)))
@@ -512,26 +751,31 @@ qaws_status qaws_surface_batch_find_closest(
 	for (i = 0; i < desc->surface_count; i++)
 		if (!desc->surfaces[i])
 			return QAWS_STATUS_INVALID_ARGUMENT;
-	ext = qaws_internal_flatten_extent(NULL, 0, 3, desc->surfaces, desc->surface_count);
-	flat = desc->flatness > 0 ? desc->flatness : ext / 512;
+	set.desc.surfaces = desc->surfaces;
+	set.desc.surface_count = desc->surface_count;
+	set.ext = qaws_internal_flatten_extent(NULL, 0, 3, desc->surfaces, desc->surface_count);
+	set.flat = desc->flatness > 0 ? desc->flatness : set.ext / 512;
 	qaws_pg_init(&g, desc->progress, sc_stages, 2);
 	if (qaws_pg_stage(&g, 0, desc->surface_count))
 		s = QAWS_STATUS_CANCELLED;
 	for (i = 0; i < desc->surface_count && s == QAWS_STATUS_OK; i++)
 	{
-		s = qaws_internal_flatten_surface(&patches, &npatch, &cap, desc->surfaces[i], flat, i);
+		s = qaws_internal_flatten_surface(&set.patches, &set.npatch, &cap, desc->surfaces[i], set.flat, i);
 		if (s == QAWS_STATUS_OK && QAWS_PG_STEP(&g, i + 1))
 			s = QAWS_STATUS_CANCELLED;
 	}
 	if (s == QAWS_STATUS_OK && qaws_pg_stage(&g, 1, desc->point_count))
 		s = QAWS_STATUS_CANCELLED;
 	if (s == QAWS_STATUS_OK)
-		s = sc_run(desc->surfaces, patches, npatch, desc->points, desc->point_count, desc->max_distance, desc->executor, out_points, &st, &g);
+		s = sf_grid(&set);
+	if (s == QAWS_STATUS_OK)
+		s = sc_run(&set, desc->points, desc->point_count, desc->max_distance, desc->executor, out_points, &st, &g);
 	if (s == QAWS_STATUS_OK)
 		qaws_pg_end(&g);
 	if (out_stats)
 		*out_stats = st;
-	qaws_internal_free(patches);
+	qaws_internal_grid_destroy(set.grid);
+	qaws_internal_free(set.patches);
 	return s;
 }
 
@@ -568,7 +812,7 @@ qaws_status qaws_surface_set_find_closest_ex(
 	qaws_pg_init(&g, progress, ssq_stages, 1);
 	if (qaws_pg_stage(&g, 0, point_count))
 		return QAWS_STATUS_CANCELLED;
-	s = sc_run(set->desc.surfaces, set->patches, set->npatch, points, point_count, max_distance, set->desc.executor, out_points, &st, &g);
+	s = sc_run(set, points, point_count, max_distance, set->desc.executor, out_points, &st, &g);
 	if (s == QAWS_STATUS_OK)
 		qaws_pg_end(&g);
 	if (out_stats)
@@ -623,6 +867,7 @@ typedef struct sb_ctx
 	qaws_scalar flat, pos_tol;
 	qaws_surface_batch_stats stats;
 	qaws_pg* pg;                     /* polled between the pair chunks (never NULL; its p NULL: no progress) */
+	qaws_surface_set const* set;     /* the surfaces' (NULL: a batch's own) */
 } sb_ctx;
 
 static void sb_cross(qaws_scalar const* a, qaws_scalar const* b, qaws_scalar* c)
@@ -892,6 +1137,13 @@ static qaws_status sb_solve(sb_ctx* x, qaws_curve_surface_batch_hit* out_hits, u
 	if (s != QAWS_STATUS_OK)
 		return s;
 	sb_merge(x);
+	if (x->set && x->set->trims)
+	{
+		for (i = n = 0; i < x->nhit; i++)
+			if (sf_kept(x->set, x->hits[i].surface, x->hits[i].u, x->hits[i].v))
+				x->hits[n++] = x->hits[i];
+		x->nhit = n;
+	}
 	for (n = 0; n < x->nhit && n < hit_capacity; n++)
 	{
 		sb_hit const* h = &x->hits[n];
@@ -1006,6 +1258,7 @@ qaws_status qaws_curve_set_find_surface_intersections_ex(
 	x.nseg = curves->nseg;
 	x.patches = surfaces->patches;
 	x.npatch = surfaces->npatch;
+	x.set = surfaces;
 	x.flat = curves->flat > surfaces->flat ? curves->flat : surfaces->flat;
 	x.pos_tol = (curves->ext > surfaces->ext ? curves->ext : surfaces->ext) * SB_POS_REL;
 	x.pg = &pg;
@@ -2032,8 +2285,7 @@ done:
 
 typedef struct sr_ctx
 {
-	qaws_surface const* const* surfaces;
-	qaws_flat_patch const* patches;
+	qaws_surface_set const* set;
 	unsigned int* stamp;
 	unsigned int ray;
 	qaws_scalar o[3], d[3], tmax, pos_tol;
@@ -2117,11 +2369,12 @@ static int sr_visit(void* user, unsigned int const* items, unsigned int count, d
 	qaws_scalar dl = (qaws_scalar)sqrt(sb_dot(x->d, x->d));
 	for (i = 0; i < count; i++)
 	{
-		qaws_flat_patch const* P = &x->patches[items[i]];
+		qaws_flat_patch const* P;
 		qaws_scalar uc[4], vc[4], dd[3], size;
 		int k, j;
-		if (x->stamp[items[i]] == x->ray)
+		if (items[i] >= x->set->npatch || x->stamp[items[i]] == x->ray)
 			continue;
+		P = &x->set->patches[items[i]];
 		x->stamp[items[i]] = x->ray;
 		x->stats->candidate_count++;
 		uc[0] = P->u0; vc[0] = P->v0; uc[1] = P->u1; vc[1] = P->v0; uc[2] = P->u0; vc[2] = P->v1; uc[3] = P->u1; vc[3] = P->v1;
@@ -2140,7 +2393,8 @@ static int sr_visit(void* user, unsigned int const* items, unsigned int count, d
 			if (t < 0) t = 0;
 			u = (1 - b1 - b2) * uc[tri[k][0]] + b1 * uc[tri[k][1]] + b2 * uc[tri[k][2]];
 			v = (1 - b1 - b2) * vc[tri[k][0]] + b1 * vc[tri[k][1]] + b2 * vc[tri[k][2]];
-			if (sr_newton(x, x->surfaces[P->owner], &t, &u, &v, pos) && (t < x->best_t || (t == x->best_t && P->owner < x->best_s)))
+			if (sr_newton(x, x->set->desc.surfaces[P->owner], &t, &u, &v, pos) && (t < x->best_t || (t == x->best_t && P->owner < x->best_s))
+				&& sf_kept(x->set, P->owner, u, v))
 			{
 				x->best_t = t;
 				x->best_u = u;
@@ -2158,10 +2412,7 @@ static int sr_visit(void* user, unsigned int const* items, unsigned int count, d
 
 typedef struct sb_job
 {
-	qaws_surface const* const* surfaces;
-	qaws_flat_patch const* patches;
-	unsigned int npatch;
-	qaws_bp_grid* grid;
+	qaws_surface_set const* set;
 	qaws_scalar const* origins;
 	qaws_scalar const* directions;
 	qaws_scalar max_t, pos_tol;
@@ -2175,13 +2426,12 @@ static qaws_status sr_chunk(void* ctx, unsigned int chunk, unsigned int begin, u
 	sr_ctx x;
 	unsigned int i, k;
 	memset(&x, 0, sizeof(x));
-	x.stamp = (unsigned int*)qaws_internal_malloc(qaws_internal_mul2(J->npatch, sizeof(unsigned int)));
+	x.stamp = (unsigned int*)qaws_internal_malloc(qaws_internal_mul2(J->set->npatch, sizeof(unsigned int)));
 	if (!x.stamp)
 		return QAWS_STATUS_ALLOCATION_FAILURE;
-	for (i = 0; i < J->npatch; i++)
+	for (i = 0; i < J->set->npatch; i++)
 		x.stamp[i] = ~0u;
-	x.surfaces = J->surfaces;
-	x.patches = J->patches;
+	x.set = J->set;
 	x.tmax = J->max_t;
 	x.pos_tol = J->pos_tol;
 	x.stats = &J->stats[chunk];
@@ -2200,7 +2450,7 @@ static qaws_status sr_chunk(void* ctx, unsigned int chunk, unsigned int begin, u
 		x.ray = i;
 		x.best_t = (qaws_scalar)HUGE_VAL;
 		x.best_s = QAWS_CURVE_BATCH_NONE;
-		qaws_internal_grid_ray(J->grid, od, ddv, J->max_t > 0 ? (double)J->max_t : HUGE_VAL, sr_visit, &x);
+		qaws_internal_grid_ray(J->set->grid, od, ddv, J->max_t > 0 ? (double)J->max_t : HUGE_VAL, sr_visit, &x);
 		if (x.best_s != QAWS_CURVE_BATCH_NONE)
 		{
 			qaws_surface_ray_hit* o = &J->out[i];
@@ -2218,57 +2468,39 @@ static qaws_status sr_chunk(void* ctx, unsigned int chunk, unsigned int begin, u
 	return QAWS_STATUS_OK;
 }
 
-static qaws_status sr_run(qaws_surface const* const* surfaces, qaws_flat_patch const* patches, unsigned int npatch, qaws_scalar const* origins,
-	qaws_scalar const* directions, unsigned int ray_count, qaws_scalar max_t, qaws_scalar ext, qaws_batch_executor const* executor, qaws_surface_ray_hit* out,
+static qaws_status sr_run(qaws_surface_set const* set, qaws_scalar const* origins, qaws_scalar const* directions, unsigned int ray_count, qaws_scalar max_t,
+	 qaws_batch_executor const* executor, qaws_surface_ray_hit* out,
 	qaws_surface_batch_stats* stats, qaws_pg* pg)
 {
 	sb_job J;
-	qaws_bp_box* boxes;
 	unsigned int i, k, nchunk;
 	qaws_status s;
 	memset(&J, 0, sizeof(J));
-	stats->patch_count = npatch;
+	stats->patch_count = set->npatch;
 	for (i = 0; i < ray_count; i++)
 	{
 		memset(&out[i], 0, sizeof(out[i]));
 		out[i].surface = QAWS_CURVE_BATCH_NONE;
 	}
-	if (!npatch || !ray_count)
+	if (!set->npatch || !ray_count)
 		return QAWS_STATUS_OK;
-	boxes = (qaws_bp_box*)qaws_internal_malloc(qaws_internal_mul2(npatch, sizeof(qaws_bp_box)));
 	nchunk = qaws_internal_chunk_count(ray_count, SR_GRAIN);
 	J.stats = (qaws_surface_batch_stats*)qaws_internal_zalloc(nchunk, sizeof(qaws_surface_batch_stats));
-	if (!boxes || !J.stats)
-	{
-		qaws_internal_free(boxes);
-		qaws_internal_free(J.stats);
+	if (!J.stats)
 		return QAWS_STATUS_ALLOCATION_FAILURE;
-	}
-	for (i = 0; i < npatch; i++)
-		for (k = 0; k < 3; k++)
-		{
-			boxes[i].lo[k] = (double)patches[i].lo[k];
-			boxes[i].hi[k] = (double)patches[i].hi[k];
-		}
-	s = qaws_internal_grid_create(&J.grid, boxes, npatch, 3);
-	qaws_internal_free(boxes);
-	J.surfaces = surfaces;
-	J.patches = patches;
-	J.npatch = npatch;
+	J.set = set;
 	J.origins = origins;
 	J.directions = directions;
 	J.max_t = max_t;
-	J.pos_tol = ext * SB_POS_REL;
+	J.pos_tol = set->ext * SB_POS_REL;
 	J.out = out;
-	if (s == QAWS_STATUS_OK)
-		s = qaws_internal_parallel_stop(ray_count, SR_GRAIN, sr_chunk, &J, executor, pg->p ? qaws_pg_stop_each : NULL, pg);
+	s = qaws_internal_parallel_stop(ray_count, SR_GRAIN, sr_chunk, &J, executor, pg->p ? qaws_pg_stop_each : NULL, pg);
 	for (k = 0; k < nchunk; k++)
 	{
 		stats->candidate_count += J.stats[k].candidate_count;
 		stats->newton_count += J.stats[k].newton_count;
 		stats->hit_count += J.stats[k].hit_count;
 	}
-	qaws_internal_grid_destroy(J.grid);
 	qaws_internal_free(J.stats);
 	return s;
 }
@@ -2281,12 +2513,12 @@ qaws_status qaws_surface_batch_raycast(
 	qaws_surface_ray_desc const* desc)
 {
 	qaws_surface_batch_stats st;
-	qaws_flat_patch* patches = NULL;
-	unsigned int npatch = 0, cap = 0, i;
-	qaws_scalar ext, flat;
+	qaws_surface_set set;   /* of this call alone */
+	unsigned int cap = 0, i;
 	qaws_status s = QAWS_STATUS_OK;
 	qaws_pg pg;
 	memset(&st, 0, sizeof(st));
+	memset(&set, 0, sizeof(set));
 	if (out_stats)
 		*out_stats = st;
 	if (!desc || (desc->surface_count && !desc->surfaces) || (desc->ray_count && (!desc->origins || !desc->directions || !out_hits)))
@@ -2297,19 +2529,24 @@ qaws_status qaws_surface_batch_raycast(
 	qaws_pg_init(&pg, desc->progress, sr_stages, 2);
 	if (qaws_pg_stage(&pg, 0, desc->surface_count))
 		return QAWS_STATUS_CANCELLED;
-	ext = qaws_internal_flatten_extent(NULL, 0, 3, desc->surfaces, desc->surface_count);
-	flat = desc->flatness > 0 ? desc->flatness : ext / 512;
+	set.desc.surfaces = desc->surfaces;
+	set.desc.surface_count = desc->surface_count;
+	set.ext = qaws_internal_flatten_extent(NULL, 0, 3, desc->surfaces, desc->surface_count);
+	set.flat = desc->flatness > 0 ? desc->flatness : set.ext / 512;
 	for (i = 0; i < desc->surface_count && s == QAWS_STATUS_OK; i++)
-		s = QAWS_PG_STEP(&pg, i) ? QAWS_STATUS_CANCELLED : qaws_internal_flatten_surface(&patches, &npatch, &cap, desc->surfaces[i], flat, i);
+		s = QAWS_PG_STEP(&pg, i) ? QAWS_STATUS_CANCELLED : qaws_internal_flatten_surface(&set.patches, &set.npatch, &cap, desc->surfaces[i], set.flat, i);
 	if (s == QAWS_STATUS_OK && qaws_pg_stage(&pg, 1, desc->ray_count))
 		s = QAWS_STATUS_CANCELLED;
 	if (s == QAWS_STATUS_OK)
-		s = sr_run(desc->surfaces, patches, npatch, desc->origins, desc->directions, desc->ray_count, desc->max_t, ext, desc->executor, out_hits, &st, &pg);
+		s = sf_grid(&set);
+	if (s == QAWS_STATUS_OK)
+		s = sr_run(&set, desc->origins, desc->directions, desc->ray_count, desc->max_t, desc->executor, out_hits, &st, &pg);
 	if (s == QAWS_STATUS_OK)
 		qaws_pg_end(&pg);
 	if (out_stats)
 		*out_stats = st;
-	qaws_internal_free(patches);
+	qaws_internal_grid_destroy(set.grid);
+	qaws_internal_free(set.patches);
 	return s;
 }
 
@@ -2345,7 +2582,7 @@ qaws_status qaws_surface_set_raycast_ex(
 		return QAWS_STATUS_INVALID_ARGUMENT;
 	qaws_pg_init(&pg, progress, sr_stages + 1, 1);
 	s = qaws_pg_stage(&pg, 0, ray_count) ? QAWS_STATUS_CANCELLED
-		: sr_run(set->desc.surfaces, set->patches, set->npatch, origins, directions, ray_count, max_t, set->ext, set->desc.executor, out_hits, &st, &pg);
+		: sr_run(set, origins, directions, ray_count, max_t, set->desc.executor, out_hits, &st, &pg);
 	if (s == QAWS_STATUS_OK)
 		qaws_pg_end(&pg);
 	if (out_stats)

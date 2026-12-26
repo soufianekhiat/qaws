@@ -106,7 +106,7 @@ under a stated contract or refused. Callers should know which is which:
 | Operation | Kind | What it is, and is not |
 |---|---|---|
 | `qaws_surface_distance`, `qaws_surface_curve_create_geodesic` | numerical | the locally shortest geodesic the chord leads to, not the global one |
-| `qaws_surface_log` | numerical | the shortest geodesic found from a fan of 64 round the point; one arriving between two of them where they are far apart can be missed |
+| `qaws_surface_log`, `qaws_tangent_map_log` | numerical | the shortest geodesic found from a fan of 64 round the point; one arriving between two of them where they are far apart can be missed |
 | `qaws_surface_curve_create_shortest_path` | numerical | aimed from a grid search's route and a fan of directions; a shorter geodesic in another class can be missed |
 | `qaws_surface_region_mitered_skeleton` | numerical | a wavefront with edge and split events for reflex corners; the nearest-edge mesh for convex ones (and as the fallback) |
 | `qaws_surface_geodesic_enclose`, `qaws_geodesic_enclosure_cross` | certified | boxes proven to hold the true geodesic; crossings proven or `CERTIFICATION_FAILED` |
@@ -711,6 +711,16 @@ curves drawn in (u, v).
   the length hypot(x, y).
   Against great circles, from the poles too: 4e-11; against a torus's
   global distances (Mathematica): 2e-13. On a torus about 5 ms a point.
+- **The same about one point, many times.** `qaws_tangent_map` keeps the 64
+  geodesics from p, run once out to `distance` along the surface (0: all of
+  it; points farther than it may not be found). `qaws_tangent_map_log` is then
+  `qaws_surface_log` for any points at any time, and `qaws_tangent_map_exp`
+  the way back from x y in the tangent plane to (u, v): a decal or a brush
+  dragged about under the hand. A point asked alone takes 2 ms instead of 50
+  on a bicubic surface of 5 x 5 spans. Points are shared out through the
+  executor; any threads may ask at once; the surface must outlive the map.
+  `HUGE_VAL` twice where `log` finds no geodesic, or `exp`'s leaves the
+  surface.
 - **A curve's closest point to p.** Inside the curve, the nearest point is
   where the geodesic from the curve to p leaves the curve square: the root
   of f(t) = g(c'(t), w(t)), with w that geodesic's unit starting velocity.
@@ -1095,6 +1105,13 @@ qaws_status qaws_surface_distance(qaws_scalar* out_distance, qaws_surface const*
 	qaws_scalar tolerance);
 qaws_status qaws_surface_log(qaws_vec2* out_coordinates, qaws_surface const* surface, qaws_vec2 p, qaws_vec2 const* points,
 	unsigned int count, qaws_scalar tolerance);
+qaws_status qaws_tangent_map_create(qaws_tangent_map** out_map, qaws_surface const* surface, qaws_vec2 p, qaws_scalar distance,
+	qaws_scalar tolerance);
+void qaws_tangent_map_destroy(qaws_tangent_map* map);
+qaws_status qaws_tangent_map_log(qaws_vec2* out_coordinates, qaws_tangent_map const* map, qaws_vec2 const* points, unsigned int count,
+	qaws_batch_executor const* executor);
+qaws_status qaws_tangent_map_exp(qaws_vec2* out_points, qaws_tangent_map const* map, qaws_vec2 const* coordinates, unsigned int count,
+	qaws_batch_executor const* executor);
 qaws_status qaws_surface_find_center(qaws_vec2* out_center, qaws_scalar* out_sum, qaws_surface const* surface, qaws_vec2 const* points,
 	qaws_scalar const* weights, unsigned int count, unsigned int power, qaws_scalar tolerance);
 qaws_status qaws_surface_curve_closest_point(qaws_scalar* out_parameter, qaws_vec2* out_point, qaws_scalar* out_distance,

@@ -68,6 +68,7 @@ add_executable(
   185_interpolating_degree.c
   186_outline.c
   187_surface_bezier.c
+  188_prepared_queries.c
   100_mean_value.c
   101_surface_geodesic.c
   102_surface_region.c

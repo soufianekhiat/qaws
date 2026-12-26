@@ -22,6 +22,7 @@
 #include "qaws_inspect_intersect.h"
 #include "qaws_operations.h"
 #include "internal/qaws_internal_surface_region.h"
+#include "internal/qaws_internal_parallel.h"
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
@@ -1943,128 +1944,276 @@ static int sg_round_pole(sg_ctx const* c, double const* pole, double const* p, d
 	return 1;
 }
 
-qaws_status qaws_surface_log(qaws_vec2* out_coordinates, qaws_surface const* surface, qaws_vec2 p, qaws_vec2 const* points,
-	unsigned int count, qaws_scalar tolerance)
+/* a point the surface is seen from: its own place, the surface's poles and the way to them, and the geodesics run from it */
+typedef struct sg_from
 {
 	sg_ctx c;
-	sg_fan* f;
-	qaws_surface_eval_result r;
-	double a[2], reach = 0, poles[2][2], meridian = 0;
+	double a[2], reach;
+	qaws_vec3 at;
+	int pole;
+	unsigned int n;             /* poles besides itself */
+	double poles[2][2], meridian;
 	sg_leg from[2];
-	unsigned int i, k, n = 0;
-	int pole, fanned = 0;
+	sg_fan* fan;                /* (step 0: not run yet) */
+} sg_from;
+
+static qaws_status sg_from_init(sg_from* F, qaws_surface const* surface, qaws_vec2 p, qaws_scalar tolerance)
+{
+	sg_ctx* c = &F->c;
+	qaws_surface_eval_result r;
+	unsigned int k;
 	qaws_status st;
-	if (!surface || (count && (!out_coordinates || !points)))
-		return QAWS_STATUS_INVALID_ARGUMENT;
-	if ((st = sg_init(&c, surface, (double)tolerance)) != QAWS_STATUS_OK)
+	memset(F, 0, sizeof *F);
+	if ((st = sg_init(c, surface, (double)tolerance)) != QAWS_STATUS_OK)
 		return st;
-	a[0] = (double)p.x; a[1] = (double)p.y;
-	pole = sg_pole(&c, a);
-	if (!pole && (st = sg_metric(&c, a[0], a[1], NULL, NULL)) != QAWS_STATUS_OK)
+	F->a[0] = (double)p.x; F->a[1] = (double)p.y;
+	F->pole = sg_pole(c, F->a);
+	if (!F->pole && (st = sg_metric(c, F->a[0], F->a[1], NULL, NULL)) != QAWS_STATUS_OK)
 		return st;
-	if ((st = sg_eval(&c, a[0], a[1], QAWS_SURFACE_EVAL_POSITION, &r)) != QAWS_STATUS_OK)
+	if ((st = sg_eval(c, F->a[0], F->a[1], QAWS_SURFACE_EVAL_POSITION, &r)) != QAWS_STATUS_OK)
 		return st;
-	/* no farther than the straight (u, v) way to the farthest */
-	for (i = 0; i < count; i++)
-	{
-		double q[2], to[2];
-		q[0] = (double)points[i].x; q[1] = (double)points[i].y;
-		if (!isfinite(q[0]) || !isfinite(q[1]))
-			return QAWS_STATUS_INVALID_ARGUMENT;
-		sg_near_copy(&c, a, q, to);
-		reach = fmax(reach, 1.02 * sg_chord_length(&c, a, to));
-	}
-	f = (sg_fan*)qaws_internal_zalloc(1, sizeof(sg_fan));
-	if (!f)
-		return QAWS_STATUS_ALLOCATION_FAILURE;
+	F->at = r.position;
 	/* the surface's poles, and the way to them */
-	for (k = 0; k < 2 && !pole; k++)
+	for (k = 0; k < 2 && !F->pole; k++)
 	{
-		poles[n][0] = c.u0; poles[n][1] = k ? c.v1 : c.v0;
-		n += sg_pole(&c, poles[n]) && sg_leg_to(&c, poles[n], a, &from[n]);
+		F->poles[F->n][0] = c->u0; F->poles[F->n][1] = k ? c->v1 : c->v0;
+		F->n += sg_pole(c, F->poles[F->n]) && sg_leg_to(c, F->poles[F->n], F->a, &F->from[F->n]);
 	}
-	if (n)
+	if (F->n)
 	{
 		double e0[2], e1[2];
-		e0[0] = e1[0] = c.u0; e0[1] = c.v0; e1[1] = c.v1;
-		meridian = sg_chord_length(&c, e0, e1);
+		e0[0] = e1[0] = c->u0; e0[1] = c->v0; e1[1] = c->v1;
+		F->meridian = sg_chord_length(c, e0, e1);
 	}
-	for (i = 0; i < count; i++)
+	F->fan = (sg_fan*)qaws_internal_zalloc(1, sizeof(sg_fan));
+	return F->fan ? QAWS_STATUS_OK : QAWS_STATUS_ALLOCATION_FAILURE;
+}
+
+/* the reach grown to a point: no farther than the straight (u, v) way to it */
+static void sg_from_reach(sg_from* F, double const* q)
+{
+	double to[2];
+	sg_near_copy(&F->c, F->a, q, to);
+	F->reach = fmax(F->reach, 1.02 * sg_chord_length(&F->c, F->a, to));
+}
+
+/* one point's logarithm; F is only read once its fan is run */
+static qaws_status sg_from_log(qaws_vec2* out, sg_from* F, qaws_vec2 point)
+{
+	sg_ctx const* c = &F->c;
+	qaws_surface_eval_result e;
+	double q[2], th = 0, L = 0;
+	int ok;
+	unsigned int k;
+	qaws_status st;
+	q[0] = (double)point.x; q[1] = (double)point.y;
+	if ((st = sg_eval(c, q[0], q[1], QAWS_SURFACE_EVAL_POSITION, &e)) != QAWS_STATUS_OK)
+		return st;
+	if (sg_apart(e.position, F->at) <= 1e-3 * c->tol)
 	{
-		qaws_surface_eval_result e;
-		double q[2], th = 0, L = 0;
-		int ok;
-		q[0] = (double)points[i].x; q[1] = (double)points[i].y;
-		if ((st = sg_eval(&c, q[0], q[1], QAWS_SURFACE_EVAL_POSITION, &e)) != QAWS_STATUS_OK)
-			break;
-		if (sg_apart(e.position, r.position) <= 1e-3 * c.tol)
+		out->x = out->y = 0;
+		return QAWS_STATUS_OK;
+	}
+	if (sg_pole(c, q))
+	{
+		/* to a pole: from it along p's meridian (no shot can be aimed to end on one), the way back turned round */
+		double end[2], v[2];
+		int const side = sg_pole(c, q);
+		th = 2 * SG_PI * (F->a[0] - c->u0) / (c->pu * side);
+		L = sg_apart(e.position, F->at);
+		ok = !F->pole && qaws_internal_sg_reach(&th, &L, q, F->a, c) && sg_shoot(c, q, th, L, end, v) == QAWS_STATUS_OK;
+		if (ok)
 		{
-			out_coordinates[i].x = out_coordinates[i].y = 0;
-			continue;
+			v[0] = -v[0]; v[1] = -v[1];
+			ok = sg_angle(c, F->a[0], F->a[1], v, &th) == QAWS_STATUS_OK;
 		}
-		if (sg_pole(&c, q))
+	}
+	else
+	{
+		sg_leg leg[2];
+		int have[2] = { 0, 0 };
+		ok = 0;
+		/* where one end is close to a pole, against the other: the coordinates turn too fast there to be aimed in */
+		for (k = 0; k < F->n && !ok; k++)
 		{
-			/* to a pole: from it along p's meridian (no shot can be aimed to end on one), the way back turned round */
-			double end[2], v[2];
-			int const side = sg_pole(&c, q);
-			th = 2 * SG_PI * (a[0] - c.u0) / (c.pu * side);
-			L = sg_apart(e.position, r.position);
-			ok = !pole && qaws_internal_sg_reach(&th, &L, q, a, &c) && sg_shoot(&c, q, th, L, end, v) == QAWS_STATUS_OK;
-			if (ok)
-			{
-				v[0] = -v[0]; v[1] = -v[1];
-				ok = sg_angle(&c, a[0], a[1], v, &th) == QAWS_STATUS_OK;
-			}
+			have[k] = sg_leg_to(c, F->poles[k], q, &leg[k]);
+			if (have[k] && (fmin(leg[k].L, F->from[k].L) < 0.1 * fmax(leg[k].L, F->from[k].L) || fmax(leg[k].L, F->from[k].L) < 0.05 * F->meridian))
+				ok = sg_round_pole(c, F->poles[k], F->a, q, &F->from[k], &leg[k], F->at, e.position, &th, &L);
 		}
-		else
+		if (!ok)
 		{
-			sg_leg leg[2];
-			int have[2] = { 0, 0 };
-			ok = 0;
-			/* where one end is close to a pole, against the other: the coordinates turn too fast there to be aimed in */
-			for (k = 0; k < n && !ok; k++)
-			{
-				have[k] = sg_leg_to(&c, poles[k], q, &leg[k]);
-				if (have[k] && (fmin(leg[k].L, from[k].L) < 0.1 * fmax(leg[k].L, from[k].L) || fmax(leg[k].L, from[k].L) < 0.05 * meridian))
-					ok = sg_round_pole(&c, poles[k], a, q, &from[k], &leg[k], r.position, e.position, &th, &L);
-			}
-			if (!ok)
-			{
-				if (!fanned)
-					sg_fan_out(&c, a, pole, r.position, reach, f);
-				fanned = 1;
-				ok = sg_fan_aim(&c, f, a, q, e.position, &th, &L);
-				/* straight over a pole, where no shot of the fan passes */
-				for (k = 0; k < n; k++)
-					if (have[k] && fabs(fabs(remainder(leg[k].th - from[k].th, 2 * SG_PI)) - SG_PI) <= 1e-4 && (!ok || leg[k].L + from[k].L < L))
-					{
-						th = from[k].back; L = leg[k].L + from[k].L; ok = 1;
-					}
-				/* none, or one longer than the way over a pole: round it */
-				for (k = 0; k < n; k++)
+			if (!F->fan->step)
+				sg_fan_out(c, F->a, F->pole, F->at, F->reach, F->fan);
+			ok = sg_fan_aim(c, F->fan, F->a, q, e.position, &th, &L);
+			/* straight over a pole, where no shot of the fan passes */
+			for (k = 0; k < F->n; k++)
+				if (have[k] && fabs(fabs(remainder(leg[k].th - F->from[k].th, 2 * SG_PI)) - SG_PI) <= 1e-4 && (!ok || leg[k].L + F->from[k].L < L))
 				{
-					double t, l;
-					if (have[k] && (!ok || L > leg[k].L + from[k].L) &&
-						sg_round_pole(&c, poles[k], a, q, &from[k], &leg[k], r.position, e.position, &t, &l) && (!ok || l < L))
-					{
-						th = t; L = l; ok = 1;
-					}
+					th = F->from[k].back; L = leg[k].L + F->from[k].L; ok = 1;
+				}
+			/* none, or one longer than the way over a pole: round it */
+			for (k = 0; k < F->n; k++)
+			{
+				double t, l;
+				if (have[k] && (!ok || L > leg[k].L + F->from[k].L) &&
+					sg_round_pole(c, F->poles[k], F->a, q, &F->from[k], &leg[k], F->at, e.position, &t, &l) && (!ok || l < L))
+				{
+					th = t; L = l; ok = 1;
 				}
 			}
 		}
-		if (!ok && !pole && !sg_pole(&c, q))
-		{
-			double d[2], to[2];
-			sg_near_copy(&c, a, q, to);
-			d[0] = to[0] - a[0]; d[1] = to[1] - a[1];
-			L = sg_chord_length(&c, a, to);
-			ok = sg_angle(&c, a[0], a[1], d, &th) == QAWS_STATUS_OK && qaws_internal_sg_reach(&th, &L, a, q, &c);
-		}
-		out_coordinates[i].x = (qaws_scalar)(ok ? L * cos(th) : HUGE_VAL);
-		out_coordinates[i].y = (qaws_scalar)(ok ? L * sin(th) : HUGE_VAL);
 	}
-	qaws_internal_free(f);
+	if (!ok && !F->pole && !sg_pole(c, q))
+	{
+		double d[2], to[2];
+		sg_near_copy(c, F->a, q, to);
+		d[0] = to[0] - F->a[0]; d[1] = to[1] - F->a[1];
+		L = sg_chord_length(c, F->a, to);
+		ok = sg_angle(c, F->a[0], F->a[1], d, &th) == QAWS_STATUS_OK && qaws_internal_sg_reach(&th, &L, F->a, q, c);
+	}
+	out->x = (qaws_scalar)(ok ? L * cos(th) : HUGE_VAL);
+	out->y = (qaws_scalar)(ok ? L * sin(th) : HUGE_VAL);
+	return QAWS_STATUS_OK;
+}
+
+qaws_status qaws_surface_log(qaws_vec2* out_coordinates, qaws_surface const* surface, qaws_vec2 p, qaws_vec2 const* points,
+	unsigned int count, qaws_scalar tolerance)
+{
+	sg_from F;
+	unsigned int i;
+	qaws_status st;
+	if (!surface || (count && (!out_coordinates || !points)))
+		return QAWS_STATUS_INVALID_ARGUMENT;
+	for (i = 0; i < count; i++)
+		if (!isfinite((double)points[i].x) || !isfinite((double)points[i].y))
+			return QAWS_STATUS_INVALID_ARGUMENT;
+	st = sg_from_init(&F, surface, p, tolerance);
+	for (i = 0; i < count && st == QAWS_STATUS_OK; i++)
+	{
+		double q[2];
+		q[0] = (double)points[i].x; q[1] = (double)points[i].y;
+		sg_from_reach(&F, q);
+	}
+	for (i = 0; i < count && st == QAWS_STATUS_OK; i++)
+		st = sg_from_log(&out_coordinates[i], &F, points[i]);
+	qaws_internal_free(F.fan);
 	return st;
+}
+
+struct qaws_tangent_map
+{
+	sg_from F;
+};
+
+void qaws_tangent_map_destroy(qaws_tangent_map* map)
+{
+	if (!map)
+		return;
+	qaws_internal_free(map->F.fan);
+	qaws_internal_free(map);
+}
+
+qaws_status qaws_tangent_map_create(qaws_tangent_map** out_map, qaws_surface const* surface, qaws_vec2 p, qaws_scalar distance,
+	qaws_scalar tolerance)
+{
+	qaws_tangent_map* map;
+	qaws_status st;
+	if (out_map)
+		*out_map = NULL;
+	if (!out_map || !surface || !(distance >= 0) || !isfinite((double)distance) || !isfinite((double)p.x) || !isfinite((double)p.y))
+		return QAWS_STATUS_INVALID_ARGUMENT;
+	map = (qaws_tangent_map*)qaws_internal_zalloc(1, sizeof *map);
+	if (!map)
+		return QAWS_STATUS_ALLOCATION_FAILURE;
+	st = sg_from_init(&map->F, surface, p, tolerance);
+	if (st == QAWS_STATUS_OK)
+	{
+		sg_ctx const* c = &map->F.c;
+		unsigned int i;
+		map->F.reach = 1.02 * (double)distance;
+		/* the whole surface: to the farthest of 9 x 9 places of it */
+		for (i = 0; i < 81 && !(distance > 0); i++)
+		{
+			double q[2];
+			q[0] = c->u0 + (c->u1 - c->u0) * (i % 9) / 8; q[1] = c->v0 + (c->v1 - c->v0) * (i / 9) / 8;
+			sg_from_reach(&map->F, q);
+		}
+		if (map->F.reach > 0)
+			sg_fan_out(c, map->F.a, map->F.pole, map->F.at, map->F.reach, map->F.fan);
+		else
+			st = QAWS_STATUS_NUMERICAL_FAILURE;
+	}
+	if (st != QAWS_STATUS_OK)
+	{
+		qaws_tangent_map_destroy(map);
+		return st;
+	}
+	*out_map = map;
+	return QAWS_STATUS_OK;
+}
+
+typedef struct sg_map_job
+{
+	sg_from* F;
+	qaws_vec2 const* in;
+	qaws_vec2* out;
+} sg_map_job;
+
+static qaws_status sg_log_chunk(void* user, unsigned int chunk, unsigned int begin, unsigned int end)
+{
+	sg_map_job const* j = (sg_map_job const*)user;
+	qaws_status st = QAWS_STATUS_OK;
+	unsigned int i;
+	(void)chunk;
+	for (i = begin; i < end && st == QAWS_STATUS_OK; i++)
+		st = isfinite((double)j->in[i].x) && isfinite((double)j->in[i].y) ? sg_from_log(&j->out[i], j->F, j->in[i]) : QAWS_STATUS_INVALID_ARGUMENT;
+	return st;
+}
+
+static qaws_status sg_exp_chunk(void* user, unsigned int chunk, unsigned int begin, unsigned int end)
+{
+	sg_map_job const* j = (sg_map_job const*)user;
+	sg_ctx const* c = &j->F->c;
+	unsigned int i;
+	(void)chunk;
+	for (i = begin; i < end; i++)
+	{
+		double const x = (double)j->in[i].x, y = (double)j->in[i].y, L = hypot(x, y);
+		double end_at[2];
+		end_at[0] = j->F->a[0]; end_at[1] = j->F->a[1];
+		if (!isfinite(L))
+			return QAWS_STATUS_INVALID_ARGUMENT;
+		if (L > 0 && sg_shoot(c, j->F->a, atan2(y, x), L, end_at, NULL) != QAWS_STATUS_OK)
+			j->out[i].x = j->out[i].y = (qaws_scalar)HUGE_VAL;
+		else
+		{
+			j->out[i].x = (qaws_scalar)sg_wrap(end_at[0], c->u0, c->pu);
+			j->out[i].y = (qaws_scalar)sg_wrap(end_at[1], c->v0, c->pv);
+		}
+	}
+	return QAWS_STATUS_OK;
+}
+
+static qaws_status sg_map_run(qaws_vec2* out, qaws_tangent_map const* map, qaws_vec2 const* in, unsigned int count,
+	qaws_status (*chunk)(void*, unsigned int, unsigned int, unsigned int), qaws_batch_executor const* executor)
+{
+	sg_map_job j;
+	if (!map || (count && (!out || !in)))
+		return QAWS_STATUS_INVALID_ARGUMENT;
+	j.F = (sg_from*)&map->F; j.in = in; j.out = out;
+	return qaws_internal_parallel(count, 16, chunk, &j, executor);
+}
+
+qaws_status qaws_tangent_map_log(qaws_vec2* out_coordinates, qaws_tangent_map const* map, qaws_vec2 const* points, unsigned int count,
+	qaws_batch_executor const* executor)
+{
+	return sg_map_run(out_coordinates, map, points, count, sg_log_chunk, executor);
+}
+
+qaws_status qaws_tangent_map_exp(qaws_vec2* out_points, qaws_tangent_map const* map, qaws_vec2 const* coordinates, unsigned int count,
+	qaws_batch_executor const* executor)
+{
+	return sg_map_run(out_points, map, coordinates, count, sg_exp_chunk, executor);
 }
 
 /* ------------------------------------------------------------------------ */

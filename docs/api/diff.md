@@ -1191,6 +1191,21 @@ qaws_status qaws_surface_geometry_eval(
 
 Surface counterpart. Required primal channels: U, V, UU, UV, VV. Same optional-argument and status contract as the curve functions.
 
+### qaws_curve_geometry_batch_2d / 3d, qaws_surface_geometry_batch
+
+```c
+qaws_status qaws_curve_geometry_batch_2d(qaws_curve_geometry_2d* out_values, qaws_diff_validity* out_validity, qaws_curve const* curve,
+	qaws_scalar const* parameters, unsigned int count, qaws_batch_executor const* executor);
+qaws_status qaws_curve_geometry_batch_3d(qaws_curve_geometry_3d* out_values, qaws_diff_validity* out_validity, qaws_curve const* curve,
+	qaws_scalar const* parameters, unsigned int count, qaws_batch_executor const* executor);
+qaws_status qaws_surface_geometry_batch(qaws_surface_geometry* out_values, qaws_diff_validity* out_validity, qaws_surface const* surface,
+	qaws_scalar const* u, qaws_scalar const* v, unsigned int count, qaws_batch_executor const* executor);
+```
+
+The same quantities at `count` parameters of one curve or surface, without filling jets: tangents, normals and curvatures of a curve, normals, fundamental forms and curvatures of a surface. `out_validity` (one per point) and `executor` may be NULL. Parameters are clamped to the domain.
+
+**Returns:** `QAWS_STATUS_OK`; `QAWS_STATUS_INVALID_ARGUMENT` on a NULL pointer; `QAWS_STATUS_INVALID_DIMENSION` for a curve of the other dimension; the status of an evaluation that fails.
+
 ### qaws_curve_geometry_adjoint_2d / 3d
 
 ```c

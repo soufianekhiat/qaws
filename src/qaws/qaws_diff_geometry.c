@@ -1,5 +1,9 @@
 #include "qaws_diff_geometry.h"
 #include "core/qaws_dual_core.h"
+#include "qaws_diff.h"
+#include "qaws_eval.h"
+#include "qaws_inspect.h"
+#include "internal/qaws_internal_parallel.h"
 #include <string.h>
 
 /*
@@ -461,4 +465,110 @@ qaws_status qaws_surface_geometry_adjoint(
 	if (out_validity)
 		*out_validity = validity;
 	return QAWS_STATUS_OK;
+}
+
+/* ------------------------------------------------------------------ */
+/*  Many parameters at once                                            */
+/* ------------------------------------------------------------------ */
+
+typedef struct geometry_job
+{
+	qaws_curve const* curve;
+	qaws_surface const* surface;
+	qaws_scalar const *u, *v;
+	void* out;
+	qaws_diff_validity* validity;
+} geometry_job;
+
+static qaws_status curve_chunk_2d(void* user, unsigned int chunk, unsigned int begin, unsigned int end)
+{
+	geometry_job const* j = (geometry_job const*)user;
+	qaws_status st = QAWS_STATUS_OK;
+	unsigned int i;
+	(void)chunk;
+	for (i = begin; i < end && st == QAWS_STATUS_OK; i++)
+	{
+		qaws_eval_result_2d r;
+		qaws_curve_jet_2d jet;
+		memset(&jet, 0, sizeof jet);
+		st = qaws_curve_evaluate_2d(&r, j->curve, j->u[i], QAWS_EVAL_FLAG_D1 | QAWS_EVAL_FLAG_D2);
+		jet.d[1] = r.d1; jet.d[2] = r.d2;
+		jet.channels = QAWS_EVAL_FLAG_D1 | QAWS_EVAL_FLAG_D2;
+		if (st == QAWS_STATUS_OK)
+			st = qaws_curve_geometry_eval_2d((qaws_curve_geometry_2d*)j->out + i, NULL, NULL, j->validity ? j->validity + i : NULL, &jet, NULL, NULL);
+	}
+	return st;
+}
+
+static qaws_status curve_chunk_3d(void* user, unsigned int chunk, unsigned int begin, unsigned int end)
+{
+	geometry_job const* j = (geometry_job const*)user;
+	qaws_status st = QAWS_STATUS_OK;
+	unsigned int i;
+	(void)chunk;
+	for (i = begin; i < end && st == QAWS_STATUS_OK; i++)
+	{
+		qaws_eval_result_3d r;
+		qaws_curve_jet_3d jet;
+		memset(&jet, 0, sizeof jet);
+		st = qaws_curve_evaluate_3d(&r, j->curve, j->u[i], QAWS_EVAL_FLAG_D1 | QAWS_EVAL_FLAG_D2 | QAWS_EVAL_FLAG_D3);
+		jet.d[1] = r.d1; jet.d[2] = r.d2; jet.d[3] = r.d3;
+		jet.channels = QAWS_EVAL_FLAG_D1 | QAWS_EVAL_FLAG_D2 | QAWS_EVAL_FLAG_D3;
+		if (st == QAWS_STATUS_OK)
+			st = qaws_curve_geometry_eval_3d((qaws_curve_geometry_3d*)j->out + i, NULL, NULL, j->validity ? j->validity + i : NULL, &jet, NULL, NULL);
+	}
+	return st;
+}
+
+static qaws_status surface_chunk(void* user, unsigned int chunk, unsigned int begin, unsigned int end)
+{
+	geometry_job const* j = (geometry_job const*)user;
+	qaws_status st = QAWS_STATUS_OK;
+	unsigned int i;
+	(void)chunk;
+	for (i = begin; i < end && st == QAWS_STATUS_OK; i++)
+	{
+		qaws_surface_jet jet;
+		st = qaws_surface_eval_jet(&jet, j->surface, j->u[i], j->v[i],
+			QAWS_SJET_U | QAWS_SJET_V | QAWS_SJET_UU | QAWS_SJET_UV | QAWS_SJET_VV);
+		if (st == QAWS_STATUS_OK)
+			st = qaws_surface_geometry_eval((qaws_surface_geometry*)j->out + i, NULL, NULL, j->validity ? j->validity + i : NULL, &jet, NULL, NULL);
+	}
+	return st;
+}
+
+static qaws_status curve_batch(void* out, qaws_diff_validity* validity, qaws_curve const* curve, qaws_scalar const* t, unsigned int count,
+	qaws_dimension dimension, qaws_batch_executor const* executor)
+{
+	geometry_job j;
+	if (!curve || (count && (!out || !t)))
+		return QAWS_STATUS_INVALID_ARGUMENT;
+	if (qaws_curve_get_dimension(curve) != dimension)
+		return QAWS_STATUS_INVALID_DIMENSION;
+	memset(&j, 0, sizeof j);
+	j.curve = curve; j.u = t; j.out = out; j.validity = validity;
+	return qaws_internal_parallel(count, 256, dimension == QAWS_DIMENSION_2D ? curve_chunk_2d : curve_chunk_3d, &j, executor);
+}
+
+qaws_status qaws_curve_geometry_batch_2d(qaws_curve_geometry_2d* out_values, qaws_diff_validity* out_validity, qaws_curve const* curve,
+	qaws_scalar const* parameters, unsigned int count, qaws_batch_executor const* executor)
+{
+	return curve_batch(out_values, out_validity, curve, parameters, count, QAWS_DIMENSION_2D, executor);
+}
+
+qaws_status qaws_curve_geometry_batch_3d(qaws_curve_geometry_3d* out_values, qaws_diff_validity* out_validity, qaws_curve const* curve,
+	qaws_scalar const* parameters, unsigned int count, qaws_batch_executor const* executor)
+{
+	return curve_batch(out_values, out_validity, curve, parameters, count, QAWS_DIMENSION_3D, executor);
+}
+
+qaws_status qaws_surface_geometry_batch(qaws_surface_geometry* out_values, qaws_diff_validity* out_validity, qaws_surface const* surface,
+	qaws_scalar const* u, qaws_scalar const* v, unsigned int count, qaws_batch_executor const* executor)
+{
+	geometry_job j;
+	if (!surface || (count && (!out_values || !u || !v)))
+		return QAWS_STATUS_INVALID_ARGUMENT;
+	memset(&j, 0, sizeof j);
+	j.surface = surface; j.u = u; j.v = v; j.out = out_values; j.validity = out_validity;
+	return qaws_internal_parallel(count, 256, surface_chunk, &j, executor);
 }

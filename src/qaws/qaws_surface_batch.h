@@ -85,6 +85,7 @@ typedef struct qaws_surface_batch_desc
 	qaws_scalar flatness;           /* deviation bound; 0 = 2^-9 of the scene extent */
 	qaws_batch_executor const* executor;   /* optional: runs the work in parallel */
 	qaws_progress const* progress;          /* optional: cancel and progress reports (qaws_progress.h) */
+	int trims;                      /* sets only: 1 = trimmed surfaces are met only where they are kept (below) */
 } qaws_surface_batch_desc;
 
 /* points[first .. first + count - 1] of the point buffer; closed when the
@@ -106,6 +107,12 @@ typedef struct qaws_surface_batch_curve
  *
  * Pair queries over a set against itself use its desc (families); against
  * another set, surface_a indexes the first set and surface_b the other.
+ *
+ * Trimmed surfaces count whole, their base's domain over, unless desc.trims
+ * is 1: then a ray or a curve goes through what a trim took away, and a
+ * closest point is one of the kept part or of its trim curves (inside the
+ * base's domain; they must outlive the set too). The curves where two
+ * surfaces meet are not cut at the trims either way.
  */
 typedef struct qaws_surface_set qaws_surface_set;
 

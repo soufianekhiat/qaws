@@ -15,6 +15,8 @@
 #define QAWS_DIFF_GEOMETRY_H
 
 #include "qaws_diff_types.h"
+#include "qaws_surface_types.h"
+#include "qaws_batch_executor.h"
 
 /*
  * Differentiable local differential geometry.
@@ -97,6 +99,18 @@ qaws_status qaws_surface_geometry_eval(
 	qaws_surface_jet const* primal,
 	qaws_surface_jet const* tangent,
 	qaws_surface_jet const* tangent2);
+
+/*
+ * The same quantities at many parameters of one curve or surface: evaluated and worked out point by point, through the
+ * executor when one is given (may be NULL). out_validity (count, may be NULL) as above, one per point. (Of
+ * a curve the 2D one's D1 and D2, the 3D one's D3 too.) Parameters are clamped to the domain.
+ */
+qaws_status qaws_curve_geometry_batch_2d(qaws_curve_geometry_2d* out_values, qaws_diff_validity* out_validity, qaws_curve const* curve,
+	qaws_scalar const* parameters, unsigned int count, qaws_batch_executor const* executor);
+qaws_status qaws_curve_geometry_batch_3d(qaws_curve_geometry_3d* out_values, qaws_diff_validity* out_validity, qaws_curve const* curve,
+	qaws_scalar const* parameters, unsigned int count, qaws_batch_executor const* executor);
+qaws_status qaws_surface_geometry_batch(qaws_surface_geometry* out_values, qaws_diff_validity* out_validity, qaws_surface const* surface,
+	qaws_scalar const* u, qaws_scalar const* v, unsigned int count, qaws_batch_executor const* executor);
 
 /*
  * Reverse propagation: accumulates (+=) into the jet adjoint the pullback

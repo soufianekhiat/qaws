@@ -445,7 +445,9 @@ A base surface restricted by trim loops in (u, v): each `qaws_trim_loop` is a
 closed chain of 2D curves with `is_outer` 1 (kept region) or 0 (hole).
 Without an outer loop the whole [0,1] x [0,1] domain is the outer boundary.
 `qaws_surface_trim_contains(&inside, trimmed, u, v)` tells whether (u, v) is
-kept. The base surface and the trim curves are borrowed. Trimmed pieces are
+kept; `qaws_trim_query` answers it for many places, prepared once, and a
+surface set with `trims` finds closest points and rays on the kept part. The
+base surface and the trim curves are borrowed. Trimmed pieces are
 also what [shatter](shatter.md) produces.
 
 ---

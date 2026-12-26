@@ -35,11 +35,6 @@ static qaws_scalar scalar_floor(qaws_scalar x)
 #endif
 }
 
-/* Solve A x = b via Gaussian elimination with partial pivoting.
-   A is size x size (row-major, modified in place).
-   b is size x dim_count (column-major per dimension: b[d * size + i]).
-   Solution is written back into b.
-   Returns QAWS_STATUS_OK on success, QAWS_STATUS_NUMERICAL_FAILURE if singular. */
 /* LU with partial pivoting of the size x size matrix A (row major), in place; 0 when a pivot is below 1e-14 of the
    matrix's largest entry */
 static int fit_lu(double* A, unsigned int* piv, unsigned int size)
@@ -96,52 +91,57 @@ static void fit_lu_solve(double const* A, unsigned int const* piv, unsigned int 
 /*  B-spline least-squares fitting                                             */
 /* -------------------------------------------------------------------------- */
 
-qaws_status qaws_curve_fit_bspline(
-	qaws_curve** out_curve,
-	qaws_bspline_fit_desc const* desc)
+/* What a fit takes from its parameters alone */
+struct qaws_curve_fitter
 {
-	unsigned int m;            /* data_point_count */
-	unsigned int n;            /* control_point_count */
-	unsigned int p;            /* degree */
+	qaws_dimension dimension;
+	unsigned int m, n, p;         /* points, control points, degree */
 	unsigned int dim_count;
-	unsigned int knot_count;
-	unsigned int sys_size;     /* n - 2: number of unknowns */
-	qaws_scalar const* data;
+	qaws_scalar* knots;           /* n + p + 1 */
+	unsigned int sys_size;        /* n - 2: the unknowns (0: the ends alone) */
+	double* A;                    /* sys_size x sys_size: the LU of the collocation or normal matrix */
+	unsigned int* piv;
+	double* B;                    /* the interior points' p + 1 basis values */
+	unsigned int* spans;
+};
 
-	qaws_scalar* params  = NULL;  /* m parameter values */
-	qaws_scalar* knots   = NULL;  /* n + p + 1 knots */
-	double* A            = NULL;  /* sys_size x sys_size: the collocation or normal matrix, then its LU */
-	double* B            = NULL;  /* the interior points' p + 1 basis values */
-	double* R            = NULL;  /* dim_count x (m - 2): the interior points less the end control points */
-	double* sol          = NULL;  /* dim_count x sys_size: the interior control points less the first point */
-	double* res          = NULL;  /* a residual and a correction */
-	unsigned int* spans  = NULL;
-	unsigned int* piv    = NULL;
-	qaws_scalar* basis   = NULL;  /* p + 1 basis function values */
-	qaws_scalar* ctrl    = NULL;  /* n * dim_count control point scalars */
-	qaws_status status = QAWS_STATUS_OK;
+void qaws_curve_fitter_destroy(qaws_curve_fitter* f)
+{
+	if (!f)
+		return;
+	qaws_internal_free(f->knots);
+	qaws_internal_free(f->A);
+	qaws_internal_free(f->piv);
+	qaws_internal_free(f->B);
+	qaws_internal_free(f->spans);
+	qaws_internal_free(f);
+}
 
-	unsigned int i, j, k, d;
+qaws_status qaws_curve_fitter_create(qaws_curve_fitter** out_fitter, qaws_bspline_fit_desc const* desc)
+{
+	unsigned int m, n, p, knot_count, sys_size;
+	unsigned int i, j, k;
+	qaws_curve_fitter* f;
+	qaws_scalar* params = NULL;   /* m parameter values */
+	qaws_scalar* basis = NULL;    /* p + 1 basis function values */
+	qaws_scalar* knots;
+	qaws_status status = QAWS_STATUS_ALLOCATION_FAILURE;
 
-	/* --- Validation ---------------------------------------------------- */
-
-	if (!desc || !out_curve)
+	if (out_fitter)
+		*out_fitter = NULL;
+	if (!desc || !out_fitter)
 		return QAWS_STATUS_INVALID_ARGUMENT;
-
-	*out_curve = NULL;
 
 	if (desc->dimension != QAWS_DIMENSION_2D &&
 	    desc->dimension != QAWS_DIMENSION_3D)
 		return QAWS_STATUS_INVALID_DIMENSION;
 
-	if (!desc->data_points || (unsigned int)desc->parameterization > QAWS_PARAMETERIZATION_CENTRIPETAL)
+	if ((!desc->data_points && !desc->parameters) || (unsigned int)desc->parameterization > QAWS_PARAMETERIZATION_CENTRIPETAL)
 		return QAWS_STATUS_INVALID_ARGUMENT;
 
 	m = desc->data_point_count;
 	n = desc->control_point_count;
 	p = desc->degree;
-	dim_count = (desc->dimension == QAWS_DIMENSION_2D) ? 2u : 3u;
-	data = (qaws_scalar const*)desc->data_points;
 
 	if (p < 1)
 		return QAWS_STATUS_INVALID_DEGREE;
@@ -155,24 +155,30 @@ qaws_status qaws_curve_fit_bspline(
 	if (n > m)
 		return QAWS_STATUS_INVALID_CONTROL_POINT_COUNT;
 
-	sys_size = n - 2;
+	f = (qaws_curve_fitter*)qaws_internal_zalloc(1, sizeof *f);
+	if (!f)
+		return QAWS_STATUS_ALLOCATION_FAILURE;
+	f->dimension = desc->dimension;
+	f->dim_count = (desc->dimension == QAWS_DIMENSION_2D) ? 2u : 3u;
+	f->m = m; f->n = n; f->p = p;
+	f->sys_size = sys_size = n - 2;
 
 	/* --- Step 1: Parameter assignment ---------------------------------- */
 
 	params = (qaws_scalar*)qaws_internal_malloc(qaws_internal_mul2(sizeof(qaws_scalar), (size_t)m));
-	if (!params) { status = QAWS_STATUS_ALLOCATION_FAILURE; goto cleanup; }
+	if (!params) goto done;
 
 	if (desc->parameters) {
 		memcpy(params, desc->parameters, sizeof(qaws_scalar) * (size_t)m);
 	} else {
-		qaws_internal_fit_parameters(params, data, dim_count, m, desc->parameterization);
+		qaws_internal_fit_parameters(params, (qaws_scalar const*)desc->data_points, f->dim_count, m, desc->parameterization);
 	}
 
 	/* --- Step 2: Knot placement (averaging) ---------------------------- */
 
 	knot_count = n + p + 1;
-	knots = (qaws_scalar*)qaws_internal_malloc(qaws_internal_mul2(sizeof(qaws_scalar), (size_t)knot_count));
-	if (!knots) { status = QAWS_STATUS_ALLOCATION_FAILURE; goto cleanup; }
+	f->knots = knots = (qaws_scalar*)qaws_internal_malloc(qaws_internal_mul2(sizeof(qaws_scalar), (size_t)knot_count));
+	if (!knots) goto done;
 
 	/* First p+1 knots = 0 */
 	for (i = 0; i <= p; i++)
@@ -203,33 +209,87 @@ qaws_status qaws_curve_fit_bspline(
 		}
 	}
 
-	/* --- Steps 3 and 4: the interior control points ------------------ */
-	/* In double, about the first point (a B-spline moved is the fit moved, so a curve far from the origin costs no
-	   digits). An interpolation (n = m) solves its square collocation system, a fit its normal equations N^T N Q =
-	   N^T R; either refined twice against its own residual. */
-
-	basis = (qaws_scalar*)qaws_internal_malloc(qaws_internal_mul2(sizeof(qaws_scalar), ((size_t)(p + 1))));
-	if (!basis) { status = QAWS_STATUS_ALLOCATION_FAILURE; goto cleanup; }
+	/* --- Step 3: the interior points' basis and the equations ---------- */
+	/* An interpolation (n = m) has its square collocation system, a fit its normal equations N^T N Q = N^T R */
 
 	if (sys_size > 0) {
-		unsigned int rows = m - 2, step, ci;
+		unsigned int rows = m - 2, ci;
 		int square = n == m;
-		spans = (unsigned int*)qaws_internal_malloc(qaws_internal_mul2(sizeof(unsigned int), rows));
-		B = (double*)qaws_internal_malloc(qaws_internal_mul3(sizeof(double), rows, (size_t)p + 1));
-		R = (double*)qaws_internal_malloc(qaws_internal_mul3(sizeof(double), rows, dim_count));
-		A = (double*)qaws_internal_zalloc(qaws_internal_mul2((size_t)sys_size, (size_t)sys_size), sizeof(double));
-		piv = (unsigned int*)qaws_internal_malloc(qaws_internal_mul2(sizeof(unsigned int), sys_size));
-		sol = (double*)qaws_internal_malloc(qaws_internal_mul3(sizeof(double), sys_size, dim_count));
-		res = (double*)qaws_internal_malloc(qaws_internal_mul2(sizeof(double), (size_t)rows + sys_size));
-		if (!spans || !B || !R || !A || !piv || !sol || !res) { status = QAWS_STATUS_ALLOCATION_FAILURE; goto cleanup; }
+		basis = (qaws_scalar*)qaws_internal_malloc(qaws_internal_mul2(sizeof(qaws_scalar), ((size_t)(p + 1))));
+		f->spans = (unsigned int*)qaws_internal_malloc(qaws_internal_mul2(sizeof(unsigned int), rows));
+		f->B = (double*)qaws_internal_malloc(qaws_internal_mul3(sizeof(double), rows, (size_t)p + 1));
+		f->A = (double*)qaws_internal_zalloc(qaws_internal_mul2((size_t)sys_size, (size_t)sys_size), sizeof(double));
+		f->piv = (unsigned int*)qaws_internal_malloc(qaws_internal_mul2(sizeof(unsigned int), sys_size));
+		if (!basis || !f->spans || !f->B || !f->A || !f->piv) goto done;
 
-		/* each interior point's basis, and R_k = D_k - c - N_{n-1,p}(t_k) (D_{m-1} - c), c = D_0 */
 		for (k = 1; k < m - 1; k++) {
-			double* bk = B + (size_t)(k - 1) * (p + 1);
-			spans[k - 1] = qaws_internal_find_knot_span(knots, knot_count, p, n, params[k]);
-			qaws_internal_bspline_basis(basis, knots, knot_count, p, spans[k - 1], params[k]);
+			double* bk = f->B + (size_t)(k - 1) * (p + 1);
+			unsigned int span = qaws_internal_find_knot_span(knots, knot_count, p, n, params[k]);
+			f->spans[k - 1] = span;
+			qaws_internal_bspline_basis(basis, knots, knot_count, p, span, params[k]);
 			for (j = 0; j <= p; j++)
 				bk[j] = (double)basis[j];
+			for (i = 0; i <= p; i++) {
+				ci = span - p + i;
+				if (ci < 1 || ci > n - 2)
+					continue;
+				if (square)
+					f->A[(size_t)(k - 1) * sys_size + (ci - 1)] = bk[i];
+				else
+					for (j = 0; j <= p; j++) {
+						unsigned int cj = span - p + j;
+						if (cj >= 1 && cj <= n - 2)
+							f->A[(size_t)(ci - 1) * sys_size + (cj - 1)] += bk[i] * bk[j];
+					}
+			}
+		}
+		if (!fit_lu(f->A, f->piv, sys_size)) { status = QAWS_STATUS_NUMERICAL_FAILURE; goto done; }
+	}
+	status = QAWS_STATUS_OK;
+
+done:
+	qaws_internal_free(params);
+	qaws_internal_free(basis);
+	if (status == QAWS_STATUS_OK)
+		*out_fitter = f;
+	else
+		qaws_curve_fitter_destroy(f);
+	return status;
+}
+
+qaws_status qaws_curve_fitter_solve(qaws_curve** out_curve, qaws_curve_fitter const* f, void const* data_points)
+{
+	qaws_scalar const* data = (qaws_scalar const*)data_points;
+	double* R = NULL;             /* dim_count x (m - 2): the interior points less the end control points */
+	double* sol = NULL;           /* dim_count x sys_size: the interior control points less the first point */
+	double* res = NULL;           /* a residual and a correction */
+	qaws_scalar* ctrl = NULL;     /* n * dim_count control point scalars */
+	unsigned int m, n, p, dim_count, sys_size, i, j, k, d;
+	qaws_status status = QAWS_STATUS_OK;
+
+	if (out_curve)
+		*out_curve = NULL;
+	if (!out_curve || !f || !data)
+		return QAWS_STATUS_INVALID_ARGUMENT;
+	m = f->m; n = f->n; p = f->p; dim_count = f->dim_count; sys_size = f->sys_size;
+
+	/* --- The interior control points ----------------------------------- */
+	/* In double, about the first point (a B-spline moved is the fit moved, so a curve far from the origin costs no
+	   digits), refined twice against its own residual. */
+
+	if (sys_size > 0) {
+		double const* B = f->B;
+		unsigned int const* spans = f->spans;
+		unsigned int rows = m - 2, step, ci;
+		int square = n == m;
+		R = (double*)qaws_internal_malloc(qaws_internal_mul3(sizeof(double), rows, dim_count));
+		sol = (double*)qaws_internal_malloc(qaws_internal_mul3(sizeof(double), sys_size, dim_count));
+		res = (double*)qaws_internal_malloc(qaws_internal_mul2(sizeof(double), (size_t)rows + sys_size));
+		if (!R || !sol || !res) { status = QAWS_STATUS_ALLOCATION_FAILURE; goto cleanup; }
+
+		/* R_k = D_k - c - N_{n-1,p}(t_k) (D_{m-1} - c), c = D_0 */
+		for (k = 1; k < m - 1; k++) {
+			double const* bk = B + (size_t)(k - 1) * (p + 1);
 			for (d = 0; d < dim_count; d++) {
 				double r_kd = (double)data[k * dim_count + d] - (double)data[d];
 				for (j = 0; j <= p; j++)
@@ -237,21 +297,7 @@ qaws_status qaws_curve_fit_bspline(
 						r_kd -= bk[j] * ((double)data[(m - 1) * dim_count + d] - (double)data[d]);
 				R[(size_t)d * rows + (k - 1)] = r_kd;
 			}
-			for (i = 0; i <= p; i++) {
-				ci = spans[k - 1] - p + i;
-				if (ci < 1 || ci > n - 2)
-					continue;
-				if (square)
-					A[(size_t)(k - 1) * sys_size + (ci - 1)] = bk[i];
-				else
-					for (j = 0; j <= p; j++) {
-						unsigned int cj = spans[k - 1] - p + j;
-						if (cj >= 1 && cj <= n - 2)
-							A[(size_t)(ci - 1) * sys_size + (cj - 1)] += bk[i] * bk[j];
-					}
-			}
 		}
-		if (!fit_lu(A, piv, sys_size)) { status = QAWS_STATUS_NUMERICAL_FAILURE; goto cleanup; }
 
 		for (d = 0; d < dim_count; d++) {
 			double* x = sol + (size_t)d * sys_size;
@@ -280,7 +326,7 @@ qaws_status qaws_curve_fit_bspline(
 								g[ci - 1] += B[(size_t)k * (p + 1) + j] * res[k];
 						}
 				}
-				fit_lu_solve(A, piv, sys_size, g);
+				fit_lu_solve(f->A, f->piv, sys_size, g);
 				for (i = 0; i < sys_size; i++)
 					x[i] += g[i];
 			}
@@ -289,7 +335,7 @@ qaws_status qaws_curve_fit_bspline(
 		}
 	}
 
-	/* --- Step 5: Assemble control points ------------------------------- */
+	/* --- Assemble control points --------------------------------------- */
 
 	ctrl = (qaws_scalar*)qaws_internal_malloc(qaws_internal_mul3(sizeof(qaws_scalar), n, dim_count));
 	if (!ctrl) { status = QAWS_STATUS_ALLOCATION_FAILURE; goto cleanup; }
@@ -312,12 +358,12 @@ qaws_status qaws_curve_fit_bspline(
 	{
 		qaws_bspline_desc bspline_desc;
 		memset(&bspline_desc, 0, sizeof(bspline_desc));
-		bspline_desc.dimension = desc->dimension;
+		bspline_desc.dimension = f->dimension;
 		bspline_desc.degree = p;
 		bspline_desc.control_points = ctrl;
 		bspline_desc.control_point_count = n;
-		bspline_desc.knots = knots;
-		bspline_desc.knot_count = knot_count;
+		bspline_desc.knots = f->knots;
+		bspline_desc.knot_count = n + p + 1;
 		bspline_desc.is_uniform = 0;
 		bspline_desc.is_closed = 0;
 
@@ -325,17 +371,31 @@ qaws_status qaws_curve_fit_bspline(
 	}
 
 cleanup:
-	qaws_internal_free(params);
-	qaws_internal_free(knots);
-	qaws_internal_free(A);
-	qaws_internal_free(B);
 	qaws_internal_free(R);
 	qaws_internal_free(sol);
 	qaws_internal_free(res);
-	qaws_internal_free(spans);
-	qaws_internal_free(piv);
-	qaws_internal_free(basis);
 	qaws_internal_free(ctrl);
+	return status;
+}
+
+qaws_status qaws_curve_fit_bspline(
+	qaws_curve** out_curve,
+	qaws_bspline_fit_desc const* desc)
+{
+	qaws_curve_fitter* fitter;
+	qaws_status status;
+	if (!desc || !out_curve)
+		return QAWS_STATUS_INVALID_ARGUMENT;
+	*out_curve = NULL;
+	/* (with parameters of its own a fitter would do without the points) */
+	if (!desc->data_points && (desc->dimension == QAWS_DIMENSION_2D || desc->dimension == QAWS_DIMENSION_3D))
+		return QAWS_STATUS_INVALID_ARGUMENT;
+	status = qaws_curve_fitter_create(&fitter, desc);
+	if (status == QAWS_STATUS_OK)
+	{
+		status = qaws_curve_fitter_solve(out_curve, fitter, desc->data_points);
+		qaws_curve_fitter_destroy(fitter);
+	}
 	return status;
 }
 

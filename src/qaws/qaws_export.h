@@ -35,6 +35,22 @@ qaws_status qaws_curve_fit_bspline(
 	qaws_bspline_fit_desc const* desc);
 
 /*
+ * The same fit made again and again for points at the same parameters (a curve drawn or animated, the rows of a grid):
+ * what depends on the parameters alone - the knots, the basis, the factored equations - is worked out once.
+ * qaws_curve_fitter_solve(points) is then qaws_curve_fit_bspline of a desc with those points and parameters, to the
+ * last digit, in a time that grows with the points and not with the cube of the control points.
+ *
+ * desc: data_points may be NULL when parameters are given; without them the parameters come from the data_points and
+ * stay as they are. Nothing of desc is kept. A fitter is only read by a solve: any threads may solve at once.
+ */
+typedef struct qaws_curve_fitter qaws_curve_fitter;
+
+qaws_status qaws_curve_fitter_create(qaws_curve_fitter** out_fitter, qaws_bspline_fit_desc const* desc);
+void qaws_curve_fitter_destroy(qaws_curve_fitter* fitter);
+/* data_points: as many points, of the same dimension, as the fitter's */
+qaws_status qaws_curve_fitter_solve(qaws_curve** out_curve, qaws_curve_fitter const* fitter, void const* data_points);
+
+/*
  * SVG path export.
  *
  * Convert a 2D curve to an SVG path data string (the "d" attribute).

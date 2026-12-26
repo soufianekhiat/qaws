@@ -4240,25 +4240,26 @@ static qaws_status op_fit_rows(qaws_scalar* ctrl, qaws_scalar* knots, qaws_scala
 	qaws_scalar const* params, unsigned int n, unsigned int p)
 {
 	unsigned int r;
-	for (r = 0; r < count; r++)
+	qaws_bspline_fit_desc fd;
+	qaws_curve_fitter* fitter;
+	qaws_status st;
+	memset(&fd, 0, sizeof fd);
+	fd.dimension = QAWS_DIMENSION_3D, fd.data_point_count = m;
+	fd.degree = p, fd.control_point_count = n, fd.parameters = params;
+	st = qaws_curve_fitter_create(&fitter, &fd);
+	for (r = 0; r < count && st == QAWS_STATUS_OK; r++)
 	{
-		qaws_bspline_fit_desc fd;
 		qaws_curve* c = NULL;
 		unsigned int got = 0, kc = 0;
-		qaws_status st;
-		memset(&fd, 0, sizeof fd);
-		fd.dimension = QAWS_DIMENSION_3D, fd.data_points = rows + (size_t)3 * m * r, fd.data_point_count = m;
-		fd.degree = p, fd.control_point_count = n, fd.parameters = params;
-		if ((st = qaws_curve_fit_bspline(&c, &fd)) != QAWS_STATUS_OK)
-			return st;
+		if ((st = qaws_curve_fitter_solve(&c, fitter, rows + (size_t)3 * m * r)) != QAWS_STATUS_OK)
+			break;
 		st = qaws_curve_get_control_points(ctrl + (size_t)3 * n * r, &got, c, n);
 		if (st == QAWS_STATUS_OK && r == 0)
 			st = qaws_bspline_get_knots(knots, &kc, c, n + p + 1);
 		qaws_curve_destroy(c);
-		if (st != QAWS_STATUS_OK)
-			return st;
 	}
-	return QAWS_STATUS_OK;
+	qaws_curve_fitter_destroy(fitter);
+	return st;
 }
 
 qaws_status qaws_surface_blend(qaws_surface** out_surface, qaws_surface_blend_desc const* desc)
