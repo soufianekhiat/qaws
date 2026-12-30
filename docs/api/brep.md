@@ -209,6 +209,37 @@ is told: a face's front is the side its normal points to, turned over when
 region not known, as for a face just added. The outside's volume is
 `INFINITY`.
 
+## Tags and origins
+
+```c
+typedef enum qaws_brep_entity { QAWS_BREP_VERTEX = 0, QAWS_BREP_EDGE, QAWS_BREP_FACE } qaws_brep_entity;
+
+typedef struct qaws_brep_source {
+	unsigned int shell;             /* which of those given to the operation */
+	qaws_brep_entity kind;
+	unsigned int id;
+	int made;                       /* 1: not itself but what was made for it */
+} qaws_brep_source;
+
+typedef struct qaws_brep_origin {
+	unsigned int count;             /* 0: not known; 1: from of[0]; 2: where the two meet */
+	qaws_brep_source of[2];
+} qaws_brep_origin;
+
+qaws_status qaws_brep_set_tag(qaws_brep_shell* shell, qaws_brep_entity kind, unsigned int id, uint64_t tag);
+qaws_status qaws_brep_get_tag(uint64_t* out_tag, qaws_brep_shell const* shell, qaws_brep_entity kind, unsigned int id);
+qaws_status qaws_brep_set_origin(qaws_brep_shell* shell, qaws_brep_entity kind, unsigned int id,
+	qaws_brep_origin const* origin);
+qaws_status qaws_brep_get_origin(qaws_brep_origin* out_origin, qaws_brep_shell const* shell,
+	qaws_brep_entity kind, unsigned int id);
+```
+
+- The tag is a number of the caller's, 0 until set.
+- The origin says what the operation that made the shell made the entity from.
+  It is that operation's to write; a shell put together by hand has none.
+- `qaws_brep_copy` copies both. Nothing here reads them.
+- `QAWS_STATUS_OUT_OF_RANGE` for an id past the kind's count.
+
 ## Half-edges
 
 With walls, an edge's left and right face, and its half-edges, are those of

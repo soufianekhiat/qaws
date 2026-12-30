@@ -18,6 +18,7 @@
 #include "qaws_status.h"
 #include "qaws_surface_types.h"
 #include "qaws_curve.h"
+#include <stdint.h>
 
 /* B-rep (Boundary Representation) shell: topological structure
    representing a solid or sheet body as a collection of faces.
@@ -287,6 +288,41 @@ qaws_status qaws_brep_validate(
 qaws_status qaws_brep_euler_characteristic(
 	int* out_chi,
 	qaws_brep_shell const* shell);
+
+/* Names and where things came from. Every vertex, edge and face has a tag, a number the caller's to set, 0 until then, and an
+   origin: what the operation that made the shell made it from, written by it. Neither is read by anything here; a copy has both. */
+#ifndef QAWS_ENUM_QAWS_BREP_ENTITY
+#define QAWS_ENUM_QAWS_BREP_ENTITY
+typedef enum qaws_brep_entity
+{
+	QAWS_BREP_VERTEX = 0,
+	QAWS_BREP_EDGE,
+	QAWS_BREP_FACE
+} qaws_brep_entity;
+#endif
+
+/* An entity of a shell an operation was given, or what the operation made for it (the round of an edge, say) */
+typedef struct qaws_brep_source
+{
+	unsigned int shell;             /* which of them, in the order they were given */
+	qaws_brep_entity kind;
+	unsigned int id;
+	int made;                       /* 1: not itself but what was made for it */
+} qaws_brep_source;
+
+/* count 0: not known. 1: from of[0]: that itself or a part of it, or made for it; an edge or a vertex from a face lies on a side
+   of it. 2: where of[0] and of[1] meet (two of them, where there are more). */
+typedef struct qaws_brep_origin
+{
+	unsigned int count;
+	qaws_brep_source of[2];
+} qaws_brep_origin;
+
+/* OUT_OF_RANGE for an id past the kind's count, INVALID_ARGUMENT for no such kind or an origin of more than 2 */
+qaws_status qaws_brep_set_tag(qaws_brep_shell* shell, qaws_brep_entity kind, unsigned int id, uint64_t tag);
+qaws_status qaws_brep_get_tag(uint64_t* out_tag, qaws_brep_shell const* shell, qaws_brep_entity kind, unsigned int id);
+qaws_status qaws_brep_set_origin(qaws_brep_shell* shell, qaws_brep_entity kind, unsigned int id, qaws_brep_origin const* origin);
+qaws_status qaws_brep_get_origin(qaws_brep_origin* out_origin, qaws_brep_shell const* shell, qaws_brep_entity kind, unsigned int id);
 
 /* Compute shell volume (only valid for closed shells), by the divergence theorem over the faces: what they are the boundary
    of, or where they have regions that of the solid ones, walls between two of them not counted. */

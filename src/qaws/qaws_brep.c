@@ -18,9 +18,17 @@
 
 #define BREP_INITIAL_CAPACITY 8
 
+/* what the caller calls it, and what it was made from */
+typedef struct brep_name
+{
+	uint64_t tag;
+	qaws_brep_origin origin;
+} brep_name;
+
 typedef struct brep_vertex
 {
 	qaws_vec3 position;
+	brep_name name;
 } brep_vertex;
 
 typedef struct brep_edge
@@ -31,6 +39,7 @@ typedef struct brep_edge
 	qaws_brep_face_id face_left;    /* QAWS_BREP_INVALID_ID if boundary */
 	qaws_brep_face_id face_right;   /* QAWS_BREP_INVALID_ID if boundary */
 	unsigned int first_use, last_use, use_count;    /* the faces' uses of it, a chain */
+	brep_name name;
 } brep_edge;
 
 /* a face's use of an edge: use first_use + i is the face's i-th */
@@ -51,6 +60,7 @@ typedef struct brep_face
 	unsigned int* loop_starts;      /* loop_count + 1 places in the lists; NULL: one loop, the list as it was given */
 	unsigned int loop_count;
 	qaws_brep_region_id front, back;
+	brep_name name;
 } brep_face;
 
 /* geometry shells own together: freed with the last of them */
@@ -327,6 +337,7 @@ qaws_status qaws_brep_add_vertex(
 		return QAWS_STATUS_ALLOCATION_FAILURE;
 
 	v = &shell->vertices[shell->vertex_count];
+	memset(v, 0, sizeof *v);
 	v->position = position;
 
 	*out_id = shell->vertex_count;
@@ -352,6 +363,7 @@ qaws_status qaws_brep_add_edge(
 		return QAWS_STATUS_ALLOCATION_FAILURE;
 
 	e = &shell->edges[shell->edge_count];
+	memset(e, 0, sizeof *e);
 	e->v_start = desc->v_start;
 	e->v_end = desc->v_end;
 	e->curve_3d = desc->curve_3d;
@@ -1167,6 +1179,65 @@ qaws_status qaws_brep_euler_characteristic(
 		- (int)shell->edge_count
 		+ (int)shell->face_count;
 	return QAWS_STATUS_OK;
+}
+
+/* ===================================================================
+ * Names and origins
+ * =================================================================== */
+
+static brep_name* brep_name_of(qaws_brep_shell* shell, qaws_brep_entity kind, unsigned int id, qaws_status* st)
+{
+	unsigned int n;
+	*st = QAWS_STATUS_INVALID_ARGUMENT;
+	if (!shell || (unsigned int)kind > QAWS_BREP_FACE)
+		return NULL;
+	n = kind == QAWS_BREP_VERTEX ? shell->vertex_count : kind == QAWS_BREP_EDGE ? shell->edge_count : shell->face_count;
+	*st = id < n ? QAWS_STATUS_OK : QAWS_STATUS_OUT_OF_RANGE;
+	if (id >= n)
+		return NULL;
+	return kind == QAWS_BREP_VERTEX ? &shell->vertices[id].name : kind == QAWS_BREP_EDGE ? &shell->edges[id].name : &shell->faces[id].name;
+}
+
+qaws_status qaws_brep_set_tag(qaws_brep_shell* shell, qaws_brep_entity kind, unsigned int id, uint64_t tag)
+{
+	qaws_status st;
+	brep_name* n = brep_name_of(shell, kind, id, &st);
+	if (n)
+		n->tag = tag;
+	return st;
+}
+
+qaws_status qaws_brep_get_tag(uint64_t* out_tag, qaws_brep_shell const* shell, qaws_brep_entity kind, unsigned int id)
+{
+	qaws_status st;
+	brep_name const* n = brep_name_of((qaws_brep_shell*)shell, kind, id, &st);
+	if (!out_tag)
+		return QAWS_STATUS_INVALID_ARGUMENT;
+	if (n)
+		*out_tag = n->tag;
+	return st;
+}
+
+qaws_status qaws_brep_set_origin(qaws_brep_shell* shell, qaws_brep_entity kind, unsigned int id, qaws_brep_origin const* origin)
+{
+	qaws_status st;
+	brep_name* n = brep_name_of(shell, kind, id, &st);
+	if (!origin || origin->count > 2)
+		return QAWS_STATUS_INVALID_ARGUMENT;
+	if (n)
+		n->origin = *origin;
+	return st;
+}
+
+qaws_status qaws_brep_get_origin(qaws_brep_origin* out_origin, qaws_brep_shell const* shell, qaws_brep_entity kind, unsigned int id)
+{
+	qaws_status st;
+	brep_name const* n = brep_name_of((qaws_brep_shell*)shell, kind, id, &st);
+	if (!out_origin)
+		return QAWS_STATUS_INVALID_ARGUMENT;
+	if (n)
+		*out_origin = n->origin;
+	return st;
 }
 
 /* ===================================================================

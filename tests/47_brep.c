@@ -614,6 +614,45 @@ static void test_brep_loops(void)
 	qaws_brep_destroy(shell);
 }
 
+static void test_brep_names(void)
+{
+	static qaws_brep_entity const kind[3] = { QAWS_BREP_VERTEX, QAWS_BREP_EDGE, QAWS_BREP_FACE };
+	qaws_brep_shell *s = NULL, *c = NULL;
+	qaws_brep_edge_desc e;
+	qaws_brep_face_desc f;
+	qaws_brep_origin o, p;
+	qaws_vec3 x;
+	unsigned int id, k;
+	uint64_t tag = 7;
+	printf("  test_brep_names...\n");
+	memset(&x, 0, sizeof x), memset(&e, 0, sizeof e), memset(&f, 0, sizeof f), memset(&o, 0, sizeof o);
+	TEST_ASSERT_STATUS(qaws_brep_create(&s));
+	TEST_ASSERT_STATUS(qaws_brep_add_vertex(&id, s, x));
+	TEST_ASSERT_STATUS(qaws_brep_add_edge(&id, s, &e));
+	TEST_ASSERT_STATUS(qaws_brep_add_face(&id, s, NULL, NULL, 0, &f));
+	for (k = 0; k < 3; k++)
+	{
+		TEST_ASSERT(qaws_brep_get_tag(&tag, s, kind[k], 0) == QAWS_STATUS_OK && tag == 0, "no tag at first");
+		TEST_ASSERT(qaws_brep_get_origin(&p, s, kind[k], 0) == QAWS_STATUS_OK && p.count == 0, "nor an origin");
+		o.count = 1 + k % 2, o.of[0].shell = 3, o.of[0].kind = kind[k], o.of[0].id = 10 + k, o.of[1].made = 1;
+		TEST_ASSERT_STATUS(qaws_brep_set_tag(s, kind[k], 0, 0xFEDCBA9876543210ull + k));
+		TEST_ASSERT_STATUS(qaws_brep_set_origin(s, kind[k], 0, &o));
+		TEST_ASSERT(qaws_brep_set_tag(s, kind[k], 1, 0) == QAWS_STATUS_OUT_OF_RANGE && qaws_brep_get_origin(&p, s, kind[k], 1) == QAWS_STATUS_OUT_OF_RANGE, "past the last");
+	}
+	TEST_ASSERT_STATUS(qaws_brep_copy(&c, s));
+	qaws_brep_destroy(s);
+	for (k = 0; k < 3; k++)
+	{
+		TEST_ASSERT(qaws_brep_get_tag(&tag, c, kind[k], 0) == QAWS_STATUS_OK && tag == 0xFEDCBA9876543210ull + k, "the copy's tag, all 64 bits");
+		TEST_ASSERT(qaws_brep_get_origin(&p, c, kind[k], 0) == QAWS_STATUS_OK && p.count == 1 + k % 2 && p.of[0].shell == 3 && p.of[0].kind == kind[k]
+			&& p.of[0].id == 10 + k && p.of[1].made == 1, "the copy's origin");
+	}
+	o.count = 3;
+	TEST_ASSERT(qaws_brep_set_origin(c, QAWS_BREP_FACE, 0, &o) == QAWS_STATUS_INVALID_ARGUMENT && qaws_brep_get_tag(NULL, c, QAWS_BREP_FACE, 0) == QAWS_STATUS_INVALID_ARGUMENT
+		&& qaws_brep_set_tag(NULL, QAWS_BREP_FACE, 0, 0) == QAWS_STATUS_INVALID_ARGUMENT, "refusals");
+	qaws_brep_destroy(c);
+}
+
 int test_47_brep_main(void)
 {
 	g_pass = 0;
@@ -625,6 +664,7 @@ int test_47_brep_main(void)
 	test_brep_walls();
 	test_brep_void();
 	test_brep_loops();
+	test_brep_names();
 
 	printf("  Results: %d passed, %d failed\n", g_pass, g_fail);
 	return g_fail;
