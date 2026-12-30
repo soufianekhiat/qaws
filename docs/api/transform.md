@@ -32,3 +32,34 @@ qaws_status qaws_transform_points_inverse(qaws_scalar* out_points, qaws_transfor
 `count` points, 3 coordinates each, from the object's frame to the world (`_inverse`: back). `out_points` may be
 `points`. `QAWS_STATUS_INVALID_ARGUMENT` for a NULL transform, NULL points or output with a count, or a value that is
 not finite.
+
+## Curves and surfaces placed (qaws_transform_geometry.h)
+
+```c
+qaws_status qaws_curve_transform_3d(qaws_curve** out_curve, qaws_curve const* curve, qaws_transform const* transform);
+qaws_status qaws_surface_transform(qaws_surface** out_surface, qaws_scalar* out_uv, qaws_surface const* surface,
+	qaws_transform const* transform);
+qaws_surface const* qaws_surface_get_transform_base(qaws_surface const* surface);
+```
+
+A curve in space keeps its kind and its parameter: Bezier, rational Bezier, B-spline, NURBS, Hermite, polynomial, and
+composites of them. An arc stays an arc under equal scales and becomes part of an ellipse under others. The other kinds
+become their `qaws_curve_extract` form first.
+
+| Surface | Becomes |
+|---|---|
+| Bezier, B-spline, NURBS, bilinear | the same kind, by its control points |
+| plane | a plane; a bilinear one where the scales shear its axes |
+| cylinder, cone | the same kind where the scales across the axis are equal |
+| sphere, torus | the same kind where all scales are |
+| any other | `QAWS_SURFACE_KIND_TRANSFORMED` |
+
+A transformed surface evaluates the surface it was made from (`qaws_surface_get_transform_base`), which it borrows, and
+places the result: no fit, the same (u, v). `qaws_surface_enclose` and the derivatives go through it. One placed again
+looks at the first surface, so placing many times does not pile up. The others own all they need.
+
+`out_uv` (may be NULL) is the map from the old (u, v) to the new, six numbers as `qaws_curve_transform_2d` takes them, for
+trim curves: a plane's and a cylinder's lengths grow with the scale, and a mirrored cylinder, cone, sphere or torus has
+v the other way, its normal still outward.
+
+`QAWS_STATUS_UNSUPPORTED_OPERATION` for a trimmed surface: place its base and its curves.

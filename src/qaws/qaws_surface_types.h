@@ -50,7 +50,8 @@ typedef enum qaws_surface_kind
 	QAWS_SURFACE_KIND_CYLINDER,
 	QAWS_SURFACE_KIND_CONE,
 	QAWS_SURFACE_KIND_SPHERE,
-	QAWS_SURFACE_KIND_TORUS
+	QAWS_SURFACE_KIND_TORUS,
+	QAWS_SURFACE_KIND_TRANSFORMED        /* a surface placed (qaws_transform_geometry.h) */
 } qaws_surface_kind;
 #endif
 

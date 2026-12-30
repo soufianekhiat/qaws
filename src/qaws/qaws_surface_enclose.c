@@ -422,6 +422,29 @@ static qaws_status en_formula(en_iv* S, int* cut, qaws_surface const* surface, d
 			}
 		return QAWS_STATUS_OK;
 	}
+	if (surface->kind == QAWS_SURFACE_KIND_TRANSFORMED)
+	{
+		qaws_surface_transformed_impl const* m = (qaws_surface_transformed_impl const*)surface->impl;
+		double lo[30], hi[30];
+		unsigned int j;
+		st = qaws_surface_enclose(lo, hi, m->base, u0, u1, v0, v1, order);
+		if (st != QAWS_STATUS_OK)
+			return st;
+		*cut = order == 3 && !isfinite(lo[18]);
+		for (i = 0; i < slots; i++)
+			for (k = 0; k < 3; k++)
+			{
+				en_iv a = i ? en_exact(0) : en_exact(m->t[k]);
+				for (j = 0; j < 3 && !(i >= 6 && *cut); j++)
+				{
+					en_iv x;
+					x.lo = lo[3 * i + j], x.hi = hi[3 * i + j];
+					a = en_add(a, en_mul(en_exact(m->m[3 * k + j]), x));
+				}
+				S[3 * i + k] = a;
+			}
+		return QAWS_STATUS_OK;
+	}
 	if (qaws_internal_surface_is_primitive(surface))
 	{
 		qaws_surface_primitive_impl const* m = (qaws_surface_primitive_impl const*)surface->impl;

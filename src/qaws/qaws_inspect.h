@@ -405,7 +405,8 @@ qaws_status qaws_surface_find_closest_point_certified(
    S W_u) / W ...). Wider than the true ranges, never narrower; shrinking with the box. Bezier, B-spline, NURBS (positive
    weights) and borrowed spline surfaces of degree at most 15. Bilinear patches, extrusions, ruled surfaces and surfaces of
    revolution by their own formulas in the same arithmetic, over curves qaws_curve_enclose takes (sines and cosines by their
-   series; the third derivatives unbounded over a joint of the curve where it may be less than C2). Planes, cylinders, cones, spheres and tori likewise.
+   series; the third derivatives unbounded over a joint of the curve where it may be less than C2). Planes, cylinders, cones, spheres and tori likewise,
+   a transformed surface by its base's.
    QAWS_STATUS_UNSUPPORTED_OPERATION for other surfaces,
    QAWS_STATUS_NUMERICAL_FAILURE where a weight's range reaches 0, QAWS_STATUS_INVALID_ARGUMENT for a box empty, not finite or
    past the domain, an order past 3. */

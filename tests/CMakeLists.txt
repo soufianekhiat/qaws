@@ -70,6 +70,7 @@ add_executable(
   187_surface_bezier.c
   188_prepared_queries.c
   189_surface_primitives.c
+  190_transform_geometry.c
   100_mean_value.c
   101_surface_geodesic.c
   102_surface_region.c

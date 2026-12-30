@@ -128,7 +128,18 @@ typedef struct qaws_surface_primitive_impl
 	qaws_scalar second;
 } qaws_surface_primitive_impl;
 
+/* A surface seen through x -> m x + t (qaws_transform_geometry.c), m by rows */
+typedef struct qaws_surface_transformed_impl
+{
+	qaws_surface const* base;
+	double m[9];
+	double t[3];
+} qaws_surface_transformed_impl;
+
+struct qaws_surface_primitive_desc;
 int qaws_internal_surface_is_primitive(qaws_surface const* s);
+qaws_status qaws_internal_surface_create_primitive(qaws_surface** out_surface, qaws_surface_kind kind, struct qaws_surface_primitive_desc const* desc,
+	qaws_allocator const* allocator);
 /* Each UNSUPPORTED_OPERATION for the other kinds: the closest point with its distance and what rounding can make of it; the
    box; the offset along the normal as the same kind (UNSUPPORTED_OPERATION too where it folds). */
 qaws_status qaws_internal_surface_closest_primitive(double* out_distance, double* out_gap, qaws_scalar* out_u, qaws_scalar* out_v,

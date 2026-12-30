@@ -65,6 +65,9 @@ and polynomial curves keep their kind exactly. Arcs and clothoids keep their kin
 an arc becomes an exact NURBS, and a clothoid becomes a cubic B-spline fitted to 1e-9 of its extent. The other kinds
 are first converted to their exact extract form.
 
+In space, `qaws_curve_transform_3d` and `qaws_surface_transform` ([transform](api/transform.md)) place a curve or a
+surface by a `qaws_transform`: turned, scaled, mirrored, moved.
+
 `qaws_curve_create_ellipse_2d` builds an exact ellipse as a rational quadratic NURBS made of four quarter arcs.
 
 ## Operations within a tolerance

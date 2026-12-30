@@ -48,7 +48,7 @@ For concepts and design, start at [../index.md](../index.md).
 | [sampling.md](sampling.md) | `qaws_sampling.h` |
 | [traversal.md](traversal.md) | `qaws_traversal.h` |
 | [motion.md](motion.md) | `qaws_motion.h` |
-| [transform.md](transform.md) | `qaws_transform.h` |
+| [transform.md](transform.md) | `qaws_transform.h`, `qaws_transform_geometry.h` |
 | [inspect.md](inspect.md) | `qaws_inspect.h` |
 | [inspect_intersect.md](inspect_intersect.md) | `qaws_inspect_intersect.h` (curve intersections and surface geodesics) |
 | [surface_intersect.md](surface_intersect.md) | `qaws_surface_intersect.h` (surface-surface intersection by marching) |

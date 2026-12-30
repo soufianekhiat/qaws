@@ -57,6 +57,7 @@
 #include "qaws_surface_extrusion.h"
 #include "qaws_surface_revolution.h"
 #include "qaws_surface_primitive.h"
+#include "qaws_transform_geometry.h"
 #include "qaws_surface_bilinear.h"
 #include "qaws_surface_biquadratic.h"
 #include "qaws_surface_pipe.h"

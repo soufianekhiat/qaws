@@ -25,6 +25,7 @@ forms ([precision.md](precision.md)).
 | `TRIMMED` | `qaws_surface_trim.h` | `qaws_surface_create_trimmed` | base surface and trim curves (borrowed) |
 | `TSPLINE` | `qaws_surface_tspline.h` | `qaws_surface_create_tspline` | control points with local knot vectors |
 | `SUBDIV` | `qaws_surface_subdiv.h` | `qaws_surface_create_subdiv` | control mesh (copied) |
+| `TRANSFORMED` | `qaws_transform_geometry.h` | `qaws_surface_transform` | a surface (borrowed), its placement |
 | `VIEW` | `qaws_view.h` | `qaws_surface_create_borrowed` | host arrays (borrowed), see [views_and_batches.md](views_and_batches.md) |
 
 `QAWS_SURFACE_KIND_FILLET` is declared but no public constructor makes it.
