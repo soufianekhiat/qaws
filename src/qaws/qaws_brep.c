@@ -1594,7 +1594,7 @@ qaws_status qaws_brep_compute_surface_area(
 			continue;
 
 		s = QAWS_STATUS_OK;
-		if (qaws_internal_trim_base(surf)) {
+		if (qaws_internal_trim_base(surf) || qaws_internal_surface_is_primitive(surf)) {
 			double const o[3] = { 0, 0, 0 };
 			face_area = (qaws_scalar)brep_face_integral(surf, o, 1);
 		} else

@@ -9,6 +9,7 @@
 #include "qaws_brep.h"
 #include "qaws_surface_bilinear.h"
 #include "qaws_surface.h"
+#include "qaws_surface_primitive.h"
 
 static void test_brep_box(void)
 {
@@ -653,6 +654,30 @@ static void test_brep_names(void)
 	qaws_brep_destroy(c);
 }
 
+/* a whole ball as one face: its area and what it holds, to rounding */
+static void test_brep_ball(void)
+{
+	qaws_surface_primitive_desc d;
+	qaws_surface* b = NULL;
+	qaws_brep_shell* s = NULL;
+	qaws_brep_face_desc f;
+	unsigned int id;
+	qaws_scalar a = 0, v = 0;
+	printf("  test_brep_ball...\n");
+	memset(&d, 0, sizeof d), memset(&f, 0, sizeof f);
+	d.axis.z = 1, d.radius = 2;
+	TEST_ASSERT_STATUS(qaws_surface_create_sphere(&b, &d));
+	TEST_ASSERT_STATUS(qaws_brep_create(&s));
+	f.surface = b;
+	TEST_ASSERT_STATUS(qaws_brep_add_face(&id, s, NULL, NULL, 0, &f));
+	TEST_ASSERT_STATUS(qaws_brep_compute_surface_area(&a, s));
+	TEST_ASSERT_STATUS(qaws_brep_compute_volume(&v, s));
+	TEST_ASSERT(fabs((double)a / (16 * 3.14159265358979323846) - 1) <= (QAWS_SCALAR_IS_FLOAT ? 1e-5 : 1e-10), "the area of a ball");
+	TEST_ASSERT(fabs((double)v / (32 * 3.14159265358979323846 / 3) - 1) <= (QAWS_SCALAR_IS_FLOAT ? 1e-5 : 1e-10), "its volume");
+	qaws_brep_destroy(s);
+	qaws_surface_destroy(b);
+}
+
 int test_47_brep_main(void)
 {
 	g_pass = 0;
@@ -665,6 +690,7 @@ int test_47_brep_main(void)
 	test_brep_void();
 	test_brep_loops();
 	test_brep_names();
+	test_brep_ball();
 
 	printf("  Results: %d passed, %d failed\n", g_pass, g_fail);
 	return g_fail;
