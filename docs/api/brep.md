@@ -4,7 +4,8 @@ B-rep (boundary representation) shells: the topology of a solid or sheet
 body as faces bounded by oriented edges between vertices.
 
 - Each face is a (possibly trimmed) surface with oriented boundary edges.
-- An edge is shared by two faces (manifold) or is a boundary edge.
+- An edge is shared by two faces (manifold) or is a boundary edge; with
+  walls allowed it may have any number of faces.
 - Vertices are shared between edges.
 - The topology is half-edge style: each edge has a face on its left
   (used with orientation +1) and on its right (orientation -1).
@@ -24,6 +25,7 @@ typedef unsigned int qaws_brep_face_id;
 typedef unsigned int qaws_brep_edge_id;
 typedef unsigned int qaws_brep_vertex_id;
 typedef unsigned int qaws_brep_halfedge_id;
+typedef unsigned int qaws_brep_region_id;
 
 #define QAWS_BREP_INVALID_ID ((unsigned int)0xFFFFFFFF)
 
@@ -53,6 +55,7 @@ Ids are indices in creation order, starting at 0. Half-edge `2e` is edge
 | `QAWS_BREP_NOT_CLOSED` | 1 << 1 | boundary edges exist |
 | `QAWS_BREP_NOT_ORIENTABLE` | 1 << 2 | inconsistent face orientations |
 | `QAWS_BREP_HAS_DEGENERATE` | 1 << 3 | a zero-area face or zero-length edge |
+| `QAWS_BREP_HAS_OPEN_LOOP` | 1 << 4 | a loop given as one does not run from edge to edge |
 
 ---
 
@@ -61,10 +64,21 @@ Ids are indices in creation order, starting at 0. Half-edge `2e` is edge
 ```c
 qaws_status qaws_brep_create(qaws_brep_shell** out_shell);
 void        qaws_brep_destroy(qaws_brep_shell* shell);
+qaws_status qaws_brep_copy(qaws_brep_shell** out_shell, qaws_brep_shell const* shell);
 ```
 
 Creates an empty shell / frees it. Destroying does not free the borrowed
-surfaces and curves.
+surfaces and curves. A copy has its own lists; it shares the surfaces and
+curves, which those lent to the first shell have to outlive too.
+
+```c
+qaws_status qaws_brep_allow_walls(qaws_brep_shell* shell);
+int         qaws_brep_has_walls(qaws_brep_shell const* shell);
+```
+
+From then on an edge of the shell may have any number of faces: a wall
+between two solids is one face, its edges shared by the faces round it. A
+shell refuses a third face on an edge otherwise.
 
 ## Building
 
@@ -91,7 +105,23 @@ qaws_status qaws_brep_add_face(
   `QAWS_STATUS_INVALID_ARGUMENT` for an unknown edge, an orientation other
   than +1 or -1, or an edge whose side is already taken by another face (so
   an edge never has more than two faces); the shell is then unchanged.
-- All three return `QAWS_STATUS_ALLOCATION_FAILURE` when memory runs out.
+- All of them return `QAWS_STATUS_ALLOCATION_FAILURE` when memory runs out.
+
+```c
+qaws_status qaws_brep_add_face_loops(
+	qaws_brep_face_id* out_id,
+	qaws_brep_shell* shell,
+	qaws_brep_edge_id const* edge_ids,
+	int const* edge_orientations,
+	unsigned int const* loop_sizes,
+	unsigned int loop_count,
+	qaws_brep_face_desc const* desc);
+```
+
+The same with the edges in loops, `loop_sizes[i]` of them in loop `i`, the
+outer one first. Each edge has to start where the one before it ends;
+`qaws_brep_validate` says so when not. A loop without edges is
+`QAWS_STATUS_INVALID_ARGUMENT`.
 
 ## Topology queries
 
@@ -120,7 +150,69 @@ qaws_status qaws_brep_get_face_edges(qaws_brep_edge_id* out_edges, unsigned int*
   `QAWS_STATUS_OUT_OF_RANGE` for an unknown id,
   `QAWS_STATUS_BUFFER_TOO_SMALL` when the list does not fit `capacity`.
 
+## Loops and uses
+
+```c
+unsigned int qaws_brep_get_face_loop_count(qaws_brep_shell const* shell, qaws_brep_face_id id);
+qaws_status qaws_brep_get_face_loop(qaws_brep_edge_id* out_edges, int* out_orientations, unsigned int* out_count,
+	qaws_brep_shell const* shell, unsigned int capacity, qaws_brep_face_id id, unsigned int loop);
+
+typedef struct qaws_brep_edge_use {
+	qaws_brep_face_id face;
+	unsigned int loop;              /* of the face */
+	unsigned int index;             /* in the loop */
+	int orientation;                /* +1: the face runs it from v_start to v_end */
+} qaws_brep_edge_use;
+
+qaws_status qaws_brep_get_edge_uses(qaws_brep_edge_use* out_uses, unsigned int* out_count,
+	qaws_brep_shell const* shell, unsigned int capacity, qaws_brep_edge_id id);
+qaws_status qaws_brep_order_edge_uses(qaws_brep_shell* shell, qaws_brep_edge_id id,
+	unsigned int const* order, unsigned int count);
+```
+
+- A face added by `qaws_brep_add_face` has one loop, the list as given.
+  Either output of `qaws_brep_get_face_loop` may be NULL.
+- `qaws_brep_get_edge_uses` lists every face on an edge, in the order they
+  were added. A face whose surface closes on itself uses the edge there
+  twice, once each way.
+- `qaws_brep_order_edge_uses` puts them in another order: use `order[i]` as
+  listed comes `i`-th. It is meant for the order of the faces round the edge,
+  by the right hand from `v_start` to `v_end`.
+- Statuses as for the topology queries;
+  `QAWS_STATUS_INVALID_ARGUMENT` for an order without every use once.
+
+## Regions
+
+```c
+typedef enum qaws_brep_region_kind {
+	QAWS_BREP_REGION_OUTSIDE = 0,   /* the one without end */
+	QAWS_BREP_REGION_EMPTY,         /* a void inside */
+	QAWS_BREP_REGION_SOLID
+} qaws_brep_region_kind;
+
+qaws_status qaws_brep_add_region(qaws_brep_region_id* out_id, qaws_brep_shell* shell, qaws_brep_region_kind kind);
+qaws_status qaws_brep_clear_regions(qaws_brep_shell* shell);
+unsigned int qaws_brep_get_region_count(qaws_brep_shell const* shell);
+qaws_status qaws_brep_get_region_kind(qaws_brep_region_kind* out_kind, qaws_brep_shell const* shell,
+	qaws_brep_region_id id);
+qaws_status qaws_brep_set_face_regions(qaws_brep_shell* shell, qaws_brep_face_id id,
+	qaws_brep_region_id front, qaws_brep_region_id back);
+qaws_status qaws_brep_get_face_regions(qaws_brep_region_id* out_front, qaws_brep_region_id* out_back,
+	qaws_brep_shell const* shell, qaws_brep_face_id id);
+qaws_status qaws_brep_compute_region_volume(qaws_scalar* out_volume, qaws_brep_shell const* shell,
+	qaws_brep_region_id id);
+```
+
+Regions are the parts of space the faces cut it into. The shell keeps what it
+is told: a face's front is the side its normal points to, turned over when
+`is_reversed` (outward for a solid's face); `QAWS_BREP_INVALID_ID` is a
+region not known, as for a face just added. The outside's volume is
+`INFINITY`.
+
 ## Half-edges
+
+With walls, an edge's left and right face, and its half-edges, are those of
+the first face on each side.
 
 ```c
 typedef struct qaws_brep_halfedge_info {

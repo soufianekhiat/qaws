@@ -30,7 +30,15 @@ typedef struct brep_edge
 	qaws_curve const* curve_3d;
 	qaws_brep_face_id face_left;    /* QAWS_BREP_INVALID_ID if boundary */
 	qaws_brep_face_id face_right;   /* QAWS_BREP_INVALID_ID if boundary */
+	unsigned int first_use, last_use, use_count;    /* the faces' uses of it, a chain */
 } brep_edge;
+
+/* a face's use of an edge: use first_use + i is the face's i-th */
+typedef struct brep_use
+{
+	qaws_brep_face_id face;
+	unsigned int next;              /* the edge's next, QAWS_BREP_INVALID_ID after the last */
+} brep_use;
 
 typedef struct brep_face
 {
@@ -39,6 +47,10 @@ typedef struct brep_face
 	qaws_brep_edge_id* edge_ids;
 	int* edge_orientations;
 	unsigned int edge_count;
+	unsigned int first_use;
+	unsigned int* loop_starts;      /* loop_count + 1 places in the lists; NULL: one loop, the list as it was given */
+	unsigned int loop_count;
+	qaws_brep_region_id front, back;
 } brep_face;
 
 /* geometry shells own together: freed with the last of them */
@@ -64,6 +76,15 @@ struct qaws_brep_shell
 	brep_face* faces;
 	unsigned int face_count;
 	unsigned int face_capacity;
+
+	brep_use* uses;
+	unsigned int use_count;
+	unsigned int use_capacity;
+	int walls;                      /* an edge may have any number of faces */
+
+	int* regions;                   /* qaws_brep_region_kind each */
+	unsigned int region_count;
+	unsigned int region_capacity;
 
 	brep_pool** pools;              /* its own among them */
 	unsigned int pool_count;
@@ -189,6 +210,7 @@ void qaws_brep_destroy(qaws_brep_shell* shell)
 	for (i = 0; i < shell->face_count; i++) {
 		qaws_internal_free(shell->faces[i].edge_ids);
 		qaws_internal_free(shell->faces[i].edge_orientations);
+		qaws_internal_free(shell->faces[i].loop_starts);
 	}
 
 	for (i = 0; i < shell->pool_count; i++)
@@ -198,6 +220,8 @@ void qaws_brep_destroy(qaws_brep_shell* shell)
 	qaws_internal_free(shell->vertices);
 	qaws_internal_free(shell->edges);
 	qaws_internal_free(shell->faces);
+	qaws_internal_free(shell->uses);
+	qaws_internal_free(shell->regions);
 	qaws_internal_free(shell);
 }
 
@@ -333,28 +357,38 @@ qaws_status qaws_brep_add_edge(
 	e->curve_3d = desc->curve_3d;
 	e->face_left = QAWS_BREP_INVALID_ID;
 	e->face_right = QAWS_BREP_INVALID_ID;
+	e->first_use = e->last_use = QAWS_BREP_INVALID_ID;
+	e->use_count = 0;
 
 	*out_id = shell->edge_count;
 	shell->edge_count++;
 	return QAWS_STATUS_OK;
 }
 
-qaws_status qaws_brep_add_face(
+static void brep_face_free(brep_face* f)
+{
+	qaws_internal_free(f->edge_ids);
+	qaws_internal_free(f->edge_orientations);
+	qaws_internal_free(f->loop_starts);
+	f->edge_ids = NULL;
+	f->edge_orientations = NULL;
+	f->loop_starts = NULL;
+}
+
+/* loop_sizes NULL: the edges in one list */
+static qaws_status brep_add(
 	qaws_brep_face_id* out_id,
 	qaws_brep_shell* shell,
 	qaws_brep_edge_id const* edge_ids,
 	int const* edge_orientations,
+	unsigned int const* loop_sizes,
+	unsigned int loop_count,
 	unsigned int edge_count,
 	qaws_brep_face_desc const* desc)
 {
 	brep_face* f;
 	qaws_brep_face_id face_id;
 	unsigned int i;
-
-	if (!shell || !desc || !out_id)
-		return QAWS_STATUS_INVALID_ARGUMENT;
-	if (edge_count > 0 && (!edge_ids || !edge_orientations))
-		return QAWS_STATUS_INVALID_ARGUMENT;
 
 	/* Validate edge ids */
 	for (i = 0; i < edge_count; i++) {
@@ -366,7 +400,7 @@ qaws_status qaws_brep_add_face(
 
 	/* Check that assigning this face to the edges won't violate manifold */
 	face_id = shell->face_count;
-	for (i = 0; i < edge_count; i++) {
+	for (i = 0; i < edge_count && !shell->walls; i++) {
 		brep_edge* e = &shell->edges[edge_ids[i]];
 		if (edge_orientations[i] == 1) {
 			if (e->face_left != QAWS_BREP_INVALID_ID)
@@ -379,43 +413,255 @@ qaws_status qaws_brep_add_face(
 
 	if (!brep_grow_faces(shell))
 		return QAWS_STATUS_ALLOCATION_FAILURE;
+	if (edge_count > 0 && !brep_grow((void**)&shell->uses, &shell->use_capacity, shell->use_count + edge_count - 1, sizeof(brep_use)))
+		return QAWS_STATUS_ALLOCATION_FAILURE;
 
 	f = &shell->faces[face_id];
+	memset(f, 0, sizeof *f);
 	f->surface = desc->surface;
 	f->is_reversed = desc->is_reversed;
 	f->edge_count = edge_count;
-	f->edge_ids = NULL;
-	f->edge_orientations = NULL;
+	f->first_use = shell->use_count;
+	f->loop_count = loop_sizes ? loop_count : edge_count > 0;
+	f->front = f->back = QAWS_BREP_INVALID_ID;
 
 	if (edge_count > 0) {
 		f->edge_ids = (qaws_brep_edge_id*)qaws_internal_malloc(
 			qaws_internal_mul2(edge_count, sizeof(qaws_brep_edge_id)));
 		f->edge_orientations = (int*)qaws_internal_malloc(
 			qaws_internal_mul2(edge_count, sizeof(int)));
-		if (!f->edge_ids || !f->edge_orientations) {
-			qaws_internal_free(f->edge_ids);
-			qaws_internal_free(f->edge_orientations);
-			f->edge_ids = NULL;
-			f->edge_orientations = NULL;
+		if (loop_sizes)
+			f->loop_starts = (unsigned int*)qaws_internal_malloc(
+				qaws_internal_mul2((size_t)loop_count + 1, sizeof(unsigned int)));
+		if (!f->edge_ids || !f->edge_orientations || (loop_sizes && !f->loop_starts)) {
+			brep_face_free(f);
 			return QAWS_STATUS_ALLOCATION_FAILURE;
 		}
 		memcpy(f->edge_ids, edge_ids,
 			edge_count * sizeof(qaws_brep_edge_id));
 		memcpy(f->edge_orientations, edge_orientations,
 			edge_count * sizeof(int));
+		if (loop_sizes) {
+			f->loop_starts[0] = 0;
+			for (i = 0; i < loop_count; i++)
+				f->loop_starts[i + 1] = f->loop_starts[i] + loop_sizes[i];
+		}
 	}
 
-	/* Update edge face adjacency */
+	/* Update edge face adjacency (with walls, the first face on each side stays the edge's) */
 	for (i = 0; i < edge_count; i++) {
 		brep_edge* e = &shell->edges[edge_ids[i]];
-		if (edge_orientations[i] == 1)
-			e->face_left = face_id;
+		qaws_brep_face_id* side = edge_orientations[i] == 1 ? &e->face_left : &e->face_right;
+		unsigned int const u = shell->use_count + i;
+		if (!shell->walls || *side == QAWS_BREP_INVALID_ID)
+			*side = face_id;
+		shell->uses[u].face = face_id;
+		shell->uses[u].next = QAWS_BREP_INVALID_ID;
+		if (e->use_count++)
+			shell->uses[e->last_use].next = u;
 		else
-			e->face_right = face_id;
+			e->first_use = u;
+		e->last_use = u;
 	}
+	shell->use_count += edge_count;
 
 	*out_id = face_id;
 	shell->face_count++;
+	return QAWS_STATUS_OK;
+}
+
+qaws_status qaws_brep_add_face(
+	qaws_brep_face_id* out_id,
+	qaws_brep_shell* shell,
+	qaws_brep_edge_id const* edge_ids,
+	int const* edge_orientations,
+	unsigned int edge_count,
+	qaws_brep_face_desc const* desc)
+{
+	if (!shell || !desc || !out_id)
+		return QAWS_STATUS_INVALID_ARGUMENT;
+	if (edge_count > 0 && (!edge_ids || !edge_orientations))
+		return QAWS_STATUS_INVALID_ARGUMENT;
+	return brep_add(out_id, shell, edge_ids, edge_orientations, NULL, 0, edge_count, desc);
+}
+
+qaws_status qaws_brep_add_face_loops(
+	qaws_brep_face_id* out_id,
+	qaws_brep_shell* shell,
+	qaws_brep_edge_id const* edge_ids,
+	int const* edge_orientations,
+	unsigned int const* loop_sizes,
+	unsigned int loop_count,
+	qaws_brep_face_desc const* desc)
+{
+	size_t total = 0;
+	unsigned int i;
+
+	if (!shell || !desc || !out_id || (loop_count > 0 && (!edge_ids || !edge_orientations || !loop_sizes)))
+		return QAWS_STATUS_INVALID_ARGUMENT;
+	for (i = 0; i < loop_count; i++) {
+		if (!loop_sizes[i])
+			return QAWS_STATUS_INVALID_ARGUMENT;
+		total += loop_sizes[i];
+	}
+	if (total >= QAWS_BREP_INVALID_ID)
+		return QAWS_STATUS_INVALID_ARGUMENT;
+	return brep_add(out_id, shell, edge_ids, edge_orientations, loop_count ? loop_sizes : NULL, loop_count, (unsigned int)total, desc);
+}
+
+qaws_status qaws_brep_allow_walls(qaws_brep_shell* shell)
+{
+	if (!shell)
+		return QAWS_STATUS_INVALID_ARGUMENT;
+	shell->walls = 1;
+	return QAWS_STATUS_OK;
+}
+
+int qaws_brep_has_walls(qaws_brep_shell const* shell)
+{
+	return shell ? shell->walls : 0;
+}
+
+static int brep_dup(void** out, void const* from, unsigned int count, size_t size)
+{
+	*out = NULL;
+	if (!count)
+		return 1;
+	*out = qaws_internal_malloc(qaws_internal_mul2(count, size));
+	if (!*out)
+		return 0;
+	memcpy(*out, from, count * size);
+	return 1;
+}
+
+qaws_status qaws_brep_copy(qaws_brep_shell** out_shell, qaws_brep_shell const* shell)
+{
+	qaws_brep_shell* c = NULL;
+	qaws_status st;
+	unsigned int i;
+
+	if (!out_shell)
+		return QAWS_STATUS_INVALID_ARGUMENT;
+	*out_shell = NULL;
+	if (!shell)
+		return QAWS_STATUS_INVALID_ARGUMENT;
+	st = qaws_brep_create(&c);
+	if (st != QAWS_STATUS_OK)
+		return st;
+	c->walls = shell->walls;
+	st = QAWS_STATUS_ALLOCATION_FAILURE;
+	if (!brep_dup((void**)&c->vertices, shell->vertices, shell->vertex_count, sizeof(brep_vertex)))
+		goto fail;
+	c->vertex_count = c->vertex_capacity = shell->vertex_count;
+	if (!brep_dup((void**)&c->edges, shell->edges, shell->edge_count, sizeof(brep_edge)))
+		goto fail;
+	c->edge_count = c->edge_capacity = shell->edge_count;
+	if (!brep_dup((void**)&c->uses, shell->uses, shell->use_count, sizeof(brep_use)))
+		goto fail;
+	c->use_count = c->use_capacity = shell->use_count;
+	if (!brep_dup((void**)&c->regions, shell->regions, shell->region_count, sizeof(int)))
+		goto fail;
+	c->region_count = c->region_capacity = shell->region_count;
+	if (!brep_dup((void**)&c->faces, shell->faces, shell->face_count, sizeof(brep_face)))
+		goto fail;
+	c->face_capacity = shell->face_count;
+	for (i = 0; i < shell->face_count; i++) {
+		brep_face const* f = &shell->faces[i];
+		brep_face* g = &c->faces[i];
+		int ok;
+		g->edge_ids = NULL, g->edge_orientations = NULL, g->loop_starts = NULL;
+		c->face_count = i + 1;          /* (what destroy frees) */
+		ok = brep_dup((void**)&g->edge_ids, f->edge_ids, f->edge_count, sizeof *f->edge_ids)
+			&& brep_dup((void**)&g->edge_orientations, f->edge_orientations, f->edge_count, sizeof *f->edge_orientations)
+			&& (!f->loop_starts || brep_dup((void**)&g->loop_starts, f->loop_starts, f->loop_count + 1, sizeof *f->loop_starts));
+		if (!ok)
+			goto fail;
+	}
+	st = qaws_internal_brep_share(c, shell);
+	if (st != QAWS_STATUS_OK)
+		goto fail;
+	*out_shell = c;
+	return QAWS_STATUS_OK;
+fail:
+	qaws_brep_destroy(c);
+	return st;
+}
+
+/* ===================================================================
+ * Regions
+ * =================================================================== */
+
+qaws_status qaws_brep_add_region(
+	qaws_brep_region_id* out_id,
+	qaws_brep_shell* shell,
+	qaws_brep_region_kind kind)
+{
+	if (!shell || !out_id || (unsigned int)kind > QAWS_BREP_REGION_SOLID)
+		return QAWS_STATUS_INVALID_ARGUMENT;
+	if (!brep_grow((void**)&shell->regions, &shell->region_capacity, shell->region_count, sizeof(int)))
+		return QAWS_STATUS_ALLOCATION_FAILURE;
+	shell->regions[shell->region_count] = (int)kind;
+	*out_id = shell->region_count++;
+	return QAWS_STATUS_OK;
+}
+
+qaws_status qaws_brep_clear_regions(qaws_brep_shell* shell)
+{
+	unsigned int i;
+	if (!shell)
+		return QAWS_STATUS_INVALID_ARGUMENT;
+	shell->region_count = 0;
+	for (i = 0; i < shell->face_count; i++)
+		shell->faces[i].front = shell->faces[i].back = QAWS_BREP_INVALID_ID;
+	return QAWS_STATUS_OK;
+}
+
+unsigned int qaws_brep_get_region_count(qaws_brep_shell const* shell)
+{
+	return shell ? shell->region_count : 0;
+}
+
+qaws_status qaws_brep_get_region_kind(
+	qaws_brep_region_kind* out_kind,
+	qaws_brep_shell const* shell,
+	qaws_brep_region_id id)
+{
+	if (!shell || !out_kind)
+		return QAWS_STATUS_INVALID_ARGUMENT;
+	if (id >= shell->region_count)
+		return QAWS_STATUS_OUT_OF_RANGE;
+	*out_kind = (qaws_brep_region_kind)shell->regions[id];
+	return QAWS_STATUS_OK;
+}
+
+qaws_status qaws_brep_set_face_regions(
+	qaws_brep_shell* shell,
+	qaws_brep_face_id id,
+	qaws_brep_region_id front,
+	qaws_brep_region_id back)
+{
+	if (!shell || (front != QAWS_BREP_INVALID_ID && front >= shell->region_count)
+		|| (back != QAWS_BREP_INVALID_ID && back >= shell->region_count))
+		return QAWS_STATUS_INVALID_ARGUMENT;
+	if (id >= shell->face_count)
+		return QAWS_STATUS_OUT_OF_RANGE;
+	shell->faces[id].front = front;
+	shell->faces[id].back = back;
+	return QAWS_STATUS_OK;
+}
+
+qaws_status qaws_brep_get_face_regions(
+	qaws_brep_region_id* out_front,
+	qaws_brep_region_id* out_back,
+	qaws_brep_shell const* shell,
+	qaws_brep_face_id id)
+{
+	if (!shell || !out_front || !out_back)
+		return QAWS_STATUS_INVALID_ARGUMENT;
+	if (id >= shell->face_count)
+		return QAWS_STATUS_OUT_OF_RANGE;
+	*out_front = shell->faces[id].front;
+	*out_back = shell->faces[id].back;
 	return QAWS_STATUS_OK;
 }
 
@@ -498,6 +744,130 @@ qaws_status qaws_brep_get_edge_faces(
 	return QAWS_STATUS_OK;
 }
 
+/* the loop the face's edge j is in: from first up to last */
+static unsigned int brep_loop_of(unsigned int* first, unsigned int* last, brep_face const* f, unsigned int j)
+{
+	unsigned int lo = 0, hi = f->loop_count;
+	if (!f->loop_starts) {
+		*first = 0;
+		*last = f->edge_count;
+		return 0;
+	}
+	while (hi - lo > 1) {
+		unsigned int const mid = lo + (hi - lo) / 2;
+		if (f->loop_starts[mid] <= j)
+			lo = mid;
+		else
+			hi = mid;
+	}
+	*first = f->loop_starts[lo];
+	*last = f->loop_starts[lo + 1];
+	return lo;
+}
+
+unsigned int qaws_brep_get_face_loop_count(qaws_brep_shell const* shell, qaws_brep_face_id id)
+{
+	return shell && id < shell->face_count ? shell->faces[id].loop_count : 0;
+}
+
+qaws_status qaws_brep_get_face_loop(
+	qaws_brep_edge_id* out_edges,
+	int* out_orientations,
+	unsigned int* out_count,
+	qaws_brep_shell const* shell,
+	unsigned int capacity,
+	qaws_brep_face_id id,
+	unsigned int loop)
+{
+	brep_face const* f;
+	unsigned int first, count;
+
+	if (!shell || !out_count)
+		return QAWS_STATUS_INVALID_ARGUMENT;
+	if (id >= shell->face_count || loop >= shell->faces[id].loop_count)
+		return QAWS_STATUS_OUT_OF_RANGE;
+	f = &shell->faces[id];
+	first = f->loop_starts ? f->loop_starts[loop] : 0;
+	count = (f->loop_starts ? f->loop_starts[loop + 1] : f->edge_count) - first;
+	*out_count = count;
+	if ((out_edges || out_orientations) && capacity < count)
+		return QAWS_STATUS_BUFFER_TOO_SMALL;
+	if (out_edges)
+		memcpy(out_edges, f->edge_ids + first, count * sizeof(qaws_brep_edge_id));
+	if (out_orientations)
+		memcpy(out_orientations, f->edge_orientations + first, count * sizeof(int));
+	return QAWS_STATUS_OK;
+}
+
+qaws_status qaws_brep_get_edge_uses(
+	qaws_brep_edge_use* out_uses,
+	unsigned int* out_count,
+	qaws_brep_shell const* shell,
+	unsigned int capacity,
+	qaws_brep_edge_id id)
+{
+	brep_edge const* e;
+	unsigned int u, n = 0;
+
+	if (!shell || !out_count)
+		return QAWS_STATUS_INVALID_ARGUMENT;
+	if (id >= shell->edge_count)
+		return QAWS_STATUS_OUT_OF_RANGE;
+	e = &shell->edges[id];
+	*out_count = e->use_count;
+	if (!out_uses)
+		return QAWS_STATUS_OK;
+	if (capacity < e->use_count)
+		return QAWS_STATUS_BUFFER_TOO_SMALL;
+	for (u = e->first_use; u != QAWS_BREP_INVALID_ID; u = shell->uses[u].next) {
+		brep_face const* f = &shell->faces[shell->uses[u].face];
+		unsigned int first, last, j = u - f->first_use;
+		out_uses[n].face = shell->uses[u].face;
+		out_uses[n].loop = brep_loop_of(&first, &last, f, j);
+		out_uses[n].index = j - first;
+		out_uses[n++].orientation = f->edge_orientations[j];
+	}
+	return QAWS_STATUS_OK;
+}
+
+qaws_status qaws_brep_order_edge_uses(
+	qaws_brep_shell* shell,
+	qaws_brep_edge_id id,
+	unsigned int const* order,
+	unsigned int count)
+{
+	brep_edge* e;
+	unsigned int* chain;
+	unsigned int i, u;
+	qaws_status st = QAWS_STATUS_OK;
+
+	if (!shell || (count > 0 && !order))
+		return QAWS_STATUS_INVALID_ARGUMENT;
+	if (id >= shell->edge_count)
+		return QAWS_STATUS_OUT_OF_RANGE;
+	e = &shell->edges[id];
+	if (count != e->use_count)
+		return QAWS_STATUS_INVALID_ARGUMENT;
+	if (!count)
+		return QAWS_STATUS_OK;
+	chain = (unsigned int*)qaws_internal_malloc(qaws_internal_mul3(sizeof(unsigned int), 2, count));
+	if (!chain)
+		return QAWS_STATUS_ALLOCATION_FAILURE;
+	for (i = 0, u = e->first_use; i < count; i++, u = shell->uses[u].next)
+		chain[i] = u, chain[count + i] = 0;
+	for (i = 0; i < count && st == QAWS_STATUS_OK; i++)
+		if (order[i] >= count || chain[count + order[i]]++)
+			st = QAWS_STATUS_INVALID_ARGUMENT;
+	if (st == QAWS_STATUS_OK) {
+		e->first_use = chain[order[0]];
+		e->last_use = chain[order[count - 1]];
+		for (i = 0; i < count; i++)
+			shell->uses[chain[order[i]]].next = i + 1 < count ? chain[order[i + 1]] : QAWS_BREP_INVALID_ID;
+	}
+	qaws_internal_free(chain);
+	return st;
+}
+
 qaws_status qaws_brep_get_face_halfedge(
 	qaws_brep_halfedge_id* out_halfedge,
 	qaws_brep_shell const* shell,
@@ -543,7 +913,9 @@ qaws_status qaws_brep_get_halfedge(
 		for (j = 0; j < f->edge_count; j++)
 			if (f->edge_ids[j] == h / 2 && f->edge_orientations[j] == ori)
 			{
-				unsigned int n = j + 1 < f->edge_count ? j + 1 : 0, p = j ? j - 1 : f->edge_count - 1;
+				unsigned int first, last, n, p;
+				brep_loop_of(&first, &last, f, j);
+				n = j + 1 < last ? j + 1 : first, p = j > first ? j - 1 : last - 1;
 				out_info->next = 2 * f->edge_ids[n] + (f->edge_orientations[n] == -1);
 				out_info->prev = 2 * f->edge_ids[p] + (f->edge_orientations[p] == -1);
 				break;
@@ -622,64 +994,44 @@ qaws_status qaws_brep_get_vertex_faces(
 	unsigned int capacity,
 	qaws_brep_vertex_id id)
 {
-	unsigned int i;
-	unsigned int j;
-	unsigned int count;
+	unsigned char* met;
+	unsigned int i, side, u;
+	unsigned int count = 0;
+	qaws_status st = QAWS_STATUS_OK;
 
 	if (!shell || !out_count)
 		return QAWS_STATUS_INVALID_ARGUMENT;
 	if (id >= shell->vertex_count)
 		return QAWS_STATUS_OUT_OF_RANGE;
+	met = (unsigned char*)qaws_internal_zalloc((size_t)shell->face_count + 1, 1);
+	if (!met)
+		return QAWS_STATUS_ALLOCATION_FAILURE;
 
-	count = 0;
-
-	/* Scan edges touching this vertex, collect their faces (deduplicated) */
-	for (i = 0; i < shell->edge_count; i++) {
+	/* Scan edges touching this vertex, collect their faces: the left one, the right one, then any others */
+	for (i = 0; i < shell->edge_count && st == QAWS_STATUS_OK; i++) {
 		brep_edge const* e = &shell->edges[i];
 		if (e->v_start != id && e->v_end != id)
 			continue;
-
-		/* Try to add face_left */
-		if (e->face_left != QAWS_BREP_INVALID_ID) {
-			int found = 0;
-			for (j = 0; j < count; j++) {
-				if (out_faces && out_faces[j] == e->face_left) {
-					found = 1;
-					break;
-				}
-			}
-			if (!found) {
-				if (out_faces) {
-					if (count >= capacity)
-						return QAWS_STATUS_BUFFER_TOO_SMALL;
-					out_faces[count] = e->face_left;
-				}
-				count++;
-			}
-		}
-
-		/* Try to add face_right */
-		if (e->face_right != QAWS_BREP_INVALID_ID) {
-			int found = 0;
-			for (j = 0; j < count; j++) {
-				if (out_faces && out_faces[j] == e->face_right) {
-					found = 1;
-					break;
-				}
-			}
-			if (!found) {
-				if (out_faces) {
-					if (count >= capacity)
-						return QAWS_STATUS_BUFFER_TOO_SMALL;
-					out_faces[count] = e->face_right;
-				}
-				count++;
-			}
+		for (side = 0, u = e->first_use; (side < 2 || u != QAWS_BREP_INVALID_ID) && st == QAWS_STATUS_OK; side++) {
+			qaws_brep_face_id face;
+			if (side < 2)
+				face = side ? e->face_right : e->face_left;
+			else
+				face = shell->uses[u].face, u = shell->uses[u].next;
+			if (face == QAWS_BREP_INVALID_ID || met[face])
+				continue;
+			met[face] = 1;
+			if (out_faces && count >= capacity)
+				st = QAWS_STATUS_BUFFER_TOO_SMALL;
+			else if (out_faces)
+				out_faces[count] = face;
+			count++;
 		}
 	}
-
-	*out_count = count;
-	return QAWS_STATUS_OK;
+	qaws_internal_free(met);
+	if (st == QAWS_STATUS_OK)
+		*out_count = count;
+	return st;
 }
 
 /* ===================================================================
@@ -701,11 +1053,14 @@ qaws_status qaws_brep_validate(
 	for (i = 0; i < shell->edge_count; i++) {
 		brep_edge const* e = &shell->edges[i];
 
-		/* Check for boundary edges (not closed) */
-		if (e->face_left == QAWS_BREP_INVALID_ID ||
+		/* Check for boundary edges (not closed); with walls, an edge no face uses bounds nothing, one that two faces
+		   run the same way is between them all the same */
+		if (shell->walls ? e->use_count == 1 : e->face_left == QAWS_BREP_INVALID_ID ||
 			e->face_right == QAWS_BREP_INVALID_ID) {
 			flags |= QAWS_BREP_NOT_CLOSED;
 		}
+		if (e->use_count > 2 || (e->use_count == 2 && (e->face_left == QAWS_BREP_INVALID_ID || e->face_right == QAWS_BREP_INVALID_ID)))
+			flags |= QAWS_BREP_NOT_MANIFOLD;
 
 		/* Check non-manifold: both faces same (degenerate adjacency) */
 		if (e->face_left != QAWS_BREP_INVALID_ID &&
@@ -776,10 +1131,21 @@ qaws_status qaws_brep_validate(
 		}
 	}
 
-	/* Check degenerate faces: face with fewer than 3 edges */
+	/* Check degenerate faces: face with fewer than 3 edges. Loops given as such: each edge has to start where the one
+	   before it ends */
 	for (i = 0; i < shell->face_count; i++) {
-		if (shell->faces[i].edge_count < 3)
+		brep_face const* f = &shell->faces[i];
+		unsigned int l, j;
+		if (f->edge_count < 3)
 			flags |= QAWS_BREP_HAS_DEGENERATE;
+		for (l = 0; f->loop_starts && l < f->loop_count; l++)
+			for (j = f->loop_starts[l]; j < f->loop_starts[l + 1]; j++) {
+				unsigned int const n = j + 1 < f->loop_starts[l + 1] ? j + 1 : f->loop_starts[l];
+				brep_edge const* a = &shell->edges[f->edge_ids[j]];
+				brep_edge const* b = &shell->edges[f->edge_ids[n]];
+				if ((f->edge_orientations[j] == 1 ? a->v_end : a->v_start) != (f->edge_orientations[n] == 1 ? b->v_start : b->v_end))
+					flags |= QAWS_BREP_HAS_OPEN_LOOP;
+			}
 	}
 
 	*out_flags = flags;
@@ -860,8 +1226,37 @@ typedef struct brep_flow {
 	double const* o;
 	double u0, width;
 	int area;
+	int flat;                       /* the base an even map onto a plane: the same share everywhere, `share` a unit of (u, v) */
+	double share;
 	double turn;                    /* the (u, v) area to the curve's left, summed */
 } brep_flow;
+
+/* a bilinear base that is a parallelogram: n the same everywhere, and the height of its plane over o */
+static void brep_find_flat(brep_flow* f, double u1, double v0, double v1)
+{
+	double p[4][3], a[3], b[3], n[3], off = 0, size = 0;
+	unsigned int i;
+	f->flat = 0;
+	if (qaws_surface_get_kind(f->base) != QAWS_SURFACE_KIND_BILINEAR)
+		return;
+	for (i = 0; i < 4; i++) {
+		qaws_surface_eval_result r;
+		memset(&r, 0, sizeof(r));
+		qaws_surface_evaluate(&r, f->base, (qaws_scalar)(i & 1 ? u1 : f->u0), (qaws_scalar)(i & 2 ? v1 : v0), QAWS_SURFACE_EVAL_POSITION);
+		p[i][0] = (double)r.position.x, p[i][1] = (double)r.position.y, p[i][2] = (double)r.position.z;
+	}
+	for (i = 0; i < 3; i++) {
+		double const d = p[0][i] + p[3][i] - p[1][i] - p[2][i];
+		a[i] = p[1][i] - p[0][i], b[i] = p[2][i] - p[0][i];
+		off += d * d, size += a[i] * a[i] + b[i] * b[i];
+	}
+	if (off > (QAWS_SCALAR_IS_FLOAT ? 1e-13 : 1e-30) * size)
+		return;
+	n[0] = a[1] * b[2] - a[2] * b[1], n[1] = a[2] * b[0] - a[0] * b[2], n[2] = a[0] * b[1] - a[1] * b[0];
+	f->share = (f->area ? sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2])
+		: (p[0][0] - f->o[0]) * n[0] + (p[0][1] - f->o[1]) * n[1] + (p[0][2] - f->o[2]) * n[2]) / (f->width * (v1 - v0));
+	f->flat = 1;
+}
 
 /* the share of a loop's curve from a to a + w: that strip's integral by dv; NULL is the domain's side u = u0 + width by v */
 static double brep_flow_part(brep_flow* f, qaws_curve const* g, double a, double w)
@@ -880,7 +1275,8 @@ static double brep_flow_part(brep_flow* f, qaws_curve const* g, double a, double
 			r.position.x = (qaws_scalar)(f->u0 + f->width), r.position.y = (qaws_scalar)(a + w * (0.5 + 0.5 * node[k])), r.d1.y = 1;
 		d = 0.5 * w * weight[k] * (double)r.d1.y;
 		f->turn += d * ((double)r.position.x - f->u0);
-		sum += d * brep_strip(f->base, f->u0, (double)r.position.x, f->width, (double)r.position.y, f->o, f->area);
+		sum += d * (f->flat ? f->share * ((double)r.position.x - f->u0)
+			: brep_strip(f->base, f->u0, (double)r.position.x, f->width, (double)r.position.y, f->o, f->area));
 	}
 	return sum;
 }
@@ -914,9 +1310,13 @@ static double brep_face_integral(qaws_surface const* surface, double const* o, i
 	u0 = (double)ru.min_value, u1 = (double)ru.max_value, v0 = (double)rv.min_value, v1 = (double)rv.max_value;
 	/* what to be right to: a share of the surface's own area, times its size for a volume */
 	f.base = base, f.o = o, f.u0 = u0, f.width = u1 - u0, f.area = 1;
+	brep_find_flat(&f, u1, v0, v1);
 	tol = rel * brep_flow_part(&f, NULL, v0, v1 - v0);
 	tol *= area ? 1 : sqrt(tol / rel);
 	f.area = area;
+	brep_find_flat(&f, u1, v0, v1);
+	if (f.flat && !loops)
+		return f.share * f.width * (v1 - v0);
 	for (l = 0; l < loops; l++) {
 		unsigned int count = 0;
 		int out = 0;
@@ -955,15 +1355,25 @@ static double brep_face_integral(qaws_surface const* surface, double const* o, i
 	return total;
 }
 
-qaws_status qaws_brep_compute_volume(
-	qaws_scalar* out_volume,
-	qaws_brep_shell const* shell)
+double qaws_internal_brep_face_volume(qaws_brep_shell const* shell, qaws_brep_face_id face, double const* o)
+{
+	brep_face const* f = &shell->faces[face];
+	double const v = f->surface ? brep_face_integral(f->surface, o, 0) / 3 : 0;
+	return f->is_reversed ? -v : v;
+}
+
+/* which of the shell's regions a volume is of: one, or every solid one (QAWS_BREP_INVALID_ID) */
+static int brep_counts(qaws_brep_shell const* shell, qaws_brep_region_id region, qaws_brep_region_id side)
+{
+	if (side == QAWS_BREP_INVALID_ID)
+		return 0;
+	return region == QAWS_BREP_INVALID_ID ? shell->regions[side] == QAWS_BREP_REGION_SOLID : side == region;
+}
+
+static double brep_volume(qaws_brep_shell const* shell, qaws_brep_region_id region)
 {
 	double total = 0, o[3] = { 0, 0, 0 };
 	unsigned int i;
-
-	if (!shell || !out_volume)
-		return QAWS_STATUS_INVALID_ARGUMENT;
 
 	/* (about a vertex: far from the origin the shares would cancel) */
 	if (shell->vertex_count) {
@@ -973,11 +1383,36 @@ qaws_status qaws_brep_compute_volume(
 	}
 	for (i = 0; i < shell->face_count; i++)
 		if (shell->faces[i].surface) {
-			double const v = brep_face_integral(shell->faces[i].surface, o, 0) / 3;
-			total += shell->faces[i].is_reversed ? -v : v;
+			brep_face const* f = &shell->faces[i];
+			/* what is counted behind the face less what is in front of it; a face without regions has what it bounds behind it */
+			int const by = f->front == QAWS_BREP_INVALID_ID && f->back == QAWS_BREP_INVALID_ID ? region == QAWS_BREP_INVALID_ID
+				: brep_counts(shell, region, f->back) - brep_counts(shell, region, f->front);
+			if (by)
+				total += by * qaws_internal_brep_face_volume(shell, i, o);
 		}
+	return total;
+}
 
-	*out_volume = (qaws_scalar)fabs(total);
+qaws_status qaws_brep_compute_volume(
+	qaws_scalar* out_volume,
+	qaws_brep_shell const* shell)
+{
+	if (!shell || !out_volume)
+		return QAWS_STATUS_INVALID_ARGUMENT;
+	*out_volume = (qaws_scalar)fabs(brep_volume(shell, QAWS_BREP_INVALID_ID));
+	return QAWS_STATUS_OK;
+}
+
+qaws_status qaws_brep_compute_region_volume(
+	qaws_scalar* out_volume,
+	qaws_brep_shell const* shell,
+	qaws_brep_region_id id)
+{
+	if (!shell || !out_volume)
+		return QAWS_STATUS_INVALID_ARGUMENT;
+	if (id >= shell->region_count)
+		return QAWS_STATUS_OUT_OF_RANGE;
+	*out_volume = shell->regions[id] == QAWS_BREP_REGION_OUTSIDE ? (qaws_scalar)INFINITY : (qaws_scalar)brep_volume(shell, id);
 	return QAWS_STATUS_OK;
 }
 

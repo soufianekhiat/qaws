@@ -36,6 +36,26 @@ face (from `v_end` to `v_start`). `qaws_brep_get_face_halfedge` gives a face's f
 given in loop order), twin, origin and target, so a loop or the faces around a vertex can be walked without searching
 the edge lists.
 
+### Loops
+
+A face with holes has several loops. `qaws_brep_add_face_loops` takes them one after another, the outer one first, and
+`qaws_brep_get_face_loop` gives them back. Half-edges then go round their own loop.
+
+### Solids side by side
+
+A shell can also stand for several solids that share walls. After `qaws_brep_allow_walls` an edge may have any number of
+faces, and a wall between two solids is a single face:
+
+- `qaws_brep_get_edge_uses` lists every face on an edge, with the way each runs along it. The left and right face are only
+  the first on each side then.
+- A **region** is one of the parts the faces cut space into: solid, empty, or the outside. Each face has one in front of it
+  (where its normal points, turned over when `is_reversed`) and one behind it. The shell keeps what
+  `qaws_brep_add_region` and `qaws_brep_set_face_regions` tell it; it does not work regions out.
+- `qaws_brep_compute_volume` then counts the solid regions, walls between them left out, and
+  `qaws_brep_compute_region_volume` one region.
+
+A void inside a solid is a region too, its faces turning their front into it.
+
 ### Building a shell
 
 Build a shell bottom-up:
@@ -63,10 +83,11 @@ out of range returns `OUT_OF_RANGE`.
 
 `qaws_brep_validate` returns a set of `qaws_brep_validation_flags`:
 
-- `NOT_CLOSED`: some edge lacks a face on one side.
-- `NOT_MANIFOLD`: some edge has the same face on both sides.
+- `NOT_CLOSED`: some edge lacks a face on one side. With walls, some edge has a single face.
+- `NOT_MANIFOLD`: some edge has the same face on both sides, more than two faces, or two running the same way.
 - `NOT_ORIENTABLE`: two faces traverse a shared edge in the same direction.
 - `HAS_DEGENERATE`: an edge is shorter than `QAWS_EPSILON`, or a face has fewer than 3 edges.
+- `HAS_OPEN_LOOP`: in a loop given as one, an edge does not start where the one before it ends.
 
 The measures:
 
@@ -75,7 +96,7 @@ The measures:
   round the trim loops for a trimmed one.
 - `qaws_brep_compute_volume` applies the divergence theorem. Each face's integral is taken round its trim loops (its
   domain's border when it has none) by Green's theorem, with Gauss points on every span of every trim curve, so a
-  trimmed face counts for what is left of it. A reversed face counts with its normal flipped. The function returns the
+  trimmed face counts for what is left of it; over a flat parallelogram the inner integral is known and nothing is sampled. A reversed face counts with its normal flipped. The function returns the
   absolute value. It is meaningful only for closed shells.
 
 ## Trimmed surfaces

@@ -2,7 +2,7 @@
  * Test 47: B-rep (Boundary Representation) shell
  *
  * Tests B-rep topology creation, adjacency queries, validation,
- * volume and area computation.
+ * volume and area computation; loops, walls between solids, regions.
  */
 
 #include "test_common.h"
@@ -318,6 +318,302 @@ static void test_brep_adjacency(void)
 	qaws_brep_destroy(shell);
 }
 
+/* boxes of a lattice's cells as one shell: a flat face over every side between two cells of different kind (0: outside, -1: a void,
+   else the solid's number), normals out of the lower-numbered side as asked, edges shared */
+typedef struct brep_cells
+{
+	qaws_brep_shell* shell;
+	qaws_surface* faces[256];
+	unsigned int face_count;
+	unsigned int vertex[6][6][6], edge[6][6][6][3];
+	int cell[5][5][5];              /* a border of outside round 3 cells a side */
+} brep_cells;
+
+static unsigned int cells_vertex(brep_cells* c, int const* at)
+{
+	unsigned int* v = &c->vertex[at[0]][at[1]][at[2]];
+	if (*v == QAWS_BREP_INVALID_ID)
+	{
+		qaws_vec3 p;
+		p.x = (qaws_scalar)at[0], p.y = (qaws_scalar)at[1], p.z = (qaws_scalar)at[2];
+		qaws_brep_add_vertex(v, c->shell, p);
+	}
+	return *v;
+}
+
+/* the edge from `at` one step along axis k */
+static unsigned int cells_edge(brep_cells* c, int const* at, int k)
+{
+	unsigned int* e = &c->edge[at[0]][at[1]][at[2]][k];
+	if (*e == QAWS_BREP_INVALID_ID)
+	{
+		int to[3];
+		qaws_brep_edge_desc d;
+		memcpy(to, at, sizeof to);
+		to[k]++;
+		d.v_start = cells_vertex(c, at), d.v_end = cells_vertex(c, to), d.curve_3d = NULL;
+		qaws_brep_add_edge(e, c->shell, &d);
+	}
+	return *e;
+}
+
+/* region[1 + kind]: the regions' ids */
+static void cells_build(brep_cells* c, qaws_brep_region_id const* region)
+{
+	int i[3], k, bad = 0;
+	for (k = 0; k < 3; k++)
+		for (i[0] = 1; i[0] < 5; i[0]++)
+			for (i[1] = 1; i[1] < 5; i[1]++)
+				for (i[2] = 1; i[2] < 5; i[2]++)
+				{
+					int lo[3], a = (k + 1) % 3, b = (k + 2) % 3, below, above, j;
+					qaws_surface_bilinear_desc sd;
+					qaws_brep_face_desc fd;
+					qaws_brep_edge_id e[4], f;
+					int o[4] = { 1, 1, -1, -1 };
+					qaws_vec3 q[4];
+					memcpy(lo, i, sizeof lo);
+					lo[k]--;
+					below = c->cell[lo[0]][lo[1]][lo[2]], above = c->cell[i[0]][i[1]][i[2]];
+					if (below == above)
+						continue;
+					/* the square with corner i across axis k, its normal along +k: turned over when what is solid is above */
+					for (j = 0; j < 4; j++)
+					{
+						int at[3];
+						memcpy(at, i, sizeof at);
+						at[a] += j == 1 || j == 2, at[b] += j >= 2;
+						cells_vertex(c, at);
+						q[j].x = (qaws_scalar)at[0], q[j].y = (qaws_scalar)at[1], q[j].z = (qaws_scalar)at[2];
+					}
+					memset(&sd, 0, sizeof sd);
+					sd.p00 = q[0], sd.p10 = q[1], sd.p11 = q[2], sd.p01 = q[3];
+					bad |= qaws_surface_create_bilinear(&c->faces[c->face_count], &sd) != QAWS_STATUS_OK;
+					fd.surface = c->faces[c->face_count++], fd.is_reversed = below <= 0;
+					{
+						int at[3];
+						memcpy(at, i, sizeof at);
+						e[0] = cells_edge(c, at, a), e[3] = cells_edge(c, at, b);
+						at[a]++, e[1] = cells_edge(c, at, b);
+						at[a]--, at[b]++, e[2] = cells_edge(c, at, a);
+					}
+					if (fd.is_reversed)
+					{
+						/* listed as seen from its front */
+						unsigned int t = e[1];
+						e[1] = e[3], e[3] = t;
+						o[0] = 1, o[1] = 1, o[2] = -1, o[3] = -1;
+						t = e[0], e[0] = e[1], e[1] = e[2], e[2] = e[3], e[3] = t;
+						o[0] = 1, o[1] = 1, o[2] = -1, o[3] = -1;
+					}
+					bad |= qaws_brep_add_face(&f, c->shell, e, o, 4, &fd) != QAWS_STATUS_OK;
+					bad |= qaws_brep_set_face_regions(c->shell, f, region[1 + (fd.is_reversed ? below : above)], region[1 + (fd.is_reversed ? above : below)]) != QAWS_STATUS_OK;
+				}
+	TEST_ASSERT(!bad, "cells: every face added, its regions set");
+}
+
+static void cells_start(brep_cells* c)
+{
+	memset(c, 0, sizeof *c);
+	memset(c->vertex, 0xFF, sizeof c->vertex);
+	memset(c->edge, 0xFF, sizeof c->edge);
+	TEST_ASSERT_STATUS(qaws_brep_create(&c->shell));
+	TEST_ASSERT_STATUS(qaws_brep_allow_walls(c->shell));
+}
+
+static void cells_end(brep_cells* c)
+{
+	unsigned int i;
+	qaws_brep_destroy(c->shell);
+	for (i = 0; i < c->face_count; i++)
+		qaws_surface_destroy(c->faces[i]);
+}
+
+static void test_brep_walls(void)
+{
+	/* two cubes side by side: one wall between them, its four edges with three faces each; the volumes one by one and together;
+	   the same from a copy once the first is gone */
+	static brep_cells c;
+	qaws_brep_region_id region[4] = { QAWS_BREP_INVALID_ID, 0, 0, 0 };
+	qaws_brep_region_kind kind = QAWS_BREP_REGION_EMPTY;
+	qaws_brep_shell* copy = NULL;
+	qaws_brep_edge_use uses[4];
+	qaws_scalar v = 0, a = 0;
+	unsigned int flags = 0, i, n, walls = 0, threes = 0, order[3] = { 2, 0, 1 }, again[3] = { 0, 0, 1 }, wall_edge = 0;
+	printf("  test_brep_walls...\n");
+	cells_start(&c);
+	TEST_ASSERT(qaws_brep_has_walls(c.shell), "walls allowed");
+	qaws_brep_add_region(&region[1], c.shell, QAWS_BREP_REGION_OUTSIDE);
+	qaws_brep_add_region(&region[2], c.shell, QAWS_BREP_REGION_SOLID);
+	qaws_brep_add_region(&region[3], c.shell, QAWS_BREP_REGION_SOLID);
+	c.cell[1][1][1] = 1, c.cell[2][1][1] = 2;
+	cells_build(&c, region);
+	TEST_ASSERT(qaws_brep_get_vertex_count(c.shell) == 12 && qaws_brep_get_edge_count(c.shell) == 20 && qaws_brep_get_face_count(c.shell) == 11,
+		"two cubes: 12 vertices, 20 edges, 11 faces");
+	for (i = 0; i < 11; i++)
+	{
+		qaws_brep_region_id f = 0, b = 0;
+		qaws_brep_get_face_regions(&f, &b, c.shell, i);
+		walls += f != region[1] && b != region[1];
+	}
+	for (i = 0; i < 20; i++)
+	{
+		n = 0;
+		qaws_brep_get_edge_uses(NULL, &n, c.shell, 0, i);
+		if (n == 3)
+			threes++, wall_edge = i;
+	}
+	TEST_ASSERT(walls == 1 && threes == 4, "one wall, its four edges with three faces");
+	TEST_ASSERT_STATUS(qaws_brep_validate(&flags, c.shell));
+	TEST_ASSERT(flags == QAWS_BREP_NOT_MANIFOLD, "closed, not manifold");
+	TEST_ASSERT_STATUS(qaws_brep_copy(&copy, c.shell));
+	qaws_brep_destroy(c.shell);
+	c.shell = copy;
+	TEST_ASSERT(qaws_brep_get_region_count(copy) == 3 && qaws_brep_get_region_kind(&kind, copy, region[3]) == QAWS_STATUS_OK
+			&& kind == QAWS_BREP_REGION_SOLID, "the copy has the regions");
+	qaws_brep_compute_volume(&v, copy);
+	TEST_ASSERT(fabs((double)v - 2) < 1e-6, "both cubes: 2");
+	for (i = 2; i < 4; i++)
+	{
+		qaws_brep_compute_region_volume(&v, copy, region[i]);
+		TEST_ASSERT(fabs((double)v - 1) < 1e-6, "one cube: 1");
+	}
+	qaws_brep_compute_region_volume(&v, copy, region[1]);
+	TEST_ASSERT(isinf((double)v), "the outside: without end");
+	qaws_brep_compute_surface_area(&a, copy);
+	TEST_ASSERT(fabs((double)a - 11) < 1e-5, "11 squares");
+	/* the uses in another order */
+	TEST_ASSERT_STATUS(qaws_brep_get_edge_uses(uses, &n, copy, 4, wall_edge));
+	TEST_ASSERT_STATUS(qaws_brep_order_edge_uses(copy, wall_edge, order, 3));
+	{
+		qaws_brep_edge_use now[4];
+		qaws_brep_get_edge_uses(now, &n, copy, 4, wall_edge);
+		TEST_ASSERT(n == 3 && now[0].face == uses[2].face && now[1].face == uses[0].face && now[2].face == uses[1].face
+				&& now[0].orientation == uses[2].orientation && now[0].index == uses[2].index, "the uses as ordered");
+	}
+	TEST_ASSERT(qaws_brep_order_edge_uses(copy, wall_edge, again, 3) == QAWS_STATUS_INVALID_ARGUMENT
+			&& qaws_brep_order_edge_uses(copy, wall_edge, order, 2) == QAWS_STATUS_INVALID_ARGUMENT
+			&& qaws_brep_get_edge_uses(uses, &n, copy, 2, wall_edge) == QAWS_STATUS_BUFFER_TOO_SMALL
+			&& qaws_brep_get_edge_uses(uses, &n, copy, 4, 99) == QAWS_STATUS_OUT_OF_RANGE, "an order with one twice, too short, a buffer too small, no such edge");
+	/* every face at a vertex once: 4 at the wall's corners, 3 elsewhere */
+	for (i = 0, n = 0; i < 12; i++)
+	{
+		qaws_brep_face_id f[16];
+		unsigned int m = 0, counted = 0;
+		qaws_brep_get_vertex_faces(f, &m, copy, 16, i);
+		qaws_brep_get_vertex_faces(NULL, &counted, copy, 0, i);
+		n += m;
+		TEST_ASSERT(m == counted, "as many counted as listed");
+	}
+	TEST_ASSERT(n == 11 * 4, "each face at its four vertices");
+	cells_end(&c);
+}
+
+static void test_brep_void(void)
+{
+	/* 27 cells less the middle one: the void's faces turn their front into it */
+	static brep_cells c;
+	qaws_brep_region_id region[4] = { 0, 0, 0, 0 };
+	qaws_scalar v = 0;
+	unsigned int flags = 0;
+	int i, j, k, chi = 0;
+	printf("  test_brep_void...\n");
+	cells_start(&c);
+	qaws_brep_add_region(&region[1], c.shell, QAWS_BREP_REGION_OUTSIDE);
+	qaws_brep_add_region(&region[2], c.shell, QAWS_BREP_REGION_SOLID);
+	qaws_brep_add_region(&region[0], c.shell, QAWS_BREP_REGION_EMPTY);
+	for (i = 1; i < 4; i++)
+		for (j = 1; j < 4; j++)
+			for (k = 1; k < 4; k++)
+				c.cell[i][j][k] = i == 2 && j == 2 && k == 2 ? -1 : 1;
+	cells_build(&c, region);
+	TEST_ASSERT_STATUS(qaws_brep_validate(&flags, c.shell));
+	qaws_brep_euler_characteristic(&chi, c.shell);
+	TEST_ASSERT(flags == QAWS_BREP_VALID && chi == 4 && qaws_brep_get_face_count(c.shell) == 60, "two closed surfaces of 60 faces");
+	qaws_brep_compute_volume(&v, c.shell);
+	TEST_ASSERT(fabs((double)v - 26) < 1e-4, "the solid: 26");
+	qaws_brep_compute_region_volume(&v, c.shell, region[0]);
+	TEST_ASSERT(fabs((double)v - 1) < 1e-5, "the void: 1");
+	TEST_ASSERT(qaws_brep_set_face_regions(c.shell, 0, 7, 0) == QAWS_STATUS_INVALID_ARGUMENT
+			&& qaws_brep_set_face_regions(c.shell, 99, 0, 0) == QAWS_STATUS_OUT_OF_RANGE
+			&& qaws_brep_compute_region_volume(&v, c.shell, 3) == QAWS_STATUS_OUT_OF_RANGE, "no such region, no such face");
+	cells_end(&c);
+}
+
+static void test_brep_loops(void)
+{
+	/* a square with a square hole: two loops, the half-edges going round each */
+	qaws_brep_shell* shell = NULL;
+	qaws_brep_edge_id e[8], got[8], id;
+	qaws_brep_face_id face = 0;
+	qaws_brep_face_desc fd = { NULL, 0 };
+	int const o[8] = { 1, 1, 1, 1, -1, -1, -1, -1 };
+	int go[8];
+	unsigned int const sizes[2] = { 4, 4 }, none[2] = { 8, 0 };
+	unsigned int i, n = 0, flags = 0, steps = 0;
+	qaws_brep_halfedge_id h;
+	printf("  test_brep_loops...\n");
+	TEST_ASSERT_STATUS(qaws_brep_create(&shell));
+	for (i = 0; i < 8; i++)
+	{
+		qaws_vec3 p;
+		qaws_scalar const s = (qaws_scalar)(i < 4 ? 2 : 1);
+		qaws_brep_vertex_id v;
+		p.x = i % 4 == 1 || i % 4 == 2 ? s : -s, p.y = i % 4 > 1 ? s : -s, p.z = 0;
+		qaws_brep_add_vertex(&v, shell, p);
+	}
+	for (i = 0; i < 8; i++)
+	{
+		qaws_brep_edge_desc d;
+		d.v_start = i, d.v_end = i % 4 == 3 ? i - 3 : i + 1, d.curve_3d = NULL;
+		qaws_brep_add_edge(&e[i < 4 ? i : 11 - i], shell, &d);     /* (the hole's listed clockwise) */
+	}
+	TEST_ASSERT(qaws_brep_add_face_loops(&face, shell, e, o, none, 2, &fd) == QAWS_STATUS_INVALID_ARGUMENT, "a loop without edges refused");
+	TEST_ASSERT_STATUS(qaws_brep_add_face_loops(&face, shell, e, o, sizes, 2, &fd));
+	TEST_ASSERT(qaws_brep_get_face_loop_count(shell, face) == 2, "two loops");
+	TEST_ASSERT_STATUS(qaws_brep_get_face_loop(got, go, &n, shell, 8, face, 1));
+	TEST_ASSERT(n == 4 && got[0] == e[4] && got[3] == e[7] && go[0] == -1, "the hole's edges");
+	TEST_ASSERT(qaws_brep_get_face_loop(got, go, &n, shell, 8, face, 2) == QAWS_STATUS_OUT_OF_RANGE
+			&& qaws_brep_get_face_loop(got, go, &n, shell, 3, face, 0) == QAWS_STATUS_BUFFER_TOO_SMALL, "no third loop, a buffer too small");
+	h = 2 * e[4] + 1;
+	do
+	{
+		qaws_brep_halfedge_info info;
+		qaws_brep_get_halfedge(&info, shell, h);
+		TEST_ASSERT(info.edge >= 4, "round the hole only");
+		h = info.next, steps++;
+	} while (h != 2 * e[4] + 1 && steps < 20);
+	TEST_ASSERT(steps == 4, "the hole's loop closes after four");
+	TEST_ASSERT_STATUS(qaws_brep_validate(&flags, shell));
+	TEST_ASSERT(flags == QAWS_BREP_NOT_CLOSED, "a sheet, its loops closed");
+	qaws_brep_destroy(shell);
+	/* its edges out of order: said so; a third face on an edge: refused without walls */
+	TEST_ASSERT_STATUS(qaws_brep_create(&shell));
+	for (i = 0; i < 4; i++)
+	{
+		qaws_vec3 p;
+		qaws_brep_vertex_id v;
+		p.x = (qaws_scalar)(i % 2), p.y = (qaws_scalar)(i / 2), p.z = 0;
+		qaws_brep_add_vertex(&v, shell, p);
+	}
+	for (i = 0; i < 4; i++)
+	{
+		static unsigned int const ends[4][2] = { { 0, 1 }, { 1, 3 }, { 3, 2 }, { 2, 0 } };
+		qaws_brep_edge_desc d;
+		d.v_start = ends[i][0], d.v_end = ends[i][1], d.curve_3d = NULL;
+		qaws_brep_add_edge(&e[i], shell, &d);
+	}
+	id = e[1], e[1] = e[2], e[2] = id;
+	TEST_ASSERT_STATUS(qaws_brep_add_face_loops(&face, shell, e, o, sizes, 1, &fd));
+	qaws_brep_validate(&flags, shell);
+	TEST_ASSERT(flags == (QAWS_BREP_NOT_CLOSED | QAWS_BREP_HAS_OPEN_LOOP), "edges out of order");
+	TEST_ASSERT(qaws_brep_add_face(&face, shell, e, o, 4, &fd) == QAWS_STATUS_INVALID_ARGUMENT && qaws_brep_get_face_count(shell) == 1,
+		"a second face the same way refused");
+	TEST_ASSERT(qaws_brep_allow_walls(shell) == QAWS_STATUS_OK && qaws_brep_add_face(&face, shell, e, o, 4, &fd) == QAWS_STATUS_OK
+			&& qaws_brep_get_face_loop_count(shell, face) == 1, "taken with walls");
+	qaws_brep_destroy(shell);
+}
+
 int test_47_brep_main(void)
 {
 	g_pass = 0;
@@ -326,6 +622,9 @@ int test_47_brep_main(void)
 	printf("Test 47: B-rep shell\n");
 	test_brep_box();
 	test_brep_adjacency();
+	test_brep_walls();
+	test_brep_void();
+	test_brep_loops();
 
 	printf("  Results: %d passed, %d failed\n", g_pass, g_fail);
 	return g_fail;
