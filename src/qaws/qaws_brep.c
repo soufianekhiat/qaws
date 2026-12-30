@@ -1195,6 +1195,29 @@ unsigned int qaws_internal_curve_spans(double* out, qaws_curve const* curve)
 	return n;
 }
 
+/* brep_strip of a plane, cylinder, cone, sphere or torus, in closed form: S = O + r(v) e(u) + z(v) Z has
+   S_u x S_v = r z' e(u) - r r' Z */
+static double brep_strip_primitive(qaws_surface const* s, double u0, double u, double v, double const* o, int area)
+{
+	qaws_surface_primitive_impl const* m = (qaws_surface_primitive_impl const*)s->impl;
+	double const w[3] = { (double)m->origin.x - o[0], (double)m->origin.y - o[1], (double)m->origin.z - o[2] };
+	double const wx = w[0] * (double)m->x.x + w[1] * (double)m->x.y + w[2] * (double)m->x.z;
+	double const wy = w[0] * (double)m->y.x + w[1] * (double)m->y.y + w[2] * (double)m->y.z;
+	double const wz = w[0] * (double)m->z.x + w[1] * (double)m->z.y + w[2] * (double)m->z.z;
+	double const h = u - u0, a = (double)m->radius, b = (double)m->second;
+	double r = a, z = v, dr = 0, dz = 1;
+	switch (qaws_surface_get_kind(s)) {
+	case QAWS_SURFACE_KIND_PLANE: return area ? h : h * wz;
+	case QAWS_SURFACE_KIND_CONE: r = a + b * v, dr = b; break;
+	case QAWS_SURFACE_KIND_SPHERE: r = a * cos(v), z = a * sin(v), dr = -z, dz = r; break;
+	case QAWS_SURFACE_KIND_TORUS: r = a + b * cos(v), z = b * sin(v), dr = -z, dz = b * cos(v); break;
+	default: break;
+	}
+	if (area)
+		return h * r * sqrt(dr * dr + dz * dz);
+	return r * dz * (r * h + wx * (sin(u) - sin(u0)) - wy * (cos(u) - cos(u0))) - r * dr * (z + wz) * h;
+}
+
 /* the integral along u from the domain's start to u of the face's share of 3 volumes (x . n, x from o) or of its area
    (|n|), n = S_u x S_v, at v */
 static double brep_strip(qaws_surface const* s, double u0, double u, double width, double v, double const* o, int area)
@@ -1205,6 +1228,8 @@ static double brep_strip(qaws_surface const* s, double u0, double u, double widt
 	double const h = (u - u0) / n;
 	double sum = 0;
 	unsigned int i, k;
+	if (qaws_internal_surface_is_primitive(s))
+		return brep_strip_primitive(s, u0, u, v, o, area);
 	for (i = 0; i < n; i++)
 		for (k = 0; k < 5; k++) {
 			qaws_surface_eval_result r;
@@ -1237,6 +1262,11 @@ static void brep_find_flat(brep_flow* f, double u1, double v0, double v1)
 	double p[4][3], a[3], b[3], n[3], off = 0, size = 0;
 	unsigned int i;
 	f->flat = 0;
+	if (qaws_surface_get_kind(f->base) == QAWS_SURFACE_KIND_PLANE) {
+		f->share = brep_strip_primitive(f->base, 0, 1, v0, f->o, f->area);
+		f->flat = 1;
+		return;
+	}
 	if (qaws_surface_get_kind(f->base) != QAWS_SURFACE_KIND_BILINEAR)
 		return;
 	for (i = 0; i < 4; i++) {
@@ -1292,6 +1322,25 @@ static double brep_flow_fine(brep_flow* f, qaws_curve const* g, double a, double
 	return brep_flow_fine(f, g, a, 0.5 * w, x, tol, depth - 1) + brep_flow_fine(f, g, a + 0.5 * w, 0.5 * w, y, tol, depth - 1);
 }
 
+/* the share of a loop's whole curve, right to tol */
+static double brep_flow_curve(brep_flow* f, qaws_curve const* g, double tol)
+{
+	unsigned int const spans = qaws_internal_curve_spans(NULL, g), per = spans < 8 ? (8 + spans - 1) / spans : 1;
+	double* at = (double*)qaws_internal_malloc(qaws_internal_mul2(sizeof(double), (size_t)spans + 1));
+	double sum = 0;
+	unsigned int s, i;
+	if (!at)
+		return NAN;
+	qaws_internal_curve_spans(at, g);
+	for (s = 0; s < spans; s++)
+		for (i = 0; i < per; i++) {
+			double const w = (at[s + 1] - at[s]) / per, a = at[s] + w * i, part = brep_flow_part(f, g, a, w);
+			sum += tol < HUGE_VAL ? brep_flow_fine(f, g, a, w, part, tol / (spans * per), 6) : part;
+		}
+	qaws_internal_free(at);
+	return sum;
+}
+
 /* that integral over the face's trimmed domain: round its loops, by Green's theorem */
 static double brep_face_integral(qaws_surface const* surface, double const* o, int area)
 {
@@ -1301,7 +1350,7 @@ static double brep_face_integral(qaws_surface const* surface, double const* o, i
 	qaws_range ru, rv;
 	brep_flow f;
 	double u0, u1, v0, v1, tol, total = 0;
-	unsigned int l, c, s, i;
+	unsigned int l, c, i;
 	int outer = 0;
 	if (!base)
 		base = surface;
@@ -1320,33 +1369,29 @@ static double brep_face_integral(qaws_surface const* surface, double const* o, i
 	for (l = 0; l < loops; l++) {
 		unsigned int count = 0;
 		int out = 0;
-		double sum = 0, turn = 0;
+		int const flat = f.flat;
+		double sum = 0, turn, fine;
 		qaws_curve const* const* curves = qaws_internal_trim_loop(&count, &out, surface, l);
 		outer |= out;
-		for (c = 0; c < count; c++) {
-			qaws_curve const* g = curves[c];
-			unsigned int const spans = qaws_internal_curve_spans(NULL, g), per = spans < 8 ? (8 + spans - 1) / spans : 1;
-			double* at = (double*)qaws_internal_malloc(qaws_internal_mul2(sizeof(double), (size_t)spans * (per + 1) + 1));
-			double* part = at ? at + spans + 1 : NULL;
-			if (!at)
-				return NAN;
-			qaws_internal_curve_spans(at, g);
-			f.turn = 0;
-			for (s = 0; s < spans; s++)
-				for (i = 0; i < per; i++) {
-					double const w = (at[s + 1] - at[s]) / per;
-					part[s * per + i] = brep_flow_part(&f, g, at[s] + w * i, w);
-				}
-			turn += f.turn;
-			for (s = 0; s < spans; s++)
-				for (i = 0; i < per; i++) {
-					double const w = (at[s + 1] - at[s]) / per;
-					sum += brep_flow_fine(&f, g, at[s] + w * i, w, part[s * per + i], tol / (spans * per), 6);
-				}
-			qaws_internal_free(at);
+		/* from the loop's own first u: closed, it sums to the same from any, and of a small face of a wide surface these are
+		   small numbers */
+		if (count) {
+			qaws_eval_result_2d r;
+			memset(&r, 0, sizeof(r));
+			qaws_curve_evaluate_2d(&r, curves[0], qaws_curve_get_parameter_range(curves[0]).min_value, QAWS_EVAL_FLAG_POSITION);
+			f.u0 = (double)r.position.x;
 		}
+		/* its (u, v) area, and by that how near its share has to be */
+		f.turn = 0, f.flat = 1;
+		for (c = 0; c < count; c++)
+			brep_flow_curve(&f, curves[c], HUGE_VAL);
+		turn = f.turn, f.flat = flat;
+		fine = tol * fmin(fmax(fabs(turn) / (f.width * (v1 - v0)), 1e-6), 1);
+		for (c = 0; c < count; c++)
+			sum += brep_flow_curve(&f, curves[c], fine);
 		total += (turn > 0) == (out != 0) ? sum : -sum;
 	}
+	f.u0 = u0;
 	if (!outer) {
 		double const w = (v1 - v0) / 8;
 		for (i = 0; i < 8; i++)

@@ -14,6 +14,7 @@
  *   - derivatives by the origin, the radii and the slope: against differences, and the adjoint's identity;
  *   - proved geodesics: a line on a plane, a helix round a cylinder's seam, a great circle, over a sphere's pole too;
  *   - ellipses: points, proved ranges, NURBS form, parts, what one is made of;
+ *   - the area and the volume under a patch with a hole: plain sums over its (u, v);
  *   - refusals.
  */
 #include "test_diff.h"
@@ -25,6 +26,9 @@
 #include "qaws_convert.h"
 #include "qaws_operations.h"
 #include "qaws_arc.h"
+#include "qaws_brep.h"
+#include "qaws_surface_trim.h"
+#include "internal/qaws_internal_brep.h"
 
 #define PI 3.14159265358979323846
 #define SHAPES 9
@@ -534,6 +538,76 @@ static void test_ellipse(void)
 	qaws_curve_destroy(c);
 }
 
+/* over the box a .. b of (u, v): the area, and the integral of (S - o) . (S_u x S_v) / 3 */
+static void box_sums(qaws_surface const* s, double const* a, double const* b, double const* o, double sign, double* sums)
+{
+	unsigned int const n = 400;
+	unsigned int i, j;
+	double const h = (b[0] - a[0]) / n, k = (b[1] - a[1]) / n;
+	/* (Simpson's weights) */
+	for (i = 0; i <= n; i++)
+		for (j = 0; j <= n; j++)
+		{
+			qaws_surface_eval_result const r = at(s, a[0] + h * i, a[1] + k * j);
+			double const w = sign * h * k / 9 * (i % n ? i % 2 ? 4 : 2 : 1) * (j % n ? j % 2 ? 4 : 2 : 1);
+			double const c[3] = { (double)r.du.y * r.dv.z - (double)r.du.z * r.dv.y, (double)r.du.z * r.dv.x - (double)r.du.x * r.dv.z,
+				(double)r.du.x * r.dv.y - (double)r.du.y * r.dv.x };
+			sums[0] += w * sqrt(c[0] * c[0] + c[1] * c[1] + c[2] * c[2]);
+			sums[1] += w / 3 * (((double)r.position.x - o[0]) * c[0] + ((double)r.position.y - o[1]) * c[1] + ((double)r.position.z - o[2]) * c[2]);
+		}
+}
+
+static void test_measures(void)
+{
+	double const o[3] = { 0.7, -1.3, 2.1 };
+	unsigned int i, l, k;
+	for (i = 0; i < 2 * SHAPES; i++)
+	{
+		qaws_surface_primitive_desc const d = shape(i % SHAPES);
+		qaws_surface *s = NULL, *t = NULL;
+		qaws_curve* c[2] = { NULL, NULL };
+		qaws_curve const* pc[2];
+		qaws_trim_loop loop[2];
+		qaws_surface_trim_desc td;
+		qaws_brep_face_desc fd;
+		qaws_brep_shell* b = NULL;
+		qaws_range ru, rv;
+		qaws_scalar area = 0;
+		double sums[2] = { 0, 0 }, vol;
+		/* (a small patch the second time) */
+		double const f = i < SHAPES ? 1 : 0.01;
+		char msg[160];
+		TEST_ASSERT_STATUS(make(&s, g_kind[i % SHAPES], &d));
+		if (!s)
+			continue;
+		ru = qaws_surface_get_u_range(s), rv = qaws_surface_get_v_range(s);
+		for (l = 0; l < 2; l++)
+		{
+			double const e = l ? 0.12 : 0.25;
+			double const lo[2] = { lerp(ru, 0.55 - e * f), lerp(rv, 0.45 - e * f) }, hi[2] = { lerp(ru, 0.55 + e * f), lerp(rv, 0.45 + e * f) };
+			qaws_scalar p[10];
+			for (k = 0; k < 5; k++)
+				p[2 * k] = (qaws_scalar)(k == 1 || k == 2 ? hi[0] : lo[0]), p[2 * k + 1] = (qaws_scalar)(k == 2 || k == 3 ? hi[1] : lo[1]);
+			TEST_ASSERT_STATUS(qaws_curve_create_polyline_2d(&c[l], p, 5, 0));
+			pc[l] = c[l], loop[l].curves = &pc[l], loop[l].curve_count = 1, loop[l].is_outer = !l;
+			box_sums(s, lo, hi, o, l ? -1 : 1, sums);
+		}
+		td.base = s, td.loops = loop, td.loop_count = 2;
+		TEST_ASSERT_STATUS(qaws_surface_create_trimmed(&t, &td));
+		memset(&fd, 0, sizeof fd);
+		fd.surface = t;
+		TEST_ASSERT_STATUS(qaws_brep_create(&b));
+		TEST_ASSERT_STATUS(qaws_brep_add_face(&k, b, NULL, NULL, 0, &fd));
+		TEST_ASSERT_STATUS(qaws_brep_compute_surface_area(&area, b));
+		vol = qaws_internal_brep_face_volume(b, k, o);
+		sprintf(msg, "shape %u%s: area %.12g of %.12g, volume %.12g of %.12g", i % SHAPES, i < SHAPES ? "" : ", small", (double)area, sums[0], vol, sums[1]);
+		TEST_ASSERT(fabs((double)area - sums[0]) <= (QAWS_SCALAR_IS_FLOAT ? 2e-4 : 1e-9) * sums[0]
+			&& fabs(vol - sums[1]) <= (QAWS_SCALAR_IS_FLOAT ? 6e-4 : 1e-8) * sums[0], msg);
+		qaws_brep_destroy(b);
+		qaws_surface_destroy(t), qaws_curve_destroy(c[0]), qaws_curve_destroy(c[1]), qaws_surface_destroy(s);
+	}
+}
+
 static void test_refusals(void)
 {
 	qaws_surface_primitive_desc d;
@@ -597,6 +671,7 @@ int test_189_surface_primitives_main(void)
 	test_derivatives();
 	test_geodesics();
 	test_ellipse();
+	test_measures();
 	test_refusals();
 	printf("189_surface_primitives: %d passed, %d failed\n", g_pass, g_fail);
 	return g_fail > 0 ? 1 : 0;
