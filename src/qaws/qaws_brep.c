@@ -1254,7 +1254,44 @@ typedef struct brep_flow {
 	int flat;                       /* the base an even map onto a plane: the same share everywhere, `share` a unit of (u, v) */
 	double share;
 	double turn;                    /* the (u, v) area to the curve's left, summed */
+	double* knots;                  /* the base's in u, rising: between them it is smooth; NULL: all of it */
+	unsigned int knot_count;
 } brep_flow;
+
+/* the base's different knots in u, inside its range */
+static void brep_find_knots(brep_flow* f)
+{
+	qaws_surface_nurbs_form n;
+	qaws_scalar* k;
+	unsigned int i;
+	f->knots = NULL, f->knot_count = 0;
+	memset(&n, 0, sizeof(n));
+	if (qaws_internal_surface_is_primitive(f->base) || qaws_surface_get_nurbs_form(&n, f->base) != QAWS_STATUS_OK || n.u_knot_count < 2)
+		return;
+	k = (qaws_scalar*)qaws_internal_malloc(qaws_internal_mul2(sizeof(qaws_scalar), n.u_knot_count));
+	f->knots = (double*)qaws_internal_malloc(qaws_internal_mul2(sizeof(double), n.u_knot_count));
+	n.u_knots = k;
+	if (k && f->knots && qaws_surface_get_nurbs_form(&n, f->base) == QAWS_STATUS_OK)
+		for (i = 0; i < n.u_knot_count; i++)
+			if ((double)k[i] > f->u0 && (double)k[i] < f->u0 + f->width && (!f->knot_count || (double)k[i] > f->knots[f->knot_count - 1]))
+				f->knots[f->knot_count++] = (double)k[i];
+	qaws_internal_free(k);
+}
+
+/* brep_strip between u0 and u in the parts the knots make of it */
+static double brep_strips(brep_flow const* f, double u0, double u, double v)
+{
+	double const lo = fmin(u0, u), hi = fmax(u0, u);
+	double at = lo, sum = 0;
+	unsigned int i;
+	for (i = 0; i < f->knot_count; i++)
+		if (f->knots[i] > at && f->knots[i] < hi) {
+			sum += brep_strip(f->base, at, f->knots[i], f->width, v, f->o, f->area);
+			at = f->knots[i];
+		}
+	sum += brep_strip(f->base, at, hi, f->width, v, f->o, f->area);
+	return u < u0 ? -sum : sum;
+}
 
 /* a bilinear base that is a parallelogram: n the same everywhere, and the height of its plane over o */
 static void brep_find_flat(brep_flow* f, double u1, double v0, double v1)
@@ -1306,7 +1343,7 @@ static double brep_flow_part(brep_flow* f, qaws_curve const* g, double a, double
 		d = 0.5 * w * weight[k] * (double)r.d1.y;
 		f->turn += d * ((double)r.position.x - f->u0);
 		sum += d * (f->flat ? f->share * ((double)r.position.x - f->u0)
-			: brep_strip(f->base, f->u0, (double)r.position.x, f->width, (double)r.position.y, f->o, f->area));
+			: brep_strips(f, f->u0, (double)r.position.x, (double)r.position.y));
 	}
 	return sum;
 }
@@ -1335,7 +1372,7 @@ static double brep_flow_curve(brep_flow* f, qaws_curve const* g, double tol)
 	for (s = 0; s < spans; s++)
 		for (i = 0; i < per; i++) {
 			double const w = (at[s + 1] - at[s]) / per, a = at[s] + w * i, part = brep_flow_part(f, g, a, w);
-			sum += tol < HUGE_VAL ? brep_flow_fine(f, g, a, w, part, tol / (spans * per), 6) : part;
+			sum += tol < HUGE_VAL ? brep_flow_fine(f, g, a, w, part, tol / (spans * per), 14) : part;
 		}
 	qaws_internal_free(at);
 	return sum;
@@ -1359,13 +1396,16 @@ static double brep_face_integral(qaws_surface const* surface, double const* o, i
 	u0 = (double)ru.min_value, u1 = (double)ru.max_value, v0 = (double)rv.min_value, v1 = (double)rv.max_value;
 	/* what to be right to: a share of the surface's own area, times its size for a volume */
 	f.base = base, f.o = o, f.u0 = u0, f.width = u1 - u0, f.area = 1;
+	brep_find_knots(&f);
 	brep_find_flat(&f, u1, v0, v1);
 	tol = rel * brep_flow_part(&f, NULL, v0, v1 - v0);
 	tol *= area ? 1 : sqrt(tol / rel);
 	f.area = area;
 	brep_find_flat(&f, u1, v0, v1);
-	if (f.flat && !loops)
+	if (f.flat && !loops) {
+		qaws_internal_free(f.knots);
 		return f.share * f.width * (v1 - v0);
+	}
 	for (l = 0; l < loops; l++) {
 		unsigned int count = 0;
 		int out = 0;
@@ -1395,8 +1435,9 @@ static double brep_face_integral(qaws_surface const* surface, double const* o, i
 	if (!outer) {
 		double const w = (v1 - v0) / 8;
 		for (i = 0; i < 8; i++)
-			total += brep_flow_fine(&f, NULL, v0 + w * i, w, brep_flow_part(&f, NULL, v0 + w * i, w), tol / 8, 7);
+			total += brep_flow_fine(&f, NULL, v0 + w * i, w, brep_flow_part(&f, NULL, v0 + w * i, w), tol / 8, 14);
 	}
+	qaws_internal_free(f.knots);
 	return total;
 }
 

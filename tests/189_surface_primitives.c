@@ -14,7 +14,7 @@
  *   - derivatives by the origin, the radii and the slope: against differences, and the adjoint's identity;
  *   - proved geodesics: a line on a plane, a helix round a cylinder's seam, a great circle, over a sphere's pole too;
  *   - ellipses: points, proved ranges, NURBS form, parts, what one is made of;
- *   - the area and the volume under a patch with a hole: plain sums over its (u, v);
+ *   - the area and the volume under a patch with a hole: plain sums over its (u, v), and the same on the NURBS copy;
  *   - refusals.
  */
 #include "test_diff.h"
@@ -561,10 +561,11 @@ static void test_measures(void)
 {
 	double const o[3] = { 0.7, -1.3, 2.1 };
 	unsigned int i, l, k;
-	for (i = 0; i < 2 * SHAPES; i++)
+	for (i = 0; i < 4 * SHAPES; i++)
 	{
 		qaws_surface_primitive_desc const d = shape(i % SHAPES);
-		qaws_surface *s = NULL, *t = NULL;
+		int const nurbs = i >= 2 * SHAPES;
+		qaws_surface *s = NULL, *t = NULL, *g = NULL;
 		qaws_curve* c[2] = { NULL, NULL };
 		qaws_curve const* pc[2];
 		qaws_trim_loop loop[2];
@@ -575,7 +576,7 @@ static void test_measures(void)
 		qaws_scalar area = 0;
 		double sums[2] = { 0, 0 }, vol;
 		/* (a small patch the second time) */
-		double const f = i < SHAPES ? 1 : 0.01;
+		double const f = i / SHAPES % 2 ? 0.01 : 1;
 		char msg[160];
 		TEST_ASSERT_STATUS(make(&s, g_kind[i % SHAPES], &d));
 		if (!s)
@@ -588,11 +589,21 @@ static void test_measures(void)
 			qaws_scalar p[10];
 			for (k = 0; k < 5; k++)
 				p[2 * k] = (qaws_scalar)(k == 1 || k == 2 ? hi[0] : lo[0]), p[2 * k + 1] = (qaws_scalar)(k == 2 || k == 3 ? hi[1] : lo[1]);
+			/* (each parameter of the copy goes by the same one here: the same box) */
+			for (k = 0; k < 5 && nurbs; k++)
+			{
+				qaws_vec2 q, w;
+				q.x = p[2 * k], q.y = p[2 * k + 1];
+				TEST_ASSERT_STATUS(qaws_surface_convert_primitive_parameters(&w, s, q, 0));
+				p[2 * k] = w.x, p[2 * k + 1] = w.y;
+			}
 			TEST_ASSERT_STATUS(qaws_curve_create_polyline_2d(&c[l], p, 5, 0));
 			pc[l] = c[l], loop[l].curves = &pc[l], loop[l].curve_count = 1, loop[l].is_outer = !l;
 			box_sums(s, lo, hi, o, l ? -1 : 1, sums);
 		}
-		td.base = s, td.loops = loop, td.loop_count = 2;
+		if (nurbs)
+			TEST_ASSERT_STATUS(qaws_surface_convert_primitive_to_nurbs(&g, s));
+		td.base = nurbs ? g : s, td.loops = loop, td.loop_count = 2;
 		TEST_ASSERT_STATUS(qaws_surface_create_trimmed(&t, &td));
 		memset(&fd, 0, sizeof fd);
 		fd.surface = t;
@@ -600,11 +611,11 @@ static void test_measures(void)
 		TEST_ASSERT_STATUS(qaws_brep_add_face(&k, b, NULL, NULL, 0, &fd));
 		TEST_ASSERT_STATUS(qaws_brep_compute_surface_area(&area, b));
 		vol = qaws_internal_brep_face_volume(b, k, o);
-		sprintf(msg, "shape %u%s: area %.12g of %.12g, volume %.12g of %.12g", i % SHAPES, i < SHAPES ? "" : ", small", (double)area, sums[0], vol, sums[1]);
+		sprintf(msg, "shape %u%s%s: area %.12g of %.12g, volume %.12g of %.12g", i % SHAPES, nurbs ? ", NURBS" : "", i / SHAPES % 2 ? ", small" : "", (double)area, sums[0], vol, sums[1]);
 		TEST_ASSERT(fabs((double)area - sums[0]) <= (QAWS_SCALAR_IS_FLOAT ? 2e-4 : 1e-9) * sums[0]
 			&& fabs(vol - sums[1]) <= (QAWS_SCALAR_IS_FLOAT ? 6e-4 : 1e-8) * sums[0], msg);
 		qaws_brep_destroy(b);
-		qaws_surface_destroy(t), qaws_curve_destroy(c[0]), qaws_curve_destroy(c[1]), qaws_surface_destroy(s);
+		qaws_surface_destroy(t), qaws_curve_destroy(c[0]), qaws_curve_destroy(c[1]), qaws_surface_destroy(g), qaws_surface_destroy(s);
 	}
 }
 
