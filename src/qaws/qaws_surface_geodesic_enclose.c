@@ -229,6 +229,7 @@ typedef struct ge_surf
 	   theta = a0 + sweep (t - t0) / (t1 - t0) over its span [t0, t1], as the curve evaluates it) */
 	double* arc;
 	unsigned int narc;
+	int natural;                    /* the profile of a cylinder, cone, sphere or torus: an arc's theta is its t itself */
 	ge_pole pole[2];                /* a revolution's poles at v0 and v1 */
 	/* a pole's cap chart: S = O + x fx + y fy + F fz over (x, y) (O constant), F the graph through the pole of the
 	   quadric qa x^2 + qb y^2 + qg z^2 = 2 z (ge_eval_cap), its domain the disc of radius u1 */
@@ -632,6 +633,43 @@ static qaws_status ge_profile(ge_surf* p, qaws_curve const* cv)
 	return st;
 }
 
+/* the profile (r, h) of a cylinder, a cone, a sphere or a torus over v itself: a straight patch, or an arc whose angle is v */
+static qaws_status ge_profile_primitive(ge_surf* p, qaws_surface const* surf)
+{
+	qaws_surface_primitive_impl const* q = (qaws_surface_primitive_impl const*)surf->impl;
+	double const v0 = (double)surf->v_range.min_value, v1 = (double)surf->v_range.max_value;
+	int const torus = qaws_surface_get_kind(surf) == QAWS_SURFACE_KIND_TORUS;
+	memset(p, 0, sizeof(*p));
+	p->side_lo = -HUGE_VAL; p->side_hi = HUGE_VAL; p->need0 = 1;
+	p->u0 = v0; p->u1 = v1; p->v0 = 0; p->v1 = 1;
+	p->diag = hypot(v1 - v0, 1);
+	p->natural = 1;
+	if (torus || qaws_surface_get_kind(surf) == QAWS_SURFACE_KIND_SPHERE)
+	{
+		p->arc = (double*)qaws_internal_malloc(sizeof(double) * 7);
+		if (!p->arc)
+			return QAWS_STATUS_ALLOCATION_FAILURE;
+		p->narc = 1;
+		p->arc[0] = torus ? (double)q->radius : 0; p->arc[1] = 0; p->arc[2] = torus ? (double)q->second : (double)q->radius;
+		p->arc[3] = v0; p->arc[4] = v1 - v0; p->arc[5] = v0; p->arc[6] = v1;
+		return QAWS_STATUS_OK;
+	}
+	else
+	{
+		ge_iv cp[GE_C * 2];
+		unsigned int i;
+		for (i = 0; i < 2; i++)
+		{
+			ge_iv const v = ge_pt(i ? v1 : v0);
+			cp[GE_C * i] = ge_add(ge_pt((double)q->radius), ge_mul(ge_pt((double)q->second), v));
+			cp[GE_C * i + 1] = v;
+			cp[GE_C * i + 2] = ge_pt(0);
+			cp[GE_C * i + 3] = ge_pt(1);
+		}
+		return ge_surf_add(p, cp, 1, 0, 3, v0, v1, 0, 1);
+	}
+}
+
 static qaws_status ge_surf_init(ge_surf* s, qaws_surface const* surf)
 {
 	qaws_surface_kind kind = qaws_surface_get_kind(surf);
@@ -723,6 +761,33 @@ static qaws_status ge_surf_init(ge_surf* s, qaws_surface const* surf)
 		/* the profile's lines (already checked for a common tangent) in v */
 		for (i = 0; i < s->prof->nlines[0] && s->nlines[1] < GE_LINES; i++)
 			s->lines[1][s->nlines[1]++] = (s->prof->lines[0][i] - s->t0) / s->ts;
+	}
+	else if (kind == QAWS_SURFACE_KIND_PLANE)
+	{
+		qaws_surface_primitive_impl const* q = (qaws_surface_primitive_impl const*)surf->impl;
+		ge_iv cp[GE_C * 4];
+		for (i = 0; i < 4; i++)
+		{
+			ge_iv const u = ge_pt(i / 2 ? s->u1 : s->u0), v = ge_pt(i % 2 ? s->v1 : s->v0);
+			for (c = 0; c < 3; c++)
+				cp[GE_C * i + c] = ge_add(ge_pt((double)(&q->origin.x)[c]), ge_add(ge_mul(u, ge_pt((double)(&q->x.x)[c])), ge_mul(v, ge_pt((double)(&q->y.x)[c]))));
+			cp[GE_C * i + 3] = ge_pt(1);
+		}
+		st = ge_surf_add(s, cp, 1, 1, 3, s->u0, s->u1, s->v0, s->v1);
+	}
+	else if (qaws_internal_surface_is_primitive(surf))
+	{
+		qaws_surface_primitive_impl const* q = (qaws_surface_primitive_impl const*)surf->impl;
+		s->prof = (ge_surf*)qaws_internal_zalloc(1, sizeof(ge_surf));
+		if (!s->prof)
+			return QAWS_STATUS_ALLOCATION_FAILURE;
+		if ((st = ge_profile_primitive(s->prof, surf)) != QAWS_STATUS_OK)
+			return st;
+		for (c = 0; c < 3; c++)
+		{
+			s->fx[c] = (double)(&q->x.x)[c]; s->fy[c] = (double)(&q->y.x)[c]; s->fz[c] = (double)(&q->z.x)[c];
+		}
+		s->ang = 1; s->t0 = 0; s->ts = 1;
 	}
 	else
 		return QAWS_STATUS_UNSUPPORTED_OPERATION;
@@ -886,9 +951,14 @@ static int ge_eval_in(ge_surf const* s, ge_iv bu, ge_iv bv, double shu, double s
 			if (bu.hi < a[5] || bu.lo > a[6] || a[6] <= sl || a[5] >= sh)
 				continue;
 			part = ge_mk(fmax(bu.lo, a[5]), fmin(bu.hi, a[6]));
-			if (!ge_div(ge_pt(a[4]), ge_sub(ge_pt(a[6]), ge_pt(a[5])), &kk))
-				return 0;
-			th = ge_add(ge_pt(a[3]), ge_mul(ge_sub(part, ge_pt(a[5])), kk));
+			if (s->natural)
+				kk = ge_pt(1), th = part;
+			else
+			{
+				if (!ge_div(ge_pt(a[4]), ge_sub(ge_pt(a[6]), ge_pt(a[5])), &kk))
+					return 0;
+				th = ge_add(ge_pt(a[3]), ge_mul(ge_sub(part, ge_pt(a[5])), kk));
+			}
 			ge_cossin(th, &cs, &sn);
 			for (k = 0; k < GE_NETS; k++)
 				for (c = 0; c < 3; c++) e[k][c] = ge_pt(0);
@@ -1398,6 +1468,8 @@ static void ge_poles(ge_surf* s)
 	unsigned int e;
 	if (!pr || !(s->per[0] > 0) || s->per[1] > 0)
 		return;
+	if (!pr->arc && pr->natural)
+		return;   /* (a straight line meets the axis in an apex, never a pole) */
 	if (!pr->arc)
 	{
 		/* (a spline profile: ge_pole_rev) */

@@ -38,6 +38,7 @@ P[i][0..v_point_count-1], with i the u index.
 | qaws_surface_coons.h | `QAWS_SURFACE_KIND_COONS` |
 | qaws_surface_extrusion.h | `QAWS_SURFACE_KIND_EXTRUSION` |
 | qaws_surface_revolution.h | `QAWS_SURFACE_KIND_REVOLUTION` |
+| qaws_surface_primitive.h | `QAWS_SURFACE_KIND_PLANE`, `_CYLINDER`, `_CONE`, `_SPHERE`, `_TORUS` |
 | qaws_surface_pipe.h | `QAWS_SURFACE_KIND_PIPE` |
 | qaws_surface_loft.h | `QAWS_SURFACE_KIND_LOFT` |
 | qaws_surface_gordon.h | `QAWS_SURFACE_KIND_GORDON` |
@@ -234,6 +235,64 @@ its second coordinate the height h(v):
 theta = u x angle, with Z along the axis. u in [0, 1] maps to the rotation
 [0, angle]; v follows the profile's domain. The profile must be 2D.
 
+### Plane, cylinder, cone, sphere, torus (qaws_surface_primitive.h)
+
+```c
+typedef struct qaws_surface_primitive_desc
+{
+	qaws_vec3 origin;           /* a point of the plane, a point of the axis (v = 0), the centre */
+	qaws_vec3 axis;             /* the plane's normal, the axis: any length but 0 */
+	qaws_vec3 x_axis;           /* where u = 0 is (u's direction for a plane): its part square to the axis; 0: chosen */
+	qaws_scalar radius;         /* cylinder, sphere: > 0; cone: at v = 0; torus: of the centre circle, >= 0 */
+	qaws_scalar tube_radius;    /* torus: > 0 */
+	qaws_scalar slope;          /* cone: the radius's change per unit along the axis (the tangent of the half angle), not 0 */
+	qaws_range u_range;         /* at most a turn; 0, 0: a whole turn (a plane's has to be given) */
+	qaws_range v_range;         /* sphere: within [-pi/2, pi/2], 0, 0 all of it; torus: as u; the others': given */
+} qaws_surface_primitive_desc;
+
+qaws_status qaws_surface_create_plane(qaws_surface** out_surface, qaws_surface_primitive_desc const* desc);
+qaws_status qaws_surface_create_cylinder(qaws_surface** out_surface, qaws_surface_primitive_desc const* desc);
+qaws_status qaws_surface_create_cone(qaws_surface** out_surface, qaws_surface_primitive_desc const* desc);
+qaws_status qaws_surface_create_sphere(qaws_surface** out_surface, qaws_surface_primitive_desc const* desc);
+qaws_status qaws_surface_create_torus(qaws_surface** out_surface, qaws_surface_primitive_desc const* desc);
+
+qaws_status qaws_surface_get_primitive(qaws_surface_primitive_desc* out_desc, qaws_surface const* surface);
+qaws_status qaws_surface_convert_primitive_to_nurbs(qaws_surface** out_surface, qaws_surface const* surface);
+qaws_status qaws_surface_convert_primitive_parameters(qaws_vec2* out_uv, qaws_surface const* surface, qaws_vec2 uv,
+	int from_nurbs);
+```
+
+With X, Y, Z the frame (Z the axis, Y = Z x X), `e(u) = cos(u) X + sin(u) Y`
+and O the origin, angles in radians:
+
+| Kind | S(u, v) | Normal |
+|---|---|---|
+| plane | `O + u X + v Y` | Z |
+| cylinder | `O + radius e(u) + v Z` | away from the axis |
+| cone | `O + (radius + slope v) e(u) + v Z` | away from the axis |
+| sphere | `O + radius (cos(v) e(u) + sin(v) Z)` | away from the centre |
+| torus | `O + (radius + tube_radius cos(v)) e(u) + tube_radius sin(v) Z` | away from the tube's centre |
+
+Everything they own is copied. A radius, an axis or a range out of the above,
+and a range past a cone's apex or across a torus's axis, is
+`INVALID_ARGUMENT`.
+
+- `qaws_surface_get_primitive` gives back what one is made of: the frame as
+  used, the radii, the ranges filled in.
+- `qaws_surface_find_closest_point` (and its certified form) and
+  `qaws_surface_compute_bounds` are in closed form on them;
+  `qaws_surface_enclose` and `qaws_surface_geodesic_enclose` take them.
+- `qaws_surface_create_offset` gives a surface of the same kind, where the
+  offset has no fold.
+- As NURBS the shape and the parameter ranges are the same, the parameters
+  only at the ends of the quarter turns: `convert_primitive_parameters` takes
+  a point's (u, v) to the NURBS copy's, and back with `from_nurbs`. A plane's
+  parameters stay as they are, so only a plane has a form in
+  `qaws_surface_get_nurbs_form`.
+- Differentiable by the origin (`QAWS_FIELD_CENTER`), the radius (`RADIUS`),
+  the tube's radius (`RADIUS_B`) and the cone's slope (`SCALE`); the frame is
+  fixed.
+
 ### Pipe (qaws_surface_pipe.h)
 
 ```c
@@ -304,4 +363,6 @@ qaws_status qaws_surface_create_offset(qaws_surface** out_surface, qaws_surface_
 ```
 
 `S_off(u,v) = S_base(u,v) + distance N_base(u,v)`: the base moved a constant
-distance along its unit normal.
+distance along its unit normal, over the base's parameter ranges. Of a plane,
+cylinder, cone, sphere or torus: a surface of that kind, which does not need
+the base, as long as the offset has no fold.

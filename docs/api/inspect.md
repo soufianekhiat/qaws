@@ -520,7 +520,8 @@ qaws_status qaws_surface_find_closest_point_certified(
 ```
 
 - `find_closest_point`: an 8 x 8 grid and Newton on the gradient of the squared distance, then certified as below
-  where the surface allows it; other surfaces keep the sampled answer, which can be a local minimum.
+  where the surface allows it; other surfaces keep the sampled answer, which can be a local minimum. Planes, cylinders,
+  cones, spheres and tori are answered in closed form.
 - `find_closest_point_certified`: the global minimum distance lies in `[*out_distance - *out_gap, *out_distance]`.
   - Method: branch and bound over the Bezier patches (each blossomed from its B-spline window). A piece is dropped
     when a lower bound of its distance is no less than the best found: the distance to the axis-aligned box of its
@@ -529,7 +530,8 @@ qaws_status qaws_surface_find_closest_point_certified(
     (`QAWS_EPSILON` in float); a Newton step finishes where the Hessian is positive definite. Allocation-free.
   - Work bound: after 8192 splits the remaining pieces widen the gap.
   - Bezier, B-spline, NURBS and borrowed surfaces of degree at most 15; `QAWS_STATUS_UNSUPPORTED_OPERATION` for
-    other surfaces and non-positive weights; `QAWS_STATUS_INVALID_ARGUMENT` for a null `out_distance` / `out_gap`.
+    other surfaces and non-positive weights; planes, cylinders, cones, spheres and tori in closed form, the gap what
+    rounding can do; `QAWS_STATUS_INVALID_ARGUMENT` for a null `out_distance` / `out_gap`.
 
 ---
 
@@ -567,7 +569,8 @@ Bernstein's hull bounds the polynomial parts, interval arithmetic and the quotie
   has the surface less than C2 across it (a knot of multiplicity past the degree less 2).
   Bezier, B-spline, NURBS (positive weights) and borrowed spline surfaces of degree at most 15; bilinear patches,
   extrusions, ruled surfaces and surfaces of revolution by their own formulas in interval arithmetic, over curves
-  `qaws_curve_enclose` takes (their third derivatives unbounded over a joint of the curve).
+  `qaws_curve_enclose` takes (their third derivatives unbounded over a joint of the curve); planes, cylinders, cones,
+  spheres and tori likewise.
 - `qaws_curve_enclose`, slots of `dim` doubles: `[0 .. dim-1]` C; order >= 1: `[dim .. 2dim-1]` C'; order >= 2:
   `[2dim .. 3dim-1]` C''; order 3: `[3dim .. 4dim-1]` C''' (unbounded over a joint of spans that may be less than C2). Hermite and uniform Catmull-Rom spans use their Bezier points, in intervals.
   Bezier, rational Bezier, B-spline, NURBS (positive weights), Hermite, uniform Catmull-Rom and borrowed spline

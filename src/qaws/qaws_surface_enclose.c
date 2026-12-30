@@ -3,7 +3,7 @@
  * qaws_curve_enclose): per knot span the B-spline window - its derivatives' windows for the derivatives - blossomed over
  * the span's part of the box into a Bezier net, in interval arithmetic rounded outward; the nets' hulls bound the
  * homogeneous values, the quotient rule in intervals the rational ones. Arcs and the surfaces made from curves
- * (revolution, extrusion, ruled) and corners (bilinear) by their own formulas in the same arithmetic, sines and cosines
+ * (revolution, extrusion, ruled), corners (bilinear) and radii (plane to torus) by their own formulas in the same arithmetic, sines and cosines
  * by their series.
  */
 
@@ -420,6 +420,52 @@ static qaws_status en_formula(en_iv* S, int* cut, qaws_surface const* surface, d
 				if (i == 0)
 					S[k] = en_add(S[k], en_exact((double)(&m->origin.x)[k]));
 			}
+		return QAWS_STATUS_OK;
+	}
+	if (qaws_internal_surface_is_primitive(surface))
+	{
+		qaws_surface_primitive_impl const* m = (qaws_surface_primitive_impl const*)surface->impl;
+		en_iv const zero = en_exact(0), R = en_exact((double)m->radius), q = en_exact((double)m->second);
+		en_iv r[4], h[4], c, s;
+		if (surface->kind == QAWS_SURFACE_KIND_PLANE)
+		{
+			for (k = 0; k < 3; k++)
+			{
+				en_iv const x = en_exact((double)(&m->x.x)[k]), y = en_exact((double)(&m->y.x)[k]);
+				for (i = 0; i < slots; i++)
+					S[3 * i + k] = i == 0 ? en_add(en_exact((double)(&m->origin.x)[k]), en_add(en_mul(u, x), en_mul(v, y))) : i == 1 ? x : i == 2 ? y : zero;
+			}
+			return QAWS_STATUS_OK;
+		}
+		/* the profile (r, h) and its derivatives by v: a line, or an arc round (the ring's radius, 0) */
+		if (surface->kind == QAWS_SURFACE_KIND_SPHERE || surface->kind == QAWS_SURFACE_KIND_TORUS)
+		{
+			int const torus = surface->kind == QAWS_SURFACE_KIND_TORUS;
+			en_trig(v, &c, &s);
+			h[1] = en_mul(torus ? q : R, c), h[0] = en_mul(torus ? q : R, s);
+			h[2] = en_sub(zero, h[0]), h[3] = en_sub(zero, h[1]);
+			r[0] = torus ? en_add(R, h[1]) : h[1];
+			r[1] = h[2], r[2] = h[3], r[3] = h[0];
+		}
+		else
+		{
+			r[0] = en_add(R, en_mul(q, v)), r[1] = q, r[2] = r[3] = zero;
+			h[0] = v, h[1] = one, h[2] = h[3] = zero;
+		}
+		en_trig(u, &c, &s);
+		for (k = 0; k < 3; k++)
+		{
+			en_iv const x = en_exact((double)(&m->x.x)[k]), y = en_exact((double)(&m->y.x)[k]), z = en_exact((double)(&m->z.x)[k]);
+			en_iv const e0 = en_add(en_mul(c, x), en_mul(s, y)), e1 = en_sub(en_mul(c, y), en_mul(s, x));
+			for (i = 0; i < slots; i++)
+			{
+				en_iv const g = en_mul(r[dv[i]], du[i] % 2 ? e1 : e0);
+				S[3 * i + k] = du[i] < 2 ? g : en_sub(zero, g);
+				if (du[i] == 0)
+					S[3 * i + k] = en_add(S[3 * i + k], en_mul(h[dv[i]], z));
+			}
+			S[k] = en_add(S[k], en_exact((double)(&m->origin.x)[k]));
+		}
 		return QAWS_STATUS_OK;
 	}
 	return QAWS_STATUS_UNSUPPORTED_OPERATION;

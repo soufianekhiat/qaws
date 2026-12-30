@@ -81,6 +81,7 @@ extern int test_185_interpolating_degree_main(void);
 extern int test_186_outline_main(void);
 extern int test_187_surface_bezier_main(void);
 extern int test_188_prepared_queries_main(void);
+extern int test_189_surface_primitives_main(void);
 extern int test_100_mean_value_main(void);
 extern int test_101_surface_geodesic_main(void);
 extern int test_102_surface_region_main(void);
@@ -207,6 +208,7 @@ static test_suite const g_test_suites[] = {
 {"186_outline", test_186_outline_main},
 {"187_surface_bezier", test_187_surface_bezier_main},
 {"188_prepared_queries", test_188_prepared_queries_main},
+{"189_surface_primitives", test_189_surface_primitives_main},
 {"100_mean_value", test_100_mean_value_main},
 {"101_surface_geodesic", test_101_surface_geodesic_main},
 {"102_surface_region", test_102_surface_region_main},

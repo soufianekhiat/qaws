@@ -56,3 +56,37 @@ connected curve. The degree reported is 2. Segments are copied. Destroy the resu
 
 `*out_curve` is set to NULL first. The allocator-taking form `qaws_curve_create_arc_ex` is declared in `qaws_alloc.h`
 ([alloc.md](alloc.md)).
+
+## Ellipses
+
+```c
+typedef struct qaws_ellipse_desc
+{
+	qaws_vec3 center;
+	qaws_vec3 axis_u;
+	qaws_vec3 axis_v;
+	qaws_scalar angle_start;    /* radians */
+	qaws_scalar angle_end;      /* radians */
+} qaws_ellipse_desc;
+
+qaws_status qaws_curve_create_ellipse(
+	qaws_curve** out_curve,
+	qaws_ellipse_desc const* desc);
+
+qaws_status qaws_curve_get_ellipse(qaws_ellipse_desc* out_desc, qaws_curve const* curve);
+```
+
+An ellipse in space, or a part of one: `center + cos(a) axis_u + sin(a) axis_v`,
+the angle a running evenly from `angle_start` to `angle_end` over the parameter
+range [0, |angle_end - angle_start|]; both 0: the whole ellipse. `axis_u` and
+`axis_v` are the half axes with their lengths when square to one another; any
+two half diameters not along one line will do (along one: `INVALID_ARGUMENT`).
+
+The curve is of kind `QAWS_CURVE_KIND_ARC`, an arc of radius 1 with axes of
+other lengths, so what works on arcs in space works on it: the exact NURBS
+form, parts and reversal, `qaws_curve_enclose`. An arc's parameter is its
+length, an ellipse's its angle.
+
+`qaws_curve_get_ellipse` reads one back, a single circular arc in space too;
+`UNSUPPORTED_OPERATION` for any other curve. For an ellipse in the plane, take
+a NURBS curve.

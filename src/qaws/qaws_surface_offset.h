@@ -20,7 +20,10 @@
    S_off(u,v) = S_base(u,v) + distance * N_base(u,v)
 
    Positive distance offsets along the surface normal direction.
-   The base surface is borrowed (not owned). */
+   Its parameter ranges are the base's. The base surface is borrowed (not owned).
+
+   A plane, cylinder, cone, sphere or torus (qaws_surface_primitive.h) gives back a surface of its own kind, which does not
+   need the base, as long as the offset has no fold (its radii stay above 0). */
 
 typedef struct qaws_surface_offset_desc
 {

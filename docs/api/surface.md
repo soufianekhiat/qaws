@@ -43,6 +43,7 @@ typedef struct qaws_surface qaws_surface;   /* opaque */
 | `QAWS_SURFACE_KIND_TSPLINE` | `qaws_surface_create_tspline` |
 | `QAWS_SURFACE_KIND_SUBDIV` | `qaws_surface_create_subdiv` |
 | `QAWS_SURFACE_KIND_FILLET` | a fillet surface kind; no public header in this release creates one |
+| `QAWS_SURFACE_KIND_PLANE`, `_CYLINDER`, `_CONE`, `_SPHERE`, `_TORUS` | `qaws_surface_create_plane`, `_cylinder`, `_cone`, `_sphere`, `_torus` |
 | `QAWS_SURFACE_KIND_VIEW` | a borrowed surface evaluated from host arrays it does not own ([view.md](view.md)) |
 
 ### qaws_surface_eval_flags

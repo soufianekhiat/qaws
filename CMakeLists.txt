@@ -124,6 +124,7 @@ src/qaws/qaws_transform.c
   src/qaws/qaws_surface_coons.c
   src/qaws/qaws_surface_extrusion.c
   src/qaws/qaws_surface_revolution.c
+  src/qaws/qaws_surface_primitive.c
   src/qaws/qaws_surface_bilinear.c
   src/qaws/qaws_surface_biquadratic.c
   src/qaws/qaws_surface_pipe.c
@@ -561,6 +562,7 @@ if(QAWS_INSTALL)
       src/qaws/qaws_surface_coons.h
       src/qaws/qaws_surface_extrusion.h
       src/qaws/qaws_surface_revolution.h
+      src/qaws/qaws_surface_primitive.h
       src/qaws/qaws_surface_bilinear.h
       src/qaws/qaws_surface_biquadratic.h
       src/qaws/qaws_surface_pipe.h

@@ -1946,6 +1946,9 @@ qaws_status qaws_surface_compute_bounds(
 
 	if (!surface || !out_min || !out_max)
 		return QAWS_STATUS_INVALID_ARGUMENT;
+	status = qaws_internal_surface_bounds_primitive(out_min, out_max, surface);
+	if (status != QAWS_STATUS_UNSUPPORTED_OPERATION)
+		return status;
 
 	nu = 32;
 	nv = 32;
@@ -2760,10 +2763,17 @@ static qaws_status surface_closest(
 {
 	double x[3] = { point.x, point.y, point.z };
 	qaws_surface_eval_result result;
-	qaws_status status = surface_closest_sampled(surface, point, out_u, out_v, out_closest_point);
-	if (status != QAWS_STATUS_OK)
-		return status;
-	status = qaws_internal_surface_closest_certify(out_distance, out_gap, out_u, out_v, surface, x);
+	qaws_status status;
+	if (!surface || !out_u || !out_v || !out_closest_point)
+		return QAWS_STATUS_INVALID_ARGUMENT;
+	status = qaws_internal_surface_closest_primitive(out_distance, out_gap, out_u, out_v, surface, x);
+	if (status == QAWS_STATUS_UNSUPPORTED_OPERATION)
+	{
+		status = surface_closest_sampled(surface, point, out_u, out_v, out_closest_point);
+		if (status != QAWS_STATUS_OK)
+			return status;
+		status = qaws_internal_surface_closest_certify(out_distance, out_gap, out_u, out_v, surface, x);
+	}
 	if (status != QAWS_STATUS_OK)
 		return status;
 	status = qaws_surface_evaluate(&result, surface, *out_u, *out_v, QAWS_SURFACE_EVAL_POSITION);

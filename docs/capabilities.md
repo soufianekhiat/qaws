@@ -84,6 +84,7 @@ suites.
 | B-spline | runtime | `qaws_surface_view` (143) | yes |
 | NURBS | runtime | weights or homogeneous points (143) | yes |
 | Ruled, Coons, extrusion, revolution, bilinear, biquadratic, loft, Gordon, offset | runtime over their curves | none | yes |
+| Plane, cylinder, cone, sphere, torus | runtime | none | yes |
 | Swept, pipe | analytic du, dv and the mixed derivative; duu from the analytic du (152) | none | no |
 | Subdivision, trimmed, T-spline | runtime | none | no |
 | Borrowed (`QAWS_SURFACE_KIND_VIEW`) | prepared view, partials to third order for closest points and curvatures (143) | - | no |

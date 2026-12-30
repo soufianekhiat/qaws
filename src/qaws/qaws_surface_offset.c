@@ -74,8 +74,8 @@ static qaws_status offset_surface_eval_sampled(
 		qaws_scalar hu;
 		qaws_vec3 p_lo, p_hi;
 
-		if (u_lo < QAWS_ZERO) u_lo = QAWS_ZERO;
-		if (u_hi > QAWS_ONE) u_hi = QAWS_ONE;
+		if (u_lo < surface->u_range.min_value) u_lo = surface->u_range.min_value;
+		if (u_hi > surface->u_range.max_value) u_hi = surface->u_range.max_value;
 		hu = (u_hi - u_lo) * QAWS_LITERAL(0.5);
 
 		status = offset_eval_position(impl->base, impl->distance, u_lo, v, &p_lo);
@@ -112,8 +112,8 @@ static qaws_status offset_surface_eval_sampled(
 		qaws_scalar hv;
 		qaws_vec3 p_lo, p_hi;
 
-		if (v_lo < QAWS_ZERO) v_lo = QAWS_ZERO;
-		if (v_hi > QAWS_ONE) v_hi = QAWS_ONE;
+		if (v_lo < surface->v_range.min_value) v_lo = surface->v_range.min_value;
+		if (v_hi > surface->v_range.max_value) v_hi = surface->v_range.max_value;
 		hv = (v_hi - v_lo) * QAWS_LITERAL(0.5);
 
 		status = offset_eval_position(impl->base, impl->distance, u, v_lo, &p_lo);
@@ -154,14 +154,14 @@ static qaws_status offset_surface_eval_sampled(
 		qaws_vec3 dv_lo, dv_hi;
 		qaws_scalar inv2h;
 
-		if (u_lo < QAWS_ZERO) u_lo = QAWS_ZERO;
-		if (u_hi > QAWS_ONE) u_hi = QAWS_ONE;
+		if (u_lo < surface->u_range.min_value) u_lo = surface->u_range.min_value;
+		if (u_hi > surface->u_range.max_value) u_hi = surface->u_range.max_value;
 		hu = (u_hi - u_lo) * QAWS_LITERAL(0.5);
 
 		v_lo = v - hv_val;
 		v_hi = v + hv_val;
-		if (v_lo < QAWS_ZERO) v_lo = QAWS_ZERO;
-		if (v_hi > QAWS_ONE) v_hi = QAWS_ONE;
+		if (v_lo < surface->v_range.min_value) v_lo = surface->v_range.min_value;
+		if (v_hi > surface->v_range.max_value) v_hi = surface->v_range.max_value;
 		hv = (v_hi - v_lo) * QAWS_LITERAL(0.5);
 
 		/* dv at u_lo and u_hi via finite differences in v */
@@ -504,14 +504,19 @@ qaws_status qaws_surface_create_offset_ex(
 	qaws_surface* surface;
 	qaws_surface_offset_impl* impl;
 	qaws_range u_range, v_range;
+	qaws_status status;
 
 	if (!desc || !out_surface) return QAWS_STATUS_INVALID_ARGUMENT;
 	if (!desc->base) return QAWS_STATUS_INVALID_ARGUMENT;
 	if (QAWS_FABS(desc->distance) < QAWS_LITERAL(1e-12))
 		return QAWS_STATUS_INVALID_ARGUMENT;
 
-	u_range.min_value = 0; u_range.max_value = 1;
-	v_range.min_value = 0; v_range.max_value = 1;
+	status = qaws_internal_surface_offset_primitive(out_surface, desc->base, desc->distance, allocator);
+	if (status != QAWS_STATUS_UNSUPPORTED_OPERATION)
+		return status;
+
+	u_range = qaws_surface_get_u_range(desc->base);
+	v_range = qaws_surface_get_v_range(desc->base);
 
 	surface = qaws_internal_surface_alloc_ex(QAWS_SURFACE_KIND_OFFSET,
 		0, 0, u_range, v_range,

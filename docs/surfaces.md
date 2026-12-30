@@ -17,6 +17,7 @@ forms ([precision.md](precision.md)).
 | `COONS` | `qaws_surface_coons.h` | `qaws_surface_create_coons` | four boundary curves (borrowed) |
 | `EXTRUSION` | `qaws_surface_extrusion.h` | `qaws_surface_create_extrusion` | profile curve (borrowed), direction |
 | `REVOLUTION` | `qaws_surface_revolution.h` | `qaws_surface_create_revolution` | 2D profile (borrowed), axis, angle |
+| `PLANE`, `CYLINDER`, `CONE`, `SPHERE`, `TORUS` | `qaws_surface_primitive.h` | `qaws_surface_create_plane`, `_cylinder`, `_cone`, `_sphere`, `_torus` | frame, radii, ranges |
 | `PIPE` | `qaws_surface_pipe.h` | `qaws_surface_create_pipe` | path curve (borrowed), radii |
 | `LOFT` | `qaws_surface_loft.h` | `qaws_surface_create_loft` | section curves (borrowed) |
 | `GORDON` | `qaws_surface_gordon.h` | `qaws_surface_create_gordon` | curve network (borrowed) |
@@ -27,7 +28,7 @@ forms ([precision.md](precision.md)).
 | `VIEW` | `qaws_view.h` | `qaws_surface_create_borrowed` | host arrays (borrowed), see [views_and_batches.md](views_and_batches.md) |
 
 `QAWS_SURFACE_KIND_FILLET` is declared but no public constructor makes it.
-Every constructor except the borrowed one has an `_ex` form taking a
+Every constructor except the borrowed one and those of the five exact kinds has an `_ex` form taking a
 `qaws_allocator` (`qaws_alloc.h`, [memory.md](memory.md)). A surface that
 borrows curves or another surface needs them alive, unchanged, until it is
 destroyed.
@@ -396,6 +397,29 @@ patch of the corners. The corners must agree: `c0(0) = d0(0)`,
   full turn); u in [0, 1] maps to the angle, v follows the profile.
 
 Both borrow the profile curve.
+
+---
+
+## Planes, cylinders, cones, spheres, tori
+
+**Header:** `qaws_surface_primitive.h`
+
+Each is a frame, its radii and its ranges, angles in radians, and stays what
+it is: `qaws_surface_get_primitive` reads it back, an offset cylinder is a
+cylinder, closest points and boxes are formulas rather than searches. Use
+them instead of a revolution whenever the shape is one of the five.
+
+```c
+qaws_surface_primitive_desc d = { 0 };
+qaws_surface* cylinder = NULL;
+d.axis.z = 1;
+d.radius = 0.5;
+d.v_range.max_value = 2;      /* the height; no u_range: the whole turn */
+qaws_surface_create_cylinder(&cylinder, &d);
+```
+
+`qaws_surface_convert_primitive_to_nurbs` makes the rational copy, with
+`qaws_surface_convert_primitive_parameters` between the two (u, v).
 
 ---
 

@@ -128,6 +128,7 @@ Adjoints are batch first: one shared object, many samples, one pass. `qaws_diff_
 | Composite | its segments as children |
 | Bezier, B-spline, bilinear, biquadratic surfaces | control points (linear); B-spline also U and V knots |
 | NURBS surface | control points, weights, U and V knots |
+| Planes, cylinders, cones, spheres, tori | origin, radii, the cone's slope |
 | Extrusion, ruled, revolution, Coons, loft, Gordon, offset surfaces | their own fields (direction, angle, offset distance, ...) plus their input curves and surfaces as children |
 
 Rational families use homogeneous jets and the quotient recurrence `C^(k) = (A^(k) - sum binom(k,i) W^(i) C^(k-i)) / W`, forward and reverse. `qaws_curve_get_diff_capabilities`, `qaws_curve_get_diff_class` and the surface equivalents report what a given object supports, so callers query instead of hard-coding the table.

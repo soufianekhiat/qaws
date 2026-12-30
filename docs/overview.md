@@ -14,7 +14,7 @@ use the unsuffixed names (see [precision.md](precision.md)).
 | Area | Headers | Concept page |
 |---|---|---|
 | Curves: 13 families created from descriptors (Bezier, rational Bezier, Hermite, Catmull-Rom, B-spline, NURBS, trajectory, Yuksel, arc, polynomial, clothoid, subdivision, composite), interpolating splines, polylines | `qaws_bezier.h` ... `qaws_composite.h`, `qaws_interpolating.h`, `qaws_path.h` | [curve_families.md](curve_families.md) |
-| Surfaces: Bezier, B-spline, NURBS, bilinear, biquadratic, swept, ruled, Coons, extrusion, revolution, pipe, loft, Gordon, offset, trimmed, T-spline, subdivision | `qaws_surface_*.h` | [surfaces.md](surfaces.md) |
+| Surfaces: Bezier, B-spline, NURBS, bilinear, biquadratic, swept, ruled, Coons, extrusion, revolution, plane, cylinder, cone, sphere, torus, pipe, loft, Gordon, offset, trimmed, T-spline, subdivision | `qaws_surface_*.h` | [surfaces.md](surfaces.md) |
 | Evaluation: position and derivatives at a parameter, per span, in batches; portable cores | `qaws_eval.h`, `qaws_prepare.h`, `qaws_inline.h`, `core/*.h` | [evaluation.md](evaluation.md) |
 | Sampling and tessellation | `qaws_sampling.h`, `qaws_inspect.h` | [sampling.md](sampling.md) |
 | Traversal: motion along a curve by distance or time | `qaws_traversal.h` | [traversal.md](traversal.md) |

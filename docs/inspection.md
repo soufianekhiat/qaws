@@ -133,7 +133,8 @@ shrinking with the interval.
   Hermite, uniform Catmull-Rom and borrowed splines of degree at most 15; arcs; composites of these.
 - Surfaces: Bezier, B-spline, NURBS (positive weights) and borrowed spline
   surfaces of degree at most 15; bilinear patches, and extrusions, ruled
-  surfaces and surfaces of revolution made from the curves above. The third
+  surfaces and surfaces of revolution made from the curves above; planes,
+  cylinders, cones, spheres and tori. The third
   derivatives are unbounded across an interior knot line (or a joint of the
   curves) where the surface is less than C2.
 - `QAWS_STATUS_UNSUPPORTED_OPERATION` for other kinds,

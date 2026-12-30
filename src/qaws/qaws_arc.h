@@ -28,8 +28,8 @@ typedef struct qaws_arc_segment
 	qaws_scalar angle_start;    /* radians */
 	qaws_scalar angle_end;      /* radians */
 	/* 3D only: plane basis vectors (ignored for 2D) */
-	qaws_scalar axis_u[3];     /* unit vector: cos direction */
-	qaws_scalar axis_v[3];     /* unit vector: sin direction */
+	qaws_scalar axis_u[3];     /* cos direction: a unit vector (an ellipse's: qaws_curve_create_ellipse) */
+	qaws_scalar axis_v[3];     /* sin direction: likewise */
 } qaws_arc_segment;
 
 typedef struct qaws_arc_desc
@@ -42,5 +42,30 @@ typedef struct qaws_arc_desc
 qaws_status qaws_curve_create_arc(
 	qaws_curve** out_curve,
 	qaws_arc_desc const* desc);
+
+/* An ellipse in space, or a part of one: center + cos(a) axis_u + sin(a) axis_v, the angle a running from angle_start to
+ * angle_end evenly over the parameter range [0, |angle_end - angle_start|]. axis_u and axis_v are the half axes with their
+ * lengths, when square to one another; any two half diameters not along one line will do. Both angles 0: the whole
+ * ellipse. The curve is of kind QAWS_CURVE_KIND_ARC, an arc of radius 1 with axes of other lengths, and everything arcs
+ * have in space it has: exact NURBS form, exact parts, qaws_curve_enclose. (An arc's parameter is its length, an
+ * ellipse's its angle.) */
+typedef struct qaws_ellipse_desc
+{
+	qaws_vec3 center;
+	qaws_vec3 axis_u;
+	qaws_vec3 axis_v;
+	qaws_scalar angle_start;    /* radians */
+	qaws_scalar angle_end;      /* radians */
+} qaws_ellipse_desc;
+
+qaws_status qaws_curve_create_ellipse(
+	qaws_curve** out_curve,
+	qaws_ellipse_desc const* desc);
+
+/* What an ellipse is made of; a circular arc in space too (its axes of one length). QAWS_STATUS_UNSUPPORTED_OPERATION for
+ * the other curves, arcs in the plane and chains of several arcs among them. */
+qaws_status qaws_curve_get_ellipse(
+	qaws_ellipse_desc* out_desc,
+	qaws_curve const* curve);
 
 #endif /* QAWS_ARC_H */

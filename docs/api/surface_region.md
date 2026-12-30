@@ -352,7 +352,8 @@ qaws_geodesic_enclosure_cross(lo, hi, &count, e, f, cap);             /* crossin
 ```
 
 On polynomial and rational surfaces (Bezier, B-spline, NURBS, bilinear,
-biquadratic), and surfaces of revolution of such profiles, a geodesic gets
+biquadratic), planes, cylinders, cones, spheres and tori, and surfaces of
+revolution of such profiles, a geodesic gets
 boxes in (u, v) proven to hold it, not just a curve within a tolerance.
 
 - **Arithmetic.** Intervals with outward rounding: each bound moves out by

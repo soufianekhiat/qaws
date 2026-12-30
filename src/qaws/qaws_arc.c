@@ -447,3 +447,61 @@ qaws_status qaws_curve_create_arc(
 {
 	return qaws_curve_create_arc_ex(out_curve, desc, NULL);
 }
+
+qaws_status qaws_curve_create_ellipse(
+	qaws_curve** out_curve,
+	qaws_ellipse_desc const* desc)
+{
+	qaws_arc_segment g;
+	qaws_arc_desc d;
+	double ux, uy, uz, vx, vy, vz, nx, ny, nz, uu, vv, nn;
+	double const eps = QAWS_SCALAR_IS_FLOAT ? 1e-6 : 1e-14;
+
+	if (!out_curve)
+		return QAWS_STATUS_INVALID_ARGUMENT;
+	*out_curve = NULL;
+	if (!desc)
+		return QAWS_STATUS_INVALID_ARGUMENT;
+	ux = (double)desc->axis_u.x, uy = (double)desc->axis_u.y, uz = (double)desc->axis_u.z;
+	vx = (double)desc->axis_v.x, vy = (double)desc->axis_v.y, vz = (double)desc->axis_v.z;
+	nx = uy * vz - uz * vy, ny = uz * vx - ux * vz, nz = ux * vy - uy * vx;
+	uu = ux * ux + uy * uy + uz * uz, vv = vx * vx + vy * vy + vz * vz, nn = nx * nx + ny * ny + nz * nz;
+	if (!(uu > 0) || !(vv > 0) || !(nn > eps * eps * uu * vv) || !isfinite(nn))
+		return QAWS_STATUS_INVALID_ARGUMENT;
+
+	memset(&g, 0, sizeof(g));
+	g.center[0] = desc->center.x, g.center[1] = desc->center.y, g.center[2] = desc->center.z;
+	g.radius = QAWS_ONE;
+	g.axis_u[0] = desc->axis_u.x, g.axis_u[1] = desc->axis_u.y, g.axis_u[2] = desc->axis_u.z;
+	g.axis_v[0] = desc->axis_v.x, g.axis_v[1] = desc->axis_v.y, g.axis_v[2] = desc->axis_v.z;
+	g.angle_start = desc->angle_start;
+	g.angle_end = desc->angle_end;
+	if (g.angle_start == QAWS_ZERO && g.angle_end == QAWS_ZERO)
+		g.angle_end = QAWS_LITERAL(6.28318530717958647693);
+	memset(&d, 0, sizeof(d));
+	d.dimension = QAWS_DIMENSION_3D;
+	d.segments = &g;
+	d.segment_count = 1;
+	return qaws_curve_create_arc(out_curve, &d);
+}
+
+qaws_status qaws_curve_get_ellipse(
+	qaws_ellipse_desc* out_desc,
+	qaws_curve const* curve)
+{
+	qaws_arc_impl const* impl;
+	qaws_arc_segment const* g;
+
+	if (!out_desc || !curve)
+		return QAWS_STATUS_INVALID_ARGUMENT;
+	impl = (qaws_arc_impl const*)curve->impl;
+	if (curve->kind != QAWS_CURVE_KIND_ARC || curve->dimension != QAWS_DIMENSION_3D || impl->segment_count != 1)
+		return QAWS_STATUS_UNSUPPORTED_OPERATION;
+	g = &impl->segments[0];
+	out_desc->center.x = g->center[0], out_desc->center.y = g->center[1], out_desc->center.z = g->center[2];
+	out_desc->axis_u.x = g->radius * g->axis_u[0], out_desc->axis_u.y = g->radius * g->axis_u[1], out_desc->axis_u.z = g->radius * g->axis_u[2];
+	out_desc->axis_v.x = g->radius * g->axis_v[0], out_desc->axis_v.y = g->radius * g->axis_v[1], out_desc->axis_v.z = g->radius * g->axis_v[2];
+	out_desc->angle_start = g->angle_start;
+	out_desc->angle_end = g->angle_end;
+	return QAWS_STATUS_OK;
+}

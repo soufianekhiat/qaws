@@ -116,6 +116,27 @@ typedef struct qaws_surface_ruled_impl
 	qaws_range range_b;
 } qaws_surface_ruled_impl;
 
+/* Plane, cylinder, cone, sphere, torus impl (qaws_surface_primitive.c): the frame, the radius and the torus's tube radius or
+   the cone's slope */
+typedef struct qaws_surface_primitive_impl
+{
+	qaws_vec3 origin;
+	qaws_vec3 x;
+	qaws_vec3 y;
+	qaws_vec3 z;
+	qaws_scalar radius;
+	qaws_scalar second;
+} qaws_surface_primitive_impl;
+
+int qaws_internal_surface_is_primitive(qaws_surface const* s);
+/* Each UNSUPPORTED_OPERATION for the other kinds: the closest point with its distance and what rounding can make of it; the
+   box; the offset along the normal as the same kind (UNSUPPORTED_OPERATION too where it folds). */
+qaws_status qaws_internal_surface_closest_primitive(double* out_distance, double* out_gap, qaws_scalar* out_u, qaws_scalar* out_v,
+	qaws_surface const* surface, double const* p);
+qaws_status qaws_internal_surface_bounds_primitive(qaws_vec3* out_min, qaws_vec3* out_max, qaws_surface const* surface);
+qaws_status qaws_internal_surface_offset_primitive(qaws_surface** out_surface, qaws_surface const* surface, qaws_scalar distance,
+	qaws_allocator const* allocator);
+
 qaws_surface* qaws_internal_surface_alloc(
 	qaws_surface_kind kind,
 	unsigned int u_degree,

@@ -132,7 +132,8 @@ qaws_status qaws_surface_curve_create_offset(qaws_surface_curve** out_curve, qaw
 
 /* A validated enclosure of the geodesic leaving p in the (u, v) direction
    for the surface length `length`, on a polynomial or rational surface
-   (Bezier, B-spline, NURBS, bilinear, biquadratic; degrees to 7) or a
+   (Bezier, B-spline, NURBS, bilinear, biquadratic; degrees to 7), a
+   plane, cylinder, cone, sphere or torus, or a
    surface of revolution of such a profile (Bezier, rational Bezier,
    B-spline, NURBS, or arcs joined with one tangent; its circle by interval
    cos and sin): the

@@ -372,7 +372,8 @@ qaws_status qaws_curve_compute_hausdorff_distance_3d(
 
 /* Find the (u,v) parameters of the point on a surface closest to a given 3D point.
    An 8x8 grid and Newton on the distance function gradient, then certified as
-   below where the surface has Bezier patches. */
+   below where the surface has Bezier patches. Planes, cylinders, cones, spheres and
+   tori: in closed form. */
 qaws_status qaws_surface_find_closest_point(
 	qaws_scalar* out_u,
 	qaws_scalar* out_v,
@@ -383,7 +384,8 @@ qaws_status qaws_surface_find_closest_point(
 /* The closest point with a certificate, for Bezier, B-spline, NURBS and borrowed surfaces of degree at most 15: branch and
    bound over the Bezier patches with bounds by their nets' boxes, axis-aligned and in each patch's own frame. The global
    minimum distance lies in [*out_distance - *out_gap, *out_distance]; the gap is within 1e-9 of the extent (QAWS_EPSILON in
-   float) unless the work bound (8192 splits) is reached. QAWS_STATUS_UNSUPPORTED_OPERATION for other surfaces. */
+   float) unless the work bound (8192 splits) is reached. Planes, cylinders, cones, spheres and tori too, in closed form, the gap
+   what rounding can do. QAWS_STATUS_UNSUPPORTED_OPERATION for other surfaces. */
 qaws_status qaws_surface_find_closest_point_certified(
 	qaws_scalar* out_u,
 	qaws_scalar* out_v,
@@ -403,7 +405,7 @@ qaws_status qaws_surface_find_closest_point_certified(
    S W_u) / W ...). Wider than the true ranges, never narrower; shrinking with the box. Bezier, B-spline, NURBS (positive
    weights) and borrowed spline surfaces of degree at most 15. Bilinear patches, extrusions, ruled surfaces and surfaces of
    revolution by their own formulas in the same arithmetic, over curves qaws_curve_enclose takes (sines and cosines by their
-   series; the third derivatives unbounded over a joint of the curve where it may be less than C2).
+   series; the third derivatives unbounded over a joint of the curve where it may be less than C2). Planes, cylinders, cones, spheres and tori likewise.
    QAWS_STATUS_UNSUPPORTED_OPERATION for other surfaces,
    QAWS_STATUS_NUMERICAL_FAILURE where a weight's range reaches 0, QAWS_STATUS_INVALID_ARGUMENT for a box empty, not finite or
    past the domain, an order past 3. */
