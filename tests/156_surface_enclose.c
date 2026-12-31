@@ -310,7 +310,6 @@ int test_156_surface_enclose_main(void)
 		qaws_surface_nurbs_desc d;
 		qaws_surface* s = NULL;
 		unsigned int i, j;
-		char msg[120];
 		for (i = 0; i < 3; i++)
 			for (j = 0; j < 3; j++)
 			{
