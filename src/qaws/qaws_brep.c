@@ -1289,8 +1289,15 @@ static double brep_strip_primitive(qaws_surface const* s, double u0, double u, d
 	return r * dz * (r * h + wx * (sin(u) - sin(u0)) - wy * (cos(u) - cos(u0))) - r * dr * (z + wz) * h;
 }
 
-/* the integral along u from the domain's start to u of the face's share of 3 volumes (x . n, x from o) or of its area
-   (|n|), n = S_u x S_v, at v */
+/* what is summed over a face: 0: its share of 3 volumes (x . n, x from o); 1: its area (|n|); from 2 on: x . n times a coordinate of x
+   (2, 3, 4), times two of them (5: xx, yy, zz, xy, yz, zx), its share of 4 and of 5 such moments of a volume */
+static double brep_weight(int what, double const* x)
+{
+	static unsigned char const pair[6][2] = { { 0, 0 }, { 1, 1 }, { 2, 2 }, { 0, 1 }, { 1, 2 }, { 2, 0 } };
+	return what < 2 ? 1 : what < 5 ? x[what - 2] : x[pair[what - 5][0]] * x[pair[what - 5][1]];
+}
+
+/* the integral along u from the domain's start to u of what is summed, n = S_u x S_v, at v */
 static double brep_strip(qaws_surface const* s, double u0, double u, double width, double v, double const* o, int area)
 {
 	static double const node[5] = { -0.90617984593866399, -0.53846931010568309, 0, 0.53846931010568309, 0.90617984593866399 };
@@ -1299,7 +1306,7 @@ static double brep_strip(qaws_surface const* s, double u0, double u, double widt
 	double const h = (u - u0) / n;
 	double sum = 0;
 	unsigned int i, k;
-	if (qaws_internal_surface_is_primitive(s))
+	if (area < 2 && qaws_internal_surface_is_primitive(s))
 		return brep_strip_primitive(s, u0, u, v, o, area);
 	for (i = 0; i < n; i++)
 		for (k = 0; k < 5; k++) {
@@ -1311,8 +1318,12 @@ static double brep_strip(qaws_surface const* s, double u0, double u, double widt
 			a[0] = (double)r.du.y * r.dv.z - (double)r.du.z * r.dv.y;
 			a[1] = (double)r.du.z * r.dv.x - (double)r.du.x * r.dv.z;
 			a[2] = (double)r.du.x * r.dv.y - (double)r.du.y * r.dv.x;
-			sum += 0.5 * h * weight[k] * (area ? sqrt(a[0] * a[0] + a[1] * a[1] + a[2] * a[2])
-				: ((double)r.position.x - o[0]) * a[0] + ((double)r.position.y - o[1]) * a[1] + ((double)r.position.z - o[2]) * a[2]);
+			if (area == 1)
+				sum += 0.5 * h * weight[k] * sqrt(a[0] * a[0] + a[1] * a[1] + a[2] * a[2]);
+			else {
+				double const x[3] = { (double)r.position.x - o[0], (double)r.position.y - o[1], (double)r.position.z - o[2] };
+				sum += 0.5 * h * weight[k] * (x[0] * a[0] + x[1] * a[1] + x[2] * a[2]) * brep_weight(area, x);
+			}
 		}
 	return sum;
 }
@@ -1370,6 +1381,8 @@ static void brep_find_flat(brep_flow* f, double u1, double v0, double v1)
 	double p[4][3], a[3], b[3], n[3], off = 0, size = 0;
 	unsigned int i;
 	f->flat = 0;
+	if (f->area > 1)
+		return;
 	if (qaws_surface_get_kind(f->base) == QAWS_SURFACE_KIND_PLANE) {
 		f->share = brep_strip_primitive(f->base, 0, 1, v0, f->o, f->area);
 		f->flat = 1;
@@ -1470,7 +1483,19 @@ static double brep_face_integral(qaws_surface const* surface, double const* o, i
 	brep_find_knots(&f);
 	brep_find_flat(&f, u1, v0, v1);
 	tol = rel * brep_flow_part(&f, NULL, v0, v1 - v0);
-	tol *= area ? 1 : sqrt(tol / rel);
+	if (area != 1) {
+		/* (its size, as seen from o) */
+		double far = tol / rel;
+		for (i = 0; i < 5 && area > 1; i++) {
+			qaws_surface_eval_result r;
+			double x[3];
+			memset(&r, 0, sizeof(r));
+			qaws_surface_evaluate(&r, base, (qaws_scalar)(i == 4 ? 0.5 * (u0 + u1) : i & 1 ? u1 : u0), (qaws_scalar)(i == 4 ? 0.5 * (v0 + v1) : i & 2 ? v1 : v0), QAWS_SURFACE_EVAL_POSITION);
+			x[0] = (double)r.position.x - o[0], x[1] = (double)r.position.y - o[1], x[2] = (double)r.position.z - o[2];
+			far = fmax(far, x[0] * x[0] + x[1] * x[1] + x[2] * x[2]);
+		}
+		tol *= pow(far, area == 0 ? 0.5 : area < 5 ? 1 : 1.5);
+	}
 	f.area = area;
 	brep_find_flat(&f, u1, v0, v1);
 	if (f.flat && !loops) {
@@ -1527,7 +1552,8 @@ static int brep_counts(qaws_brep_shell const* shell, qaws_brep_region_id region,
 	return region == QAWS_BREP_INVALID_ID ? shell->regions[side] == QAWS_BREP_REGION_SOLID : side == region;
 }
 
-static double brep_volume(qaws_brep_shell const* shell, qaws_brep_region_id region)
+/* what: as brep_weight; about: summed about this place, NULL: a vertex */
+static double brep_volume(qaws_brep_shell const* shell, qaws_brep_region_id region, int what, double const* about)
 {
 	double total = 0, o[3] = { 0, 0, 0 };
 	unsigned int i;
@@ -1538,6 +1564,8 @@ static double brep_volume(qaws_brep_shell const* shell, qaws_brep_region_id regi
 		o[1] = (double)shell->vertices[0].position.y;
 		o[2] = (double)shell->vertices[0].position.z;
 	}
+	if (about)
+		memcpy(o, about, sizeof(o));
 	for (i = 0; i < shell->face_count; i++)
 		if (shell->faces[i].surface) {
 			brep_face const* f = &shell->faces[i];
@@ -1545,7 +1573,7 @@ static double brep_volume(qaws_brep_shell const* shell, qaws_brep_region_id regi
 			int const by = f->front == QAWS_BREP_INVALID_ID && f->back == QAWS_BREP_INVALID_ID ? region == QAWS_BREP_INVALID_ID
 				: brep_counts(shell, region, f->back) - brep_counts(shell, region, f->front);
 			if (by)
-				total += by * qaws_internal_brep_face_volume(shell, i, o);
+				total += by * (what ? (f->is_reversed ? -1 : 1) * brep_face_integral(f->surface, o, what) / (what < 5 ? 4 : 5) : qaws_internal_brep_face_volume(shell, i, o));
 		}
 	return total;
 }
@@ -1556,7 +1584,7 @@ qaws_status qaws_brep_compute_volume(
 {
 	if (!shell || !out_volume)
 		return QAWS_STATUS_INVALID_ARGUMENT;
-	*out_volume = (qaws_scalar)fabs(brep_volume(shell, QAWS_BREP_INVALID_ID));
+	*out_volume = (qaws_scalar)fabs(brep_volume(shell, QAWS_BREP_INVALID_ID, 0, NULL));
 	return QAWS_STATUS_OK;
 }
 
@@ -1569,7 +1597,40 @@ qaws_status qaws_brep_compute_region_volume(
 		return QAWS_STATUS_INVALID_ARGUMENT;
 	if (id >= shell->region_count)
 		return QAWS_STATUS_OUT_OF_RANGE;
-	*out_volume = shell->regions[id] == QAWS_BREP_REGION_OUTSIDE ? (qaws_scalar)INFINITY : (qaws_scalar)brep_volume(shell, id);
+	*out_volume = shell->regions[id] == QAWS_BREP_REGION_OUTSIDE ? (qaws_scalar)INFINITY : (qaws_scalar)brep_volume(shell, id, 0, NULL);
+	return QAWS_STATUS_OK;
+}
+
+qaws_status qaws_brep_compute_moments(qaws_brep_moments* out_moments, qaws_brep_shell const* shell, qaws_brep_region_id id)
+{
+	double o[3] = { 0, 0, 0 }, c[3], v, sign;
+	unsigned int i, k;
+	if (!shell || !out_moments)
+		return QAWS_STATUS_INVALID_ARGUMENT;
+	memset(out_moments, 0, sizeof(*out_moments));
+	if (id != QAWS_BREP_INVALID_ID && (id >= shell->region_count || shell->regions[id] == QAWS_BREP_REGION_OUTSIDE))
+		return QAWS_STATUS_OUT_OF_RANGE;
+	v = brep_volume(shell, id, 0, NULL);
+	if (isnan(v))
+		return QAWS_STATUS_ALLOCATION_FAILURE;
+	if (!(fabs(v) > 0))
+		return QAWS_STATUS_DEGENERATE_CURVE;
+	sign = v < 0 ? -1 : 1;
+	/* (the middle twice: from the first one it is told to its own size, not to how far off the shell is) */
+	for (i = 0; i < 2; i++) {
+		if (!i && shell->vertex_count)
+			o[0] = (double)shell->vertices[0].position.x, o[1] = (double)shell->vertices[0].position.y, o[2] = (double)shell->vertices[0].position.z;
+		for (k = 0; k < 3; k++)
+			c[k] = o[k] + brep_volume(shell, id, 2 + (int)k, o) / v;
+		memcpy(o, c, sizeof(o));
+	}
+	out_moments->volume = (qaws_scalar)(sign * v);
+	out_moments->centroid.x = (qaws_scalar)o[0], out_moments->centroid.y = (qaws_scalar)o[1], out_moments->centroid.z = (qaws_scalar)o[2];
+	for (k = 0; k < 6; k++)
+		out_moments->second[k] = (qaws_scalar)(sign * brep_volume(shell, id, 5 + (int)k, o));
+	for (k = 0; k < 6; k++)
+		if (isnan((double)out_moments->second[k]))
+			return QAWS_STATUS_ALLOCATION_FAILURE;
 	return QAWS_STATUS_OK;
 }
 

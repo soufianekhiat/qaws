@@ -483,6 +483,27 @@ static void test_brep_walls(void)
 	TEST_ASSERT(isinf((double)v), "the outside: without end");
 	qaws_brep_compute_surface_area(&a, copy);
 	TEST_ASSERT(fabs((double)a - 11) < 1e-5, "11 squares");
+	{
+		/* each cube's middle and spread, and both's: along the way they lie side by side 4 times as much each, and as far out */
+		qaws_brep_moments m[3];
+		double apart = 0, sum[3] = { 0, 0, 0 };
+		unsigned int k;
+		TEST_ASSERT_STATUS(qaws_brep_compute_moments(&m[0], copy, region[2]));
+		TEST_ASSERT_STATUS(qaws_brep_compute_moments(&m[1], copy, region[3]));
+		TEST_ASSERT_STATUS(qaws_brep_compute_moments(&m[2], copy, QAWS_BREP_INVALID_ID));
+		TEST_ASSERT(qaws_brep_compute_moments(&m[2], copy, region[1]) == QAWS_STATUS_OUT_OF_RANGE, "the outside has none");
+		TEST_ASSERT_STATUS(qaws_brep_compute_moments(&m[2], copy, QAWS_BREP_INVALID_ID));
+		for (k = 0; k < 3; k++)
+		{
+			double const x[2] = { (double)(&m[0].centroid.x)[k], (double)(&m[1].centroid.x)[k] };
+			apart += (x[0] - x[1]) * (x[0] - x[1]);
+			TEST_ASSERT(fabs((double)(&m[2].centroid.x)[k] - 0.5 * (x[0] + x[1])) < 1e-5, "the middle of both");
+			for (i = 0; i < 3; i++)
+				sum[i] += (double)m[i].second[k];
+			TEST_ASSERT(fabs((double)m[0].second[k] - 1.0 / 12) < 1e-5 && fabs((double)m[0].second[3 + k]) < 1e-5, "a cube's spread");
+		}
+		TEST_ASSERT(fabs((double)m[0].volume - 1) < 1e-5 && fabs(apart - 1) < 1e-5 && fabs(sum[0] - 0.25) < 1e-5 && fabs(sum[2] - 2 * 0.25 - 2 * 0.25) < 1e-5, "both cubes together");
+	}
 	/* the uses in another order */
 	TEST_ASSERT_STATUS(qaws_brep_get_edge_uses(uses, &n, copy, 4, wall_edge));
 	TEST_ASSERT_STATUS(qaws_brep_order_edge_uses(copy, wall_edge, order, 3));

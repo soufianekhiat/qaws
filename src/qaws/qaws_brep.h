@@ -336,6 +336,20 @@ qaws_status qaws_brep_compute_region_volume(
 	qaws_brep_shell const* shell,
 	qaws_brep_region_id id);
 
+/* A volume, its middle, and its second moments about that: the sums over it of xx, yy, zz, xy, yz, zx, x from the middle */
+typedef struct qaws_brep_moments
+{
+	qaws_scalar volume;
+	qaws_vec3 centroid;
+	qaws_scalar second[6];
+} qaws_brep_moments;
+
+/* Of one region (OUT_OF_RANGE for the outside), or QAWS_BREP_INVALID_ID: all that is solid. DEGENERATE_CURVE: no volume */
+qaws_status qaws_brep_compute_moments(
+	qaws_brep_moments* out_moments,
+	qaws_brep_shell const* shell,
+	qaws_brep_region_id id);
+
 /* Compute total surface area (sum of all face areas, a wall's once). */
 qaws_status qaws_brep_compute_surface_area(
 	qaws_scalar* out_area,

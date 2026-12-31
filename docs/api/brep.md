@@ -201,6 +201,15 @@ qaws_status qaws_brep_get_face_regions(qaws_brep_region_id* out_front, qaws_brep
 	qaws_brep_shell const* shell, qaws_brep_face_id id);
 qaws_status qaws_brep_compute_region_volume(qaws_scalar* out_volume, qaws_brep_shell const* shell,
 	qaws_brep_region_id id);
+
+typedef struct qaws_brep_moments {
+	qaws_scalar volume;
+	qaws_vec3 centroid;
+	qaws_scalar second[6];          /* xx, yy, zz, xy, yz, zx summed over it, from the centroid */
+} qaws_brep_moments;
+
+qaws_status qaws_brep_compute_moments(qaws_brep_moments* out_moments, qaws_brep_shell const* shell,
+	qaws_brep_region_id id);        /* QAWS_BREP_INVALID_ID: all that is solid */
 ```
 
 Regions are the parts of space the faces cut it into. The shell keeps what it

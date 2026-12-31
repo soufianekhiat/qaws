@@ -52,7 +52,8 @@ faces, and a wall between two solids is a single face:
   (where its normal points, turned over when `is_reversed`) and one behind it. The shell keeps what
   `qaws_brep_add_region` and `qaws_brep_set_face_regions` tell it; it does not work regions out.
 - `qaws_brep_compute_volume` then counts the solid regions, walls between them left out, and
-  `qaws_brep_compute_region_volume` one region.
+  `qaws_brep_compute_region_volume` one region, `qaws_brep_compute_moments` its
+  centroid and second moments too.
 
 A void inside a solid is a region too, its faces turning their front into it.
 
