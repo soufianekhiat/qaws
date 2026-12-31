@@ -169,9 +169,10 @@ static void en_derive(en_iv* pts, unsigned int stride, double const* uk, unsigne
 
 /* the box [a0, a1] x [b0, b1] (inside span (ku, kv)): the hulls of the derivative nets' homogeneous values, d/du^du d/dv^dv,
    into hull (4 intervals); with du = dv = 0 the projected points' hull too. A polynomial net's weights are 1 exactly (its
-   derivatives' 0): not worked, so no rounding's noise reaches the quotient rule */
+   derivatives' 0): not worked, so no rounding's noise reaches the quotient rule. about (may be NULL): the surface's place all of it is
+   taken from, a derivative's hull then as wide as the box is large and not as it is far from the origin */
 static void en_net(qaws_internal_surface_net const* m, int poly, unsigned int ku, unsigned int kv, double a0, double a1, double b0,
-	double b1, unsigned int du, unsigned int dv, en_iv* hull, en_iv* proj, int* weight_ok)
+	double b1, unsigned int du, unsigned int dv, double const* about, en_iv* hull, en_iv* proj, int* weight_ok)
 {
 	en_iv win[EN_MAX * EN_MAX * 4];
 	en_weights w;
@@ -218,6 +219,8 @@ static void en_net(qaws_internal_surface_net const* m, int poly, unsigned int ku
 			en_iv* h = win + a * s + b * 4;
 			if (poly)
 				h[3] = en_exact(du || dv ? 0.0 : 1.0);
+			for (c = 0; c < 3 && about && !poly; c++)
+				h[c] = en_sub(h[c], en_mul(en_exact(about[c]), h[3]));
 			for (c = 0; c < 4; c++)
 				hull[c] = a == 0 && b == 0 ? h[c] : en_hull(hull[c], h[c]);
 			if (proj)
@@ -528,36 +531,43 @@ qaws_status qaws_surface_enclose(double* out_lo, double* out_hi, qaws_surface co
 		for (kv = m.p[1]; kv < m.n[1]; kv++)
 		{
 			double const la = (double)m.k[1][kv], lb = (double)m.k[1][kv + 1], b0 = en_max(v0, la), b1 = en_min(v1, lb);
-			en_iv base[4], proj[3], X[9][4], S[30], W;
+			en_iv base[4], proj[3], X[9][4], S[30], P[3], W;
+			double about[3];
 			if (!(lb > la) || b0 > b1)
 				continue;
-			en_net(&m, poly, ku, kv, a0, a1, b0, b1, 0, 0, base, proj, &weight_ok);
+			en_net(&m, poly, ku, kv, a0, a1, b0, b1, 0, 0, NULL, base, proj, &weight_ok);
 			if (!weight_ok || !(base[3].lo > 0))
 				return QAWS_STATUS_NUMERICAL_FAILURE;
 			W = base[3];
 			for (c = 0; c < 3; c++)
-				S[c] = proj[c];
+			{
+				/* (P: the surface less a place of its own) */
+				S[c] = P[c] = proj[c];
+				about[c] = 0.5 * proj[c].lo + 0.5 * proj[c].hi;
+				if (!poly)
+					P[c] = en_sub(proj[c], en_exact(about[c]));
+			}
 			if (order >= 1)
 			{
-				/* X = S W: S_u = (X_u - S W_u) / W, S_v likewise */
-				en_net(&m, poly, ku, kv, a0, a1, b0, b1, 1, 0, X[0], NULL, NULL);
-				en_net(&m, poly, ku, kv, a0, a1, b0, b1, 0, 1, X[1], NULL, NULL);
+				/* X = P W: S_u = (X_u - P W_u) / W, S_v likewise */
+				en_net(&m, poly, ku, kv, a0, a1, b0, b1, 1, 0, about, X[0], NULL, NULL);
+				en_net(&m, poly, ku, kv, a0, a1, b0, b1, 0, 1, about, X[1], NULL, NULL);
 				for (c = 0; c < 3; c++)
 				{
-					S[3 + c] = en_div(en_sub(X[0][c], en_mul(S[c], X[0][3])), W);
-					S[6 + c] = en_div(en_sub(X[1][c], en_mul(S[c], X[1][3])), W);
+					S[3 + c] = en_div(en_sub(X[0][c], en_mul(P[c], X[0][3])), W);
+					S[6 + c] = en_div(en_sub(X[1][c], en_mul(P[c], X[1][3])), W);
 				}
 			}
 			if (order >= 2)
 			{
 				/* X_uu = S_uu W + 2 S_u W_u + S W_uu; X_uv = S_uv W + S_u W_v + S_v W_u + S W_uv */
 				en_iv const two = en_exact(2);
-				en_net(&m, poly, ku, kv, a0, a1, b0, b1, 2, 0, X[2], NULL, NULL);
-				en_net(&m, poly, ku, kv, a0, a1, b0, b1, 1, 1, X[3], NULL, NULL);
-				en_net(&m, poly, ku, kv, a0, a1, b0, b1, 0, 2, X[4], NULL, NULL);
+				en_net(&m, poly, ku, kv, a0, a1, b0, b1, 2, 0, about, X[2], NULL, NULL);
+				en_net(&m, poly, ku, kv, a0, a1, b0, b1, 1, 1, about, X[3], NULL, NULL);
+				en_net(&m, poly, ku, kv, a0, a1, b0, b1, 0, 2, about, X[4], NULL, NULL);
 				for (c = 0; c < 3; c++)
 				{
-					en_iv const su = S[3 + c], sv = S[6 + c], s0 = S[c];
+					en_iv const su = S[3 + c], sv = S[6 + c], s0 = P[c];
 					S[9 + c] = en_div(en_sub(en_sub(X[2][c], en_mul(two, en_mul(su, X[0][3]))), en_mul(s0, X[2][3])), W);
 					S[12 + c] = en_div(en_sub(en_sub(en_sub(X[3][c], en_mul(su, X[1][3])), en_mul(sv, X[0][3])), en_mul(s0, X[3][3])), W);
 					S[15 + c] = en_div(en_sub(en_sub(X[4][c], en_mul(two, en_mul(sv, X[1][3]))), en_mul(s0, X[4][3])), W);
@@ -568,13 +578,13 @@ qaws_status qaws_surface_enclose(double* out_lo, double* out_hi, qaws_surface co
 				/* X_uuu = S_uuu W + 3 S_uu W_u + 3 S_u W_uu + S W_uuu;
 				   X_uuv = S_uuv W + S_uu W_v + 2 S_uv W_u + 2 S_u W_uv + S_v W_uu + S W_uuv; X_uvv and X_vvv alike */
 				en_iv const two = en_exact(2), three = en_exact(3);
-				en_net(&m, poly, ku, kv, a0, a1, b0, b1, 3, 0, X[5], NULL, NULL);
-				en_net(&m, poly, ku, kv, a0, a1, b0, b1, 2, 1, X[6], NULL, NULL);
-				en_net(&m, poly, ku, kv, a0, a1, b0, b1, 1, 2, X[7], NULL, NULL);
-				en_net(&m, poly, ku, kv, a0, a1, b0, b1, 0, 3, X[8], NULL, NULL);
+				en_net(&m, poly, ku, kv, a0, a1, b0, b1, 3, 0, about, X[5], NULL, NULL);
+				en_net(&m, poly, ku, kv, a0, a1, b0, b1, 2, 1, about, X[6], NULL, NULL);
+				en_net(&m, poly, ku, kv, a0, a1, b0, b1, 1, 2, about, X[7], NULL, NULL);
+				en_net(&m, poly, ku, kv, a0, a1, b0, b1, 0, 3, about, X[8], NULL, NULL);
 				for (c = 0; c < 3; c++)
 				{
-					en_iv const s0 = S[c], su = S[3 + c], sv = S[6 + c], suu = S[9 + c], suv = S[12 + c], svv = S[15 + c];
+					en_iv const s0 = P[c], su = S[3 + c], sv = S[6 + c], suu = S[9 + c], suv = S[12 + c], svv = S[15 + c];
 					en_iv const Wu = X[0][3], Wv = X[1][3], Wuu = X[2][3], Wuv = X[3][3], Wvv = X[4][3];
 					en_iv r;
 					r = en_sub(en_sub(X[5][c], en_mul(three, en_mul(suu, Wu))), en_mul(three, en_mul(su, Wuu)));
@@ -754,7 +764,8 @@ static qaws_status en_curve(en_iv* out, int* cut, qaws_curve const* curve, doubl
 	for (; s < curve->span_count && (double)curve->span_boundaries[s] <= t1; s++)
 	{
 		double const ta = (double)curve->span_boundaries[s], tb = (double)curve->span_boundaries[s + 1], a0 = fmax(t0, ta), a1 = fmin(t1, tb);
-		en_iv win[EN_MAX * 4], X[4][4], C[12], W;
+		en_iv win[EN_MAX * 4], X[4][4], C[12], P[3], W;
+		double about[3] = { 0, 0, 0 };
 		double uk[2 * EN_MAX];
 		unsigned int p, nc;
 		int poly = 1;
@@ -807,6 +818,9 @@ static qaws_status en_curve(en_iv* out, int* cut, qaws_curve const* curve, doubl
 			if (poly)
 				for (i = 0; i <= qd; i++)
 					w2[i * 4 + dim] = en_exact(d ? 0.0 : 1.0);
+			for (i = 0; i <= qd && d && !poly; i++)
+				for (c = 0; c < dim; c++)
+					w2[i * 4 + c] = en_sub(w2[i * 4 + c], en_mul(en_exact(about[c]), w2[i * 4 + dim]));
 			for (i = 0; i <= qd; i++)
 				for (c = 0; c <= dim; c++)
 					X[d][c] = i == 0 ? w2[c] : en_hull(X[d][c], w2[i * 4 + c]);
@@ -821,20 +835,23 @@ static qaws_status en_curve(en_iv* out, int* cut, qaws_curve const* curve, doubl
 						C[c] = i == 0 ? x : en_hull(C[c], x);
 					}
 				}
+			/* (P: the curve less a place of its own, which its derivatives are worked from) */
+			for (c = 0; d == 0 && c < dim; c++)
+				about[c] = 0.5 * C[c].lo + 0.5 * C[c].hi, P[c] = poly ? C[c] : en_sub(C[c], en_exact(about[c]));
 		}
 		W = X[0][dim];
 		if (!(W.lo > 0))
 			return QAWS_STATUS_NUMERICAL_FAILURE;
-		/* X = C W: C' = (X' - C W') / W, C'' = (X'' - 2 C' W' - C W'') / W, C''' = (X''' - 3 C'' W' - 3 C' W'' - C W''') / W */
+		/* X = P W: C' = (X' - P W') / W, C'' = (X'' - 2 C' W' - P W'') / W, C''' = (X''' - 3 C'' W' - 3 C' W'' - P W''') / W */
 		for (c = 0; order >= 1 && c < dim; c++)
-			C[dim + c] = poly ? X[1][c] : en_div(en_sub(X[1][c], en_mul(C[c], X[1][dim])), W);
+			C[dim + c] = poly ? X[1][c] : en_div(en_sub(X[1][c], en_mul(P[c], X[1][dim])), W);
 		for (c = 0; order >= 2 && c < dim; c++)
 			C[2 * dim + c] = poly ? X[2][c]
-				: en_div(en_sub(en_sub(X[2][c], en_mul(en_exact(2), en_mul(C[dim + c], X[1][dim]))), en_mul(C[c], X[2][dim])), W);
+				: en_div(en_sub(en_sub(X[2][c], en_mul(en_exact(2), en_mul(C[dim + c], X[1][dim]))), en_mul(P[c], X[2][dim])), W);
 		for (c = 0; order >= 3 && c < dim; c++)
 		{
 			en_iv const e = en_add(en_mul(C[2 * dim + c], X[1][dim]), en_mul(C[dim + c], X[2][dim]));
-			C[3 * dim + c] = poly ? X[3][c] : en_div(en_sub(en_sub(X[3][c], en_mul(en_exact(3), e)), en_mul(C[c], X[3][dim])), W);
+			C[3 * dim + c] = poly ? X[3][c] : en_div(en_sub(en_sub(X[3][c], en_mul(en_exact(3), e)), en_mul(P[c], X[3][dim])), W);
 		}
 		for (q = 0; q < (order + 1) * dim; q++)
 			acc[q] = any ? en_hull(acc[q], C[q]) : C[q];

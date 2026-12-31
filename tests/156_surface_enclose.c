@@ -8,6 +8,7 @@
  *     the B-spline (its simple cubic knots C2) and the Bezier patch; unbounded over the torus's double knot (C1 there), bounded beside it;
  *   - surfaces from curves and corners (a ball turned from an arc about a leaning axis, an extruded spline, a ruled strip, a
  *     bilinear patch): the same checks, the third derivatives unbounded only over the ruled strip's bend;
+ *   - a rational patch closing to a point, far from the origin: its slopes' ranges by that point as small as the box;
  *   - the refusals: a box past the domain, an empty one, an order past 3, an unsupported surface.
  */
 
@@ -298,6 +299,34 @@ int test_156_surface_enclose_main(void)
 		TEST_ASSERT(inside && bounded, msg);
 	}
 	se_formulas();
+	{
+		/* an eighth of a ball of quarter circles, all of v = 0 its pole: the slope along u there is 0, near it no more than about v */
+		static double const c[3][2] = { { 1, 0 }, { 1, 1 }, { 0, 1 } };
+		static qaws_scalar const kn[6] = { 0, 0, 0, 1, 1, 1 };
+		double const h = 0.70710678118654752, v = QAWS_SCALAR_IS_FLOAT ? 1e-2 : 1e-5;
+		double lo[9], hi[9], wide = 0;
+		qaws_vec3 cp[9];
+		qaws_scalar w[9];
+		qaws_surface_nurbs_desc d;
+		qaws_surface* s = NULL;
+		unsigned int i, j;
+		char msg[120];
+		for (i = 0; i < 3; i++)
+			for (j = 0; j < 3; j++)
+			{
+				cp[3 * i + j].x = (qaws_scalar)(10 + c[i][0] * c[j][1]), cp[3 * i + j].y = (qaws_scalar)(20 + c[i][1] * c[j][1]), cp[3 * i + j].z = (qaws_scalar)(30 + c[j][0]);
+				w[3 * i + j] = (qaws_scalar)((i == 1 ? h : 1) * (j == 1 ? h : 1));
+			}
+		memset(&d, 0, sizeof d);
+		d.u_degree = d.v_degree = 2, d.control_points = cp, d.weights = w, d.u_point_count = d.v_point_count = 3, d.u_knots = d.v_knots = kn, d.u_knot_count = d.v_knot_count = 6;
+		qaws_surface_create_nurbs(&s, &d);
+		TEST_ASSERT_STATUS(qaws_surface_enclose(lo, hi, s, 0.2, 0.7, 0, v, 1));
+		for (i = 3; i < 6; i++)
+			wide = fmax(wide, fmax(-lo[i], hi[i]));
+		sprintf(msg, "by its pole a ball's slope round it is within %.3g, v up to %.3g", wide, v);
+		TEST_ASSERT(wide < 20 * v, msg);
+		qaws_surface_destroy(s);
+	}
 	/* refusals */
 	{
 		double lo[18], hi[18];
