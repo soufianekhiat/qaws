@@ -1577,34 +1577,17 @@ qaws_status qaws_brep_compute_surface_area(
 	qaws_scalar* out_area,
 	qaws_brep_shell const* shell)
 {
+	double const o[3] = { 0, 0, 0 };
+	double total = 0;
 	unsigned int i;
-	qaws_scalar total_area;
 
 	if (!shell || !out_area)
 		return QAWS_STATUS_INVALID_ARGUMENT;
-
-	total_area = QAWS_ZERO;
-
-	for (i = 0; i < shell->face_count; i++) {
-		qaws_surface const* surf = shell->faces[i].surface;
-		qaws_scalar face_area;
-		qaws_status s;
-
-		if (!surf)
-			continue;
-
-		s = QAWS_STATUS_OK;
-		if (qaws_internal_trim_base(surf) || qaws_internal_surface_is_primitive(surf)) {
-			double const o[3] = { 0, 0, 0 };
-			face_area = (qaws_scalar)brep_face_integral(surf, o, 1);
-		} else
-			s = qaws_surface_compute_area(&face_area, surf);
-		if (s != QAWS_STATUS_OK)
-			return s;
-
-		total_area += face_area;
-	}
-
-	*out_area = total_area;
+	for (i = 0; i < shell->face_count; i++)
+		if (shell->faces[i].surface)
+			total += brep_face_integral(shell->faces[i].surface, o, 1);
+	if (isnan(total))
+		return QAWS_STATUS_ALLOCATION_FAILURE;
+	*out_area = (qaws_scalar)total;
 	return QAWS_STATUS_OK;
 }
