@@ -9,7 +9,8 @@
  *   - the circle's center (every point closest): within the work bound;
  *   - a borrowed view of the spiked curve: the same answer;
  *   - a 3D Bezier curve against dense sampling at several points;
- *   - other families: unsupported; qaws_curve_find_closest_parameter_* still answers.
+ *   - other families: unsupported; qaws_curve_find_closest_parameter_* still answers;
+ *   - a closed circle as an ellipse, 2D and 3D: points beside its start and its end, which are one place, get their own foot.
  */
 
 #include "test_common.h"
@@ -186,6 +187,57 @@ static void test_other_families(void)
 	qaws_curve_destroy(c);
 }
 
+/* points on a circle, most of them about where it starts and ends, where the first and the last sample are the same place */
+static void test_closed(void)
+{
+	qaws_ellipse_desc e;
+	qaws_curve* c = NULL;
+	double const turn = 2 * 3.14159265358979323846;
+	double worst = 0;
+	unsigned int i, k;
+	char msg[160];
+	for (k = 0; k < 2; k++)
+	{
+		memset(&e, 0, sizeof e);
+		e.center.x = 1, e.center.y = 1, e.axis_u.x = (qaws_scalar)0.5, e.axis_v.y = (qaws_scalar)0.5, e.angle_end = (qaws_scalar)turn;
+		if (k)
+			TEST_ASSERT(qaws_curve_create_ellipse(&c, &e) == QAWS_STATUS_OK, "circle created");
+		else
+		{
+			qaws_arc_segment g;
+			qaws_arc_desc d;
+			memset(&g, 0, sizeof g), memset(&d, 0, sizeof d);
+			g.center[0] = g.center[1] = 1, g.radius = (qaws_scalar)0.5, g.angle_end = (qaws_scalar)turn;
+			d.dimension = QAWS_DIMENSION_2D, d.segments = &g, d.segment_count = 1;
+			TEST_ASSERT(qaws_curve_create_arc(&c, &d) == QAWS_STATUS_OK, "circle in the plane created");
+		}
+		for (i = 0; i <= 400; i++)
+		{
+			double const a = 0.12 * ((int)i - 200) / 200;
+			double const x = 1 + 0.5 * cos(a), y = 1 + 0.5 * sin(a);
+			qaws_scalar t = 0;
+			if (k)
+			{
+				qaws_vec3 const q = { (qaws_scalar)x, (qaws_scalar)y, 0 };
+				qaws_eval_result_3d r;
+				qaws_curve_find_closest_parameter_3d(&t, c, q), qaws_curve_evaluate_3d(&r, c, t, QAWS_EVAL_FLAG_POSITION);
+				worst = fmax(worst, hypot((double)r.position.x - x, (double)r.position.y - y));
+			}
+			else
+			{
+				qaws_vec2 const q = { (qaws_scalar)x, (qaws_scalar)y };
+				qaws_eval_result_2d r;
+				qaws_curve_find_closest_parameter_2d(&t, c, q), qaws_curve_evaluate_2d(&r, c, t, QAWS_EVAL_FLAG_POSITION);
+				worst = fmax(worst, hypot((double)r.position.x - x, (double)r.position.y - y));
+			}
+		}
+		qaws_curve_destroy(c), c = NULL;
+	}
+	snprintf(msg, sizeof msg, "closed circle: the foot of its own points within %.1e", worst);
+	printf("  %s\n", msg);
+	TEST_ASSERT(worst <= cp_round(3, 1e-9), msg);
+}
+
 #define CP_S 40
 
 /* a spherical cap of radius 5 around the origin, point (14, 14) pulled to radius 0.5: its support, [11, 15] / 37 in u and
@@ -310,6 +362,7 @@ int test_149_closest_point_main(void)
 	test_circle();
 	test_bezier_3d();
 	test_other_families();
+	test_closed();
 	test_surfaces();
 	printf("  Results: %d passed, %d failed\n", g_pass, g_fail);
 	return g_fail;

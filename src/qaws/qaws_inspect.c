@@ -457,6 +457,35 @@ qaws_status qaws_curve_compute_bounds_3d(
 /*  Closest-point helpers                                              */
 /* ------------------------------------------------------------------ */
 
+/* Newton from the best sample. One at an end of the curve may stand for the other end, the same place on a closed curve: the
+   search would stay there with the foot just inside the other, so it goes from both and the nearer is kept. */
+static qaws_scalar closest_newton(
+	qaws_scalar const *target,
+	unsigned int dim_count,
+	qaws_eval_pos_d1_fn eval_fn,
+	qaws_scalar range_min,
+	qaws_scalar range_max,
+	qaws_scalar best_t,
+	void const *ctx)
+{
+	qaws_scalar t[2], pos[3], d1[3];
+	double dist_sq[2] = { 0, 0 };
+	unsigned int i, d;
+
+	t[0] = qaws_internal_closest_point_newton(target, dim_count, eval_fn, range_min, range_max, best_t, 32, ctx);
+	if (best_t != range_min && best_t != range_max)
+		return t[0];
+	t[1] = qaws_internal_closest_point_newton(target, dim_count, eval_fn, range_min, range_max,
+		best_t == range_min ? range_max : range_min, 32, ctx);
+	for (i = 0; i < 2; i++)
+	{
+		eval_fn(ctx, t[i], pos, d1, dim_count);
+		for (d = 0; d < dim_count; d++)
+			dist_sq[i] += ((double)pos[d] - (double)target[d]) * ((double)pos[d] - (double)target[d]);
+	}
+	return dist_sq[1] < dist_sq[0] ? t[1] : t[0];
+}
+
 struct closest_ctx_2d
 {
 	qaws_curve const *curve;
@@ -540,9 +569,7 @@ static qaws_status closest_sampled_2d(
 	target_pos[0] = point.x;
 	target_pos[1] = point.y;
 
-	best_t = qaws_internal_closest_point_newton(
-		target_pos, 2, closest_eval_2d, range_min,
-		range_max, best_t, 32, &ctx);
+	best_t = closest_newton(target_pos, 2, closest_eval_2d, range_min, range_max, best_t, &ctx);
 
 	*out_parameter = best_t;
 	return QAWS_STATUS_OK;
@@ -682,9 +709,7 @@ static qaws_status closest_sampled_3d(
 	target_pos[1] = point.y;
 	target_pos[2] = point.z;
 
-	best_t = qaws_internal_closest_point_newton(
-		target_pos, 3, closest_eval_3d, range_min,
-		range_max, best_t, 32, &ctx);
+	best_t = closest_newton(target_pos, 3, closest_eval_3d, range_min, range_max, best_t, &ctx);
 
 	*out_parameter = best_t;
 	return QAWS_STATUS_OK;
