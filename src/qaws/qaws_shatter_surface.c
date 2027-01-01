@@ -437,6 +437,10 @@ static int shs_newton(shs_surf const* fa, shs_surf const* fb, double* p, double*
 	return 0;
 }
 
+/* the crossings room is made for before they are counted */
+#define SHS_CURVES 256u
+#define SHS_POINTS 8192u
+
 /* the seams of the kinds asked between the scene's surfaces, into R */
 static qaws_status shs_seams(qaws_surface_seams* R, shs_surf const* f, unsigned int ns, double ext, qaws_surface_seam_desc const* d,
 	unsigned int kinds)
@@ -473,38 +477,37 @@ static qaws_status shs_seams(qaws_surface_seams* R, shs_surf const* f, unsigned 
 	bd.families = (kinds & (QAWS_SEAM_A_A | QAWS_SEAM_B_B)) ? NULL : family;
 	bd.flatness = d->resolution ? (qaws_scalar)(ext / (8.0 * d->resolution)) : (qaws_scalar)0;
 	bd.executor = d->executor;
-	/* (the counting pass polls the cancel only: the reports come from the pass that writes, one run of the stages) */
-	if (d->progress)
-	{
-		quiet = *d->progress;
-		quiet.report = NULL;
-		bd.progress = &quiet;
-	}
-	st = qaws_surface_batch_find_intersections(NULL, &nc, NULL, &np, NULL, 0, 0, &bd);
 	bd.progress = d->progress;
-	if (st != QAWS_STATUS_OK && st != QAWS_STATUS_BUFFER_TOO_SMALL)
+	/* into room for the usual scene; the rare one with more tells how much it takes and is searched again, its reports made already */
+	nc = SHS_CURVES, np = SHS_POINTS;
+	for (i = 0; i < 2; i++)
+	{
+		unsigned int const capc = nc, capp = np;
+		cv = (qaws_surface_batch_curve*)qaws_internal_malloc(qaws_internal_mul2(sizeof(qaws_surface_batch_curve), capc));
+		sp = (qaws_ssi_point*)qaws_internal_malloc(qaws_internal_mul2(sizeof(qaws_ssi_point), (size_t)capp + 1));
+		st = cv && sp ? qaws_surface_batch_find_intersections(cv, &nc, sp, &np, NULL, capc, capp, &bd) : QAWS_STATUS_ALLOCATION_FAILURE;
+		if ((st != QAWS_STATUS_OK && st != QAWS_STATUS_BUFFER_TOO_SMALL) || (nc <= capc && np <= capp))
+			break;
+		qaws_internal_free(cv), qaws_internal_free(sp);
+		cv = NULL, sp = NULL;
+		if (d->progress)
+		{
+			quiet = *d->progress;
+			quiet.report = NULL;
+			bd.progress = &quiet;
+		}
+	}
+	if (st != QAWS_STATUS_OK || !nc)
 		goto done;
-	st = QAWS_STATUS_OK;
-	if (!nc)
-		goto done;
-	cv = (qaws_surface_batch_curve*)qaws_internal_malloc(qaws_internal_mul2(sizeof(qaws_surface_batch_curve), nc));
-	sp = (qaws_ssi_point*)qaws_internal_malloc(qaws_internal_mul2(sizeof(qaws_ssi_point), (size_t)np + 1));
 	run = (qaws_seam_point*)qaws_internal_malloc(qaws_internal_mul2(sizeof(qaws_seam_point), (size_t)(np + 2) * 65));
 	chain = (unsigned int*)qaws_internal_malloc(qaws_internal_mul2(sizeof(unsigned int), 2 * (size_t)np + 2));
 	coff = (unsigned int*)qaws_internal_malloc(qaws_internal_mul2(sizeof(unsigned int), (size_t)np + 2));
 	cclosed = (int*)qaws_internal_malloc(qaws_internal_mul2(sizeof(int), (size_t)np + 2));
 	work = (unsigned int*)qaws_internal_malloc(qaws_internal_mul2(sizeof(unsigned int), 16 * (size_t)np + 8));
-	if (!cv || !sp || !run || !chain || !coff || !cclosed || !work)
+	if (!run || !chain || !coff || !cclosed || !work)
 	{
 		st = QAWS_STATUS_ALLOCATION_FAILURE;
 		goto done;
-	}
-	{
-		unsigned int gc = 0, gp = 0;
-		st = qaws_surface_batch_find_intersections(cv, &gc, sp, &gp, NULL, nc, np, &bd);
-		if (st != QAWS_STATUS_OK)
-			goto done;
-		nc = gc;
 	}
 	for (i = 0; i < nc && st == QAWS_STATUS_OK;)
 	{
